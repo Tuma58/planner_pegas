@@ -46,6 +46,8 @@ test('агент сам читает инструменты, защищает п
     assert.equal(failure.external,false);
     assert.match(renderAgentResult(agentSession(db,u,question),failure).text,/Ниже факты Планера/);
     db.prepare("INSERT INTO drivers(id,full_name) VALUES('df2','Тестов Пётр')").run();
+    const qualified=agentSession(db,u,question);
+    assert.equal(qualified.read('subject').matches,1);
     const ambiguous=agentSession(db,u,'Что делает Тестов?');
     ambiguous.complete();
     assert.equal(ambiguous.outputs.size,1);

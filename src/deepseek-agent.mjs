@@ -31,7 +31,7 @@ const schemas=Object.entries(tools).map(([name,description])=>({type:'function',
   parameters:{type:'object',properties:{},additionalProperties:false}}}));
 const blocked=/зарплат|оклад|экономик|экономич|сумм|тариф|выручк|марж|ставк|оплат|стоимост|деньг|преми|финанс|₽/iu;
 const words=text=>(text.toLowerCase().replaceAll('ё','е').match(/[а-я-]+/gu)||[]);
-const stem=w=>w.replace(/(?:ого|ему|ову|еву|[аяуюеиы])$/u,m=>m==='ову'?'ов':m==='еву'?'ев':'');
+const stem=w=>w.replace(/(?:ого|ему|ову|еву|[аяуюеиый])$/u,m=>m==='ову'?'ов':m==='еву'?'ев':'');
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const iso=v=>v && Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null;
 const display=v=>v ? new Date(v).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК' : 'время не указано';
@@ -200,6 +200,8 @@ export function renderAgentResult(session,result){
   if(!session || !session.canRead()) return {status:'denied',text:'Данные недоступны для текущих прав.'};
   for(const step of result.steps) session.read(step);
   const same=fingerprint([...session.lines])===result.fingerprint;
+  if(session.outputs.has('subject') && session.outputs.get('subject').matches!==1)
+    return {status:'answered',text:session.lines.get('subject'),source:'Справочник Планера',languageRead:true};
   return {status:'answered',text:[same?result.conclusion:'Данные Планера обновились. Актуальные факты:',...session.lines.values()].join('\n'),
     source:(same && result.external?'DeepSeek · ':'')+'Планер · '+result.steps.map(s=>({fleet:'парк и рейсы',subject:'справочник',vehicle:'закрепления',trips:'рейсы',stops:'точки рейса',tasks:'АРМ',position:'Pilot',forecast:'норматив транзита',shift:'график ТС'})[s]).join(', '),languageRead:true};
 }
