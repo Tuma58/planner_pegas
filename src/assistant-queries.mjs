@@ -120,8 +120,9 @@ function forecast(db,user,query,now,calculation,tripId=null) {
     const eta=now+hours*3600000,delta=Math.round((plan-eta)/60000);
     const minutes=Math.abs(delta);
     const duration=minutes<60 ? minutes+' мин' : Math.floor(minutes/60)+' ч '+minutes%60+' мин';
-    const conclusion=delta<0 ? 'По нормативу машина рискует опоздать на '+duration+'.' : 'По нормативу машина успевает с запасом '+duration+'.';
-    return {...answer(conclusion+'\n'+prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
+    const priorOverdue=pending.some(stop=>stop.seq<target.seq && !stop.actual_arrival && timestamp(stop.planned_arrival)<now);
+    const conclusion=plan<now ? 'Плановый срок уже прошёл. Прибытие в Планере не отмечено.' : delta<0 ? 'По нормативу машина рискует опоздать на '+duration+'.' : 'По нормативу машина успевает с запасом '+duration+'.';
+    return {...answer(conclusion+(priorOverdue?' Прогноз условный: у предыдущей точки истёк плановый срок без отметки прибытия. Уточните прохождение точки.':'')+'\n'+prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
       '.\nОценка расстояния по координатам с дорожным коэффициентом: '+km+
       ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера'),marginMinutes:delta};
   }
