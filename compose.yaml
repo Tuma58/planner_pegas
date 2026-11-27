@@ -27,6 +27,11 @@ services:
       # SMSC.ru apikey и пароль SMTP (reg.ru) — только файлы, не в Git.
       SMSC_APIKEY_FILE: "/run/secrets/smsc_apikey"
       SMTP_PASSWORD_FILE: "/run/secrets/smtp_password"
+      ASSISTANT_INBOX_ENABLED: "${ASSISTANT_INBOX_ENABLED:-false}"
+      ASSISTANT_POSITION_OWNER: "${ASSISTANT_POSITION_OWNER:-}"
+      ASSISTANT_SHIFT_OWNER: "${ASSISTANT_SHIFT_OWNER:-}"
+      ASSISTANT_ROUTE_OWNER: "${ASSISTANT_ROUTE_OWNER:-}"
+      ASSISTANT_FALLBACK_OWNER: "${ASSISTANT_FALLBACK_OWNER:-}"
       SYNC_WORKER_EMBEDDED: "false"
       # IPv6-маршрута у LXC нет, а резолвер отдаёт AAAA первым — Node
       # должен предпочитать IPv4 (телеграм и любые будущие интеграции).

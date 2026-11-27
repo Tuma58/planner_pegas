@@ -13,5 +13,8 @@
     "dev": "NODE_ENV=development node --env-file-if-exists=.env --watch src/server.mjs",
     "db:init": "node --env-file-if-exists=.env scripts/init-db.mjs",
     "test": "node --test"
+  },
+  "dependencies": {
+    "jszip": "3.10.1"
   }
 }

@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { assistantReply, resolveAssistantQuery, saveAssistantQuestion } from '../src/assistant-queries.mjs';
+
+test('помощник читает источники и проверяет доступ к данным ТС', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE zones(id, name);
+      CREATE TABLE zone_aliases(zone_id, alias);
+      CREATE TABLE route_rates(from_zone_id, to_zone_id, distance_km);
+      CREATE TABLE vehicles(id, plate);
+      CREATE TABLE vehicle_positions(vehicle_id, latitude, longitude, fixed_at);
+      CREATE TABLE vehicle_dispositions(vehicle_id, kind, starts_at, ends_at);
+      CREATE TABLE kb_articles(id, question, answer, section, updated_at, helped DEFAULT 0, not_helped DEFAULT 0, audience DEFAULT '');
+      CREATE TABLE assistant_search_examples(phrase,article_id);
+      INSERT INTO zones VALUES (1, 'Пенза'), (2, 'Самара');
+      INSERT INTO route_rates VALUES (1, 2, 420);
+      INSERT INTO vehicles VALUES (1, 'А123ВС58');
+      INSERT INTO vehicle_positions VALUES (1, 53.2, 45, '2026-11-27T08:00:00Z');
+      INSERT INTO vehicle_dispositions VALUES (1, 'shift', '2026-11-28T08:00:00Z', '2026-11-28T16:00:00Z');
+      INSERT INTO kb_articles(id,question,answer,section,updated_at) VALUES (1, 'Как оформить пересменку?', 'Откройте график ТС.', 'График', '2026-11-27');
+    `);
+    const reader = { active: 1, role: 'dispatcher' };
+    const guard = { active: 1, role: 'guard' };
+    const now = Date.parse('2026-11-27T08:20:00Z');
+    const ask = (question, user = reader) => resolveAssistantQuery(db, user, question, now);
+
+    assert.match(ask('Где ТС А123ВС58?').text, /53.20000.*45.00000/);
+    assert.match(ask('Где машина A123BC58?').text, /устареть/);
+    assert.equal(ask('Где ТС А123ВС58?', guard).status, 'denied');
+    assert.equal(ask('Где ТС?').status, 'clarify');
+    assert.equal(ask('Какое расстояние от Пензы до Самары?').text, '420 км');
+    assert.match(ask('Когда пересменка А123ВС58?').text, /28 нояб.*11:00/);
+    assert.equal(ask('Как оформить пересменку?', guard).text, 'Откройте график ТС.');
+    assert.equal(ask('Где ТС А321ВС58?').status, 'missing');
+  } finally {
+    db.close();
+  }
+});
+
+test('обращение уходит резервному получателю один раз, связанный ответ возвращается автору', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE kb_articles(id, question, answer, section, updated_at, helped DEFAULT 0, not_helped DEFAULT 0, audience DEFAULT '');
+      CREATE TABLE assistant_search_examples(phrase,article_id);
+      CREATE TABLE users(id, username, active, guest, deleted_at);
+      CREATE TABLE assistant_inbox(user_id, request_key, question, PRIMARY KEY(user_id,request_key));
+      CREATE TABLE assistant_handoffs(user_id,request_key,recipient_id,message_id);
+      CREATE TABLE messages(id INTEGER PRIMARY KEY, text, reply_to_id, author_id, recipient_id, chat_id, deleted_at);
+      INSERT INTO users VALUES ('owner', 'queue', 1, 0, NULL);
+      INSERT INTO users VALUES ('guest', 'disabled', 1, 1, NULL);
+    `);
+    const author = { id: 'author', active: 1, role: 'dispatcher' };
+    const question = 'Куда передавать бумажные документы?';
+    const env = { ASSISTANT_FALLBACK_OWNER: 'queue' };
+    const send = (database, user, message) => {
+      const row = database.prepare('INSERT INTO messages(text,author_id,recipient_id) VALUES(?,?,?)')
+        .run(message.text, user.id, message.recipientId);
+      return { ok: true, id: row.lastInsertRowid };
+    };
+    saveAssistantQuestion(db, author, 'first', question, env, send);
+    saveAssistantQuestion(db, author, 'first', question, env, send);
+    assert.equal(db.prepare('SELECT COUNT(*) count FROM messages').get().count, 1);
+    assert.equal(assistantReply(db, author, 'first', question).status, 'forwarded');
+
+    db.exec(`
+      INSERT INTO messages(text,reply_to_id,author_id,recipient_id) VALUES
+        ('Ответ из другой переписки',1,'guest','author'),
+        ('Ответ владельца',1,'owner','author');
+    `);
+    assert.equal(assistantReply(db, author, 'first', question).text, 'Ответ владельца');
+    assert.equal(assistantReply(db, { ...author, id: 'guest' }, 'first', question).status, 'missing');
+  } finally {
+    db.close();
+  }
+});
+
+test('проверенные формулировки учитывают роль, оценку и конфликт статей', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE kb_articles(id,question,answer,section,updated_at,audience,helped,not_helped);
+      CREATE TABLE assistant_search_examples(phrase,article_id);
+      INSERT INTO kb_articles VALUES ('a','Оформление документов','Порядок А','','','logist',1,0);
+      INSERT INTO assistant_search_examples VALUES ('как оформить ведомость','a');`);
+    const ask = role => resolveAssistantQuery(db,{role,active:1},'Как оформить ведомость?');
+    assert.equal(ask('logist').text,'Порядок А');
+    assert.equal(ask('guard').status,'missing');
+    db.exec("UPDATE kb_articles SET not_helped=2");
+    assert.equal(ask('logist').status,'missing');
+    db.exec(`UPDATE kb_articles SET not_helped=0;
+      INSERT INTO kb_articles VALUES ('b','Справочник','Порядок Б','','','logist',1,0);
+      INSERT INTO assistant_search_examples VALUES ('как оформить ведомость','b');`);
+    assert.equal(ask('logist').status,'missing');
+  } finally { db.close(); }
+});

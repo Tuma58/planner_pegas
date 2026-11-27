@@ -709,6 +709,39 @@ export function setupChat(state) {
       </div>` : ''}`;
   };
 
+  async function renderLibraryDrafts(items,audiences) {
+    list.innerHTML = `<div class="hd-actions"><button class="button ghost small" id="kbDraftBack">К справке</button></div>
+      ${items.length ? '' : '<p class="muted">Черновиков для проверки пока нет.</p>'}
+      ${items.map(item => `<details class="hd-card"><summary>${escapeHtml(item.question)}</summary>
+        <blockquote style="white-space:pre-wrap">${escapeHtml(item.answer)}</blockquote>
+        <form class="hd-form" data-kb-draft="${item.id}">
+          <label>Вопрос для публикации<input name="question" maxlength="300"></label>
+          <label>Раздел<input name="section" maxlength="60"></label>
+          <label>Ответ для публикации<textarea name="answer" rows="5" maxlength="2000"></textarea></label>
+          <small class="muted">Опубликуйте общее правило без данных конкретного сотрудника или рейса. </small><label>Кому видна статья<select name="audience"><option value="">Всем сотрудникам</option>${Object.entries(audiences).map(([role,label])=>`<option value="${escapeHtml(role)}">${escapeHtml(label)}</option>`).join('')}</select></label>
+          <div class="hd-actions"><button class="button small" name="decision" value="published">Опубликовать</button>
+            <button class="button ghost small" name="decision" value="archived">В архив</button></div>
+        </form></details>`).join('')}`;
+    list.querySelector('#kbDraftBack').onclick = () => renderKb();
+    list.querySelectorAll('[data-kb-draft]').forEach(form => {
+      form.onsubmit = async event => {
+        event.preventDefault();
+        const decision = event.submitter?.value;
+        if (!decision) return;
+        const fields = new FormData(form);
+        try {
+          await api('/api/assistant/library', { method: 'POST', body: JSON.stringify({
+            id: Number(form.dataset.kbDraft), decision, question: fields.get('question'),
+            section: fields.get('section'), answer: fields.get('answer'), audience:fields.get('audience')
+          }) });
+          if (active?.key !== 'kb') return;
+          form.closest('details').remove();
+          toast(decision === 'published' ? 'Статья опубликована' : 'Черновик в архиве');
+        } catch (error) { toast(error.message, 'error'); }
+      };
+    });
+  }
+
   function renderKb() {
     list.innerHTML = '<div class="muted" style="padding:12px;text-align:center">Загрузка базы знаний…</div>';
     api('/api/kb').then(payload => {
@@ -723,6 +756,18 @@ export function setupChat(state) {
             ${kbMisses.length ? `<button class="button ghost small" id="kbMissesBtn" title="Что спрашивали и не нашли — сырьё для статей">🕳 Без ответа: ${kbMisses.length}</button>` : ''}</div>` : ''}
         </div>
         <div id="kbResults">${kbResultsHtml('')}</div>`;
+      const actions = list.querySelector('.hd-actions');
+      if (canDecide && actions) {
+        api('/api/assistant/library').then(({ items, audiences }) => {
+          if (active?.key !== 'kb' || !actions.isConnected) return;
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'button ghost small';
+          button.textContent = `Черновики: ${items.length}`;
+          button.onclick = () => renderLibraryDrafts(items,audiences);
+          actions.append(button);
+        }).catch(() => {});
+      }
       const results = list.querySelector('#kbResults');
       const wireResults = () => {
         results.querySelectorAll('[data-kb-vote]').forEach(button =>

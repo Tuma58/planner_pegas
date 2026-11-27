@@ -2605,3 +2605,25 @@ mark.guide-hit { background: var(--warn); color: #1c1c28; border-radius: 3px; pa
 #dashRoot.dash-tv .cp .cp-v { font-size: clamp(26px, 2.4vw, 44px); }
 #dashRoot.dash-tv .cp .cp-t { font-size: clamp(14px, 1.1vw, 20px); }
 #dashRoot.dash-tv .crew-row { font-size: clamp(16px, 1.4vw, 26px); }
+
+.assistant-trigger { display: inline-grid; place-items: center; position: relative; }
+.assistant-trigger.has-result::after {
+  content: ''; position: absolute; inset: 3px 3px auto auto;
+  width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+}
+.assistant-dialog {
+  width: min(420px, calc(100vw - 24px)); max-height: calc(100vh - 90px);
+  margin: 64px 12px 0 auto; padding: 16px;
+  color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+}
+.assistant-heading { display: flex; align-items: center; justify-content: space-between; }
+.assistant-dialog form { display: grid; gap: 8px; margin-block: 12px; }
+.assistant-dialog textarea {
+  width: 100%; resize: vertical; font: inherit; padding: 8px;
+  color: inherit; background: var(--canvas); border: 1px solid var(--border); border-radius: 8px;
+}
+.assistant-dialog ul { padding-inline-start: 16px; }
+.assistant-dialog li button { text-align: start; overflow-wrap: anywhere; }
+.assistant-answer { white-space: pre-wrap; overflow-wrap: anywhere; margin-block-end: 12px; }
+.assistant-notice { position: fixed; inset: auto 16px 16px auto; z-index: 1000; }
+.assistant-notice[hidden] { display: none; }

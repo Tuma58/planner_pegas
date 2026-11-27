@@ -1,0 +1,214 @@
+import { managesTasks, managementIntent, taskSnapshot } from './assistant-reports.mjs';
+import { kbSearch, kbStem, kbTokens } from '../public/assets/kb.js';
+import { hasPermission, rolesOf } from './permissions.mjs';
+
+const missing = { status: 'missing', text: 'По этому вопросу пока нет ответа в подключённых источниках.' };
+const missingFor = topic => ({ ...missing, topic });
+const denied = { status: 'denied', text: 'Недостаточно прав для этого запроса.' };
+const answer = (text, source) => ({ status: 'answered', text, source });
+const clarify = text => ({ status: 'clarify', text });
+const platePattern = /(?:^|[^\p{L}\d])([A-ZА-Я]\s*\d{3}\s*[A-ZА-Я]{2}\s*\d{2,3})(?!\d)/iu;
+const latinPlate = 'ABEKMHOPCTYX';
+const cyrillicPlate = 'АВЕКМНОРСТУХ';
+const time = new Intl.DateTimeFormat('ru-RU', {
+  dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow'
+});
+function formatTime(value) {
+  if (!value) return 'время неизвестно';
+  const iso = value.replace(' ', 'T');
+  const date = new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(iso) ? iso : iso + 'Z');
+  return Number.isFinite(+date) ? time.format(date) + ' МСК' : 'время неизвестно';
+}
+
+export function resolveAssistantQuery(db, user, query, now = Date.now()) {
+  if (/эффективност[ьи] помощника|отч[её]т по помощнику/iu.test(query)) {
+    if (!managesTasks(user)) return denied;
+    const counts = db.prepare(`SELECT COUNT(*) total, COUNT(h.message_id) forwarded
+      FROM assistant_inbox q LEFT JOIN assistant_handoffs h USING(user_id,request_key)
+      WHERE datetime(q.created_at)>=datetime('now','-30 days')`).get();
+    const learned = db.prepare('SELECT COUNT(*) count FROM assistant_search_examples').get().count;
+    return answer('За 30 дней вопросов: '+counts.total+', передано ответственным: '+counts.forwarded+
+      '. Формулировок в библиотеке: '+learned+'.','Журнал помощника');
+  }
+  const intent = managementIntent(query);
+  if (intent) {
+    if (!managesTasks(user)) return denied;
+    return {status: intent, text: intent === 'task' ? 'Проверьте исполнителя, срок и критерий выполнения.' : 'Сводка поставленных вами задач.'};
+  }
+  if (/^(?:как|инструкция|порядок)\s/iu.test(query)) return searchKnowledge(db, query, user);
+  const route = query.match(/расстояни[ея].*?от\s+(.+?)\s+до\s+(.+?)[?!.]*$/iu);
+  const shift = /пересмен/iu.test(query);
+  const plate = query.match(platePattern)?.[1];
+  const position = /где|позици|местоположен|координат/iu.test(query) &&
+    (plate || /(?:^|[^\p{L}])ТС(?!\p{L})|машин|тягач|госномер/iu.test(query));
+  if (!(route || shift || position)) return searchKnowledge(db, query, user);
+  if (!hasPermission(user, 'planner:read')) return denied;
+  if (route) {
+    const zones = db.prepare('SELECT id, name FROM zones').all();
+    const aliases = db.prepare('SELECT zone_id id, alias name FROM zone_aliases').all();
+    const points = [...zones, ...aliases];
+    const matchIds = value => {
+      const name = value.trim().toLowerCase().replaceAll('ё', 'е');
+      const exact = points.filter(row => row.name.toLowerCase().replaceAll('ё', 'е') === name);
+      if (exact.length) return [...new Set(exact.map(row => row.id))];
+      const key = kbTokens(name).map(kbStem).join(' ');
+      if (!key) return [];
+      return [...new Set(points.filter(row => kbTokens(row.name).map(kbStem).join(' ') === key)
+        .map(row => row.id))];
+    };
+    const from = matchIds(route[1]);
+    const to = matchIds(route[2]);
+    if (from.length > 1 || to.length > 1) return clarify('Уточните пункты отправления и назначения.');
+    if (!from.length || !to.length) return missingFor('route');
+    const row = db.prepare('SELECT distance_km FROM route_rates WHERE from_zone_id=? AND to_zone_id=?').get(from[0], to[0]);
+    return row?.distance_km > 0 ? answer(`${row.distance_km} км`, 'Справочник маршрутов') : missingFor('route');
+  }
+  if (!plate) return clarify(shift ? 'Укажите госномер машины для поиска пересменки.' : 'Укажите госномер машины.');
+  const normalized = plate.replace(/\s/g, '').toUpperCase()
+    .replace(/[A-Z]/g, char => cyrillicPlate[latinPlate.indexOf(char)] ?? char);
+  const latin = normalized.replace(/[А-Я]/g, char => latinPlate[cyrillicPlate.indexOf(char)] ?? char);
+  const vehicles = db.prepare('SELECT id, plate FROM vehicles WHERE plate IN (?, ?) COLLATE NOCASE').all(normalized, latin);
+  if (vehicles.length !== 1) return vehicles.length ? clarify('Найдено несколько карточек с этим номером.') : missingFor(shift ? 'shift' : 'position');
+  const vehicle = vehicles[0];
+  if (shift) {
+    const row = db.prepare(`SELECT starts_at, ends_at FROM vehicle_dispositions
+      WHERE vehicle_id=? AND kind='shift' AND datetime(ends_at)>datetime(?)
+      ORDER BY starts_at LIMIT 1`).get(vehicle.id, new Date(now).toISOString());
+    return row ? answer(`${vehicle.plate}. Плановая пересменка: ${formatTime(row.starts_at)} — ${formatTime(row.ends_at)}.`, 'График ТС') : missingFor('shift');
+  }
+  const row = db.prepare('SELECT latitude, longitude, fixed_at FROM vehicle_positions WHERE vehicle_id=?').get(vehicle.id);
+  if (!row || row.latitude == null || row.longitude == null) return missingFor('position');
+  const fresh = Number.isFinite(Date.parse(row.fixed_at)) && now - Date.parse(row.fixed_at) < 15 * 60_000;
+  return answer(`${vehicle.plate}. ${row.latitude.toFixed(5)}, ${row.longitude.toFixed(5)}.
+Позиция на ${formatTime(row.fixed_at)}.${fresh ? '' : ' Данные могли устареть.'}`, 'Pilot');
+}
+
+export function knowledgePhrase(text) {
+  return text.toLocaleLowerCase('ru').replaceAll('ё','е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+}
+
+export function knowledgeAudiences(user) {
+  return JSON.stringify(['', ...rolesOf(user)]);
+}
+
+function searchKnowledge(db, query, user) {
+  const audiences = knowledgeAudiences(user);
+  const items = db.prepare('SELECT id, question, answer, section FROM kb_articles WHERE audience IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC LIMIT 500').all(audiences);
+  const [first, second] = kbSearch(items, query, 2);
+  const exact = items.find(article => knowledgePhrase(article.question) === knowledgePhrase(query));
+  if (exact) return answer(exact.answer, 'Справка · ' + exact.question);
+  const learned = db.prepare(`SELECT DISTINCT a.id, a.question, a.answer FROM assistant_search_examples e
+    JOIN kb_articles a ON a.id=e.article_id WHERE e.phrase=? AND a.audience IN (SELECT value FROM json_each(?)) AND a.not_helped<=a.helped LIMIT 2`)
+    .all(knowledgePhrase(query),audiences);
+  if (learned.length === 1) return answer(learned[0].answer, 'Справка · ' + learned[0].question);
+  if (!first || first.score < Math.max(3, kbTokens(query).length * 2)) return missing;
+  if (first.score === second?.score) return clarify('Найдено несколько подходящих статей. Уточните вопрос.');
+  return answer(first.article.answer, `Справка · ${first.article.question}`);
+}
+
+const ownerSettings = {
+  position: 'ASSISTANT_POSITION_OWNER',
+  route: 'ASSISTANT_ROUTE_OWNER',
+  shift: 'ASSISTANT_SHIFT_OWNER'
+};
+
+export function saveAssistantQuestion(db, user, id, question, env, sendMessage, staff = {}) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const { changes } = db.prepare(`INSERT INTO assistant_inbox(user_id,request_key,question)
+      VALUES(?,?,?) ON CONFLICT(user_id,request_key) DO NOTHING`).run(user.id, id, question);
+    if (changes && managesTasks(user) && managementIntent(question) === 'report') {
+      const snapshot = taskSnapshot(db,user,question);
+      db.prepare('INSERT INTO assistant_reports VALUES(?,?,?)').run(user.id,id,JSON.stringify(snapshot));
+    }
+    if (changes && !managementIntent(question)) handoffMissingQuery(db, user, id, question, env, sendMessage, staff);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff) {
+  const question = /пересмен|расстояни|где|^как\s/iu.test(detail) ? detail : original.replace(/[?!.,]+$/,'')+' '+detail;
+  if (question.length>500) return false;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id,id);
+    if (row?.question === original && resolveAssistantQuery(db,user,original).status === 'clarify') {
+      db.prepare('UPDATE assistant_inbox SET question=? WHERE user_id=? AND request_key=?').run(question,user.id,id);
+      handoffMissingQuery(db,user,id,question,env,sendMessage,staff);
+    } else if (row?.question !== question) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    db.exec('COMMIT');
+    return true;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
+  const result = resolveAssistantQuery(db, user, question);
+  if (result.status !== 'missing') return;
+  const dutyRole = {position:'dispatcher',route:'logist',shift:'resource'}[result.topic];
+  const owners = [];
+  if (dutyRole) {
+    const local = new Date(Date.now() + 3 * 3600000);
+    const minutes = local.getUTCHours()*60 + local.getUTCMinutes();
+    for (const [kind,hours] of [['day',staff.dayHours || '08:00–20:00'],['night',staff.nightHours || '20:00–08:00']]) {
+      const clock = String(hours).match(/^(\d{2}):(\d{2})\s*[-–—]\s*(\d{2}):(\d{2})$/);
+      if (!clock) continue;
+      const start = Number(clock[1])*60+Number(clock[2]);
+      const end = Number(clock[3])*60+Number(clock[4]);
+      const overnight = start > end;
+      if (overnight ? minutes>=end && minutes<start : minutes<start || minutes>=end) continue;
+      const day = new Date(+local - (overnight && minutes<end ? 86400000 : 0)).toISOString().slice(0,10);
+      const duty = db.prepare(`SELECT u.* FROM staff_shifts s JOIN users u ON u.id=s.user_id
+        WHERE s.day=? AND s.kind=? AND u.active=1 AND u.guest=0 AND u.deleted_at IS NULL AND u.id<>?
+        AND NOT EXISTS(SELECT 1 FROM staff_shifts off WHERE off.day=s.day AND off.user_id=u.id AND off.kind IN ('sick','vacation'))
+        ORDER BY u.username`).all(day,kind,user.id).filter(candidate=>rolesOf(candidate).includes(dutyRole));
+      if (duty.length===1) owners.push(duty[0].username);
+    }
+  }
+  owners.push(env[ownerSettings[result.topic]],env.ASSISTANT_FALLBACK_OWNER);
+  const lookup = db.prepare(`SELECT * FROM users WHERE username=? COLLATE NOCASE
+    AND active=1 AND guest=0 AND deleted_at IS NULL AND id<>?`);
+  for (const owner of owners) {
+    if (!owner?.trim()) continue;
+    const recipient = lookup.get(owner.trim(), user.id);
+    if (!recipient || (result.topic && !hasPermission(recipient, 'planner:read'))) continue;
+    const message = sendMessage(db, user, { text: question, recipientId: recipient.id });
+    if (!message.ok) throw new Error(message.error);
+    db.prepare(`INSERT INTO assistant_handoffs(user_id,request_key,recipient_id,message_id)
+      VALUES(?,?,?,?)`).run(user.id, id, recipient.id, message.id);
+    return;
+  }
+}
+
+export function assistantReply(db, user, id, question) {
+  const current = resolveAssistantQuery(db, user, question);
+  if (current.status === 'denied') return current;
+  if (current.status === 'report') {
+    const row = db.prepare('SELECT snapshot FROM assistant_reports WHERE user_id=? AND request_key=?').get(user.id,id);
+    if (!row) return missing;
+    const report = JSON.parse(row.snapshot);
+    const lines = report.rows.map(r => r.department + ' · открыто ' + r.open + ', просрочено ' + r.overdue + ', выполнено ' + r.done);
+    return {...current,text:[report.period,...(lines.length ? lines : ['Задач за период нет.'])].join('\n'),source:report.source};
+  }
+  if (current.status === 'task') {
+    const task = db.prepare('SELECT task_id FROM assistant_task_links WHERE user_id=? AND request_key=?').get(user.id,id);
+    return task ? answer('Задача поставлена. Статус доступен в АРМ.', 'Моё рабочее место') : current;
+  }
+  const handoff = db.prepare(`SELECT recipient_id, message_id FROM assistant_handoffs
+    WHERE user_id=? AND request_key=?`).get(user.id, id);
+  if (!handoff) return current;
+  const reply = db.prepare(`SELECT id, text FROM messages
+    WHERE reply_to_id=? AND author_id=? AND recipient_id=? AND chat_id IS NULL
+      AND deleted_at IS NULL AND trim(text) <> ''
+    ORDER BY id DESC LIMIT 1`).get(handoff.message_id, handoff.recipient_id, user.id);
+  if (reply) return { ...answer(reply.text, 'Ответ ответственного в мессенджере'), messageId: reply.id };
+  return { status: 'forwarded', text: 'Вопрос передан ответственному. Ответ появится в истории помощника.' };
+}
