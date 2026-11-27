@@ -1,11 +1,13 @@
+import {safeShape,classifyRoute,bindRoute,eligibleRoutes,trainingExamples,referenceRoute} from './assistant-routing.mjs';
+import {staffShiftIntent,staffShiftAnswer} from './assistant-staff-shifts.mjs';
 import {agentSession,runDeepSeekAgent,renderAgentResult} from './deepseek-agent.mjs';
 import {managesTasks,taskSnapshot} from './assistant-reports.mjs';
 import {understandQuestion} from './assistant-language.mjs';
-import {assistantReply,finishAssistantQuestion} from './assistant-queries.mjs';
+import {assistantReply,finishAssistantQuestion,resolveAssistantQuery} from './assistant-queries.mjs';
 
 // One inference at a time. The SQLite row survives shutdown until a complete
 // plan, any report snapshot and any handoff have committed together.
-export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey,understand=understandQuestion}) {
+export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey,teacher=classifyRoute,understand=understandQuestion}) {
   let running=false;
   async function drain() {
     if (running || env.ASSISTANT_LANGUAGE_ENABLED!=='true') return;
@@ -19,9 +21,33 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey
           WHERE current.user_id=? AND current.request_key=? AND datetime(q.created_at)>=datetime(current.created_at,'-30 minutes')
           ORDER BY q.rowid DESC LIMIT 4`).all(job.user_id,job.request_key).reverse().map(row=>row.question);
         const start=Date.now();
-        if(agentKey){
-          const key=agentKey();
-          const session=key && agentSession(db,{id:job.user_id},job.original,history);
+        const key=agentKey?.();
+        const shape=key && safeShape(job.original);
+        let taught=null,teacherFailed=false,localPlan=null;
+        if(shape && shape!=='#'){
+          const ready=eligibleRoutes(db);
+          if(ready.length){
+            try {
+              const proposed=await classifyRoute(shape,history.map(safeShape).filter(Boolean),{env,examples:trainingExamples(db,shape)});
+              const candidate=ready.includes(proposed.primary) && proposed.secondary==='none' && bindRoute(proposed,job.original,history);
+              if(candidate){
+                const who=db.prepare("SELECT * FROM users WHERE id=? AND active=1 AND deleted_at IS NULL").get(job.user_id);
+                const evidence=who && resolveAssistantQuery(db,who,candidate.queries[0]);
+                const checked=evidence && referenceRoute(candidate.queries[0],evidence);
+                if(checked && JSON.stringify(checked)===JSON.stringify(proposed)) localPlan=candidate;
+              }
+            }catch{ /* An unverified local interpretation goes to the primary model. */ }
+          }
+        }
+        if(!localPlan && shape && shape!=='#'){
+          try {
+            taught=await teacher(shape,history.map(safeShape).filter(Boolean),{key});
+            db.prepare('UPDATE assistant_shadow SET teacher=? WHERE user_id=? AND request_key=?').run(JSON.stringify(taught),job.user_id,job.request_key);
+          }catch{teacherFailed=true;}
+        }
+        if(key && !localPlan){
+          const readOnly=taught && !['task','report','knowledge','staff_attendance','metrics','distance'].includes(taught.primary) && taught.secondary==='none';
+          const session=shape && (!taught || readOnly) && agentKey()===key && agentSession(db,{id:job.user_id},job.original,history);
           if(session){
             let result;
             try {
@@ -41,7 +67,11 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey
         }
         let plan=null,state='unknown';
         try {
-          plan=await understand(job.original,history,env);
+          if(localPlan) plan=localPlan;
+          else if(taught) plan=bindRoute(taught,job.original,history);
+          else if(shape==='#') plan=null;
+          else plan=await understand(job.original,history,env);
+          if(teacherFailed && !plan) state='unavailable';
           if (plan) state='ready';
         } catch { state='unavailable'; }
         const user=db.prepare('SELECT * FROM users WHERE id=? AND active=1 AND deleted_at IS NULL').get(job.user_id);
@@ -76,6 +106,10 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey
 export function languageReply(db,user,id,question,calculation) {
   const job=db.prepare('SELECT state,extra_queries,operations,original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
   if (job?.state==='pending') return {status:'processing',text:'Разбираю вопрос…'};
+  if(job && staffShiftIntent(job.original) && !staffShiftIntent(question)){
+    const recovered=staffShiftAnswer(db,user,job.original);
+    if(recovered.status!=='clarify') return {...recovered,languageRead:true};
+  }
   if(job?.operations==='["external_agent"]'){
     const row=db.prepare('SELECT result_json FROM assistant_agent_results WHERE user_id=? AND request_key=?').get(user.id,id);
     if(!row) return {status:'missing',text:'Ответ недоступен.'};
@@ -90,8 +124,11 @@ export function languageReply(db,user,id,question,calculation) {
   if (primary.status==='denied') return {...primary,languageRead:true};
   const extra=JSON.parse(job.extra_queries).map(query=>assistantReply(db,user,id,query,calculation));
   if (extra.some(r=>r.status==='denied')) return {status:'denied',text:'Недостаточно прав для составного запроса.'};
+  if(job.state==='unknown' && primary.status==='missing'){
+    return {...primary,languageRead:true,text:'Не удалось определить источник для ответа. Уточните, о каком сотруднике, машине или процессе идёт речь и за какой период нужны данные.'};
+  }
   if (job.state==='unavailable' && primary.status==='missing') {
-    return {...primary,languageRead:true,text:'Локальная модель временно недоступна. '+primary.text};
+    return {...primary,languageRead:true,text:'Модель временно недоступна. '+primary.text};
   }
   let recipientId;
   if (primary.status==='task' && /(?:^|\s)(ему|ей)(?:\s|[.,?!]|$)/iu.test(job.original)) {

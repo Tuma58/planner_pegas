@@ -1,3 +1,4 @@
+import {staffShiftIntent} from './assistant-staff-shifts.mjs';
 // The model selects operations. Only the TMS handlers calculate facts and check access.
 const catalog = {
   position: 'последняя позиция машины по Pilot',
@@ -38,6 +39,7 @@ stop — номер выбранной точки, иначе 0. Не приду
 export function validatePlan(plan, question, history = []) {
   if (!plan || !Array.isArray(plan.operations) || !plan.operations.length || plan.operations.length>3 ||
       plan.operations.some(op=>!Object.hasOwn(catalog,op))) return null;
+  if (staffShiftIntent(question)) return null; // Обрабатывается кадровым отчётом, в том числе при недостающих реквизитах.
   const ops=[...new Set(plan.operations)].filter(op=>{
     if (op==='task') return /постав|назнач|созда|завед|подготов|поруч[иь]|дай|передай|делегир/iu.test(question);
     if (op==='metrics') return /помощник|ассистент/iu.test(question);

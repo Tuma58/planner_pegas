@@ -1,3 +1,5 @@
+import {recordShadow,eligibleRoutes,referenceRoute} from './assistant-routing.mjs';
+import {staffShiftIntent,staffShiftAnswer} from './assistant-staff-shifts.mjs';
 import {agentIntent,agentSession} from './deepseek-agent.mjs';
 import { externalForecastStops } from './assistant-external-forecast.mjs';
 import { nearestCity } from './assistant-location.mjs';
@@ -160,6 +162,8 @@ function composeVehicleAnswer(db,user,query,now,learn) {
 }
 
 export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,calculation,tripId=null) {
+  if (query.startsWith('Отчёт о сменах офиса ')) return staffShiftAnswer(db,user,query.slice('Отчёт о сменах офиса '.length),now);
+  if (!managementIntent(query) && staffShiftIntent(query)) return staffShiftAnswer(db,user,query,now);
   const message=query.match(/^(?:отправь|напиши|пошли)\s+(?:личное\s+)?(?:сообщение\s+)?([^,:\n]+)[,:\n]+\s*([\s\S]+)$/iu);
   if (message) {
     const content=message[2].trim().replace(/^спроси\s+/iu,'');
@@ -225,9 +229,10 @@ function resolveSingleQuery(db, user, query, now, calculation) {
       FROM assistant_language_jobs WHERE state<>'pending' AND datetime(created_at)>=datetime('now','-30 days')`).get();
     const display=db.prepare(`SELECT count(*) n,round(avg(d.display_ms)) ms FROM assistant_delivery d
       JOIN assistant_inbox q USING(user_id,request_key) WHERE d.display_ms IS NOT NULL AND datetime(q.created_at)>=datetime('now','-30 days')`).get();
+    const shadow=db.prepare("SELECT count(result) done,sum(matched=1) matches,sum(matched=0) misses FROM assistant_shadow").get();
     return answer('За 30 дней вопросов: '+counts.total+', передано ответственным: '+counts.forwarded+
       '. Формулировок в библиотеке: '+learned+'. Модель разобрала '+(model.ready||0)+' из '+model.total+
-      ' сложных вопросов. Сбоев: '+(model.failures||0)+'. Среднее время обработки: '+(model.ms||0)+' мс. От отправки до показа ответа: '+(display.n?display.ms+' мс в среднем по '+display.n+' замерам':'замеров пока нет')+'.','Журнал помощника');
+      ' сложных вопросов. Сбоев: '+(model.failures||0)+'. Среднее время обработки: '+(model.ms||0)+' мс. От отправки до показа ответа: '+(display.n?display.ms+' мс в среднем по '+display.n+' замерам':'замеров пока нет')+'. Фоновый разбор: '+shadow.done+', совпадений с проверенными данными: '+(shadow.matches||0)+', расхождений: '+(shadow.misses||0)+'. Допущенные операции: '+(eligibleRoutes(db).join(', ')||'пока нет')+'.','Журнал помощника');
   }
   const intent = managementIntent(query);
   if (intent) {
@@ -352,7 +357,10 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
         const direct=resolveAssistantQuery(db,user,forecastContext(db,user,id,question));
         const linkedRecipient=managementIntent(question)==='task' && /(?:^|\s)(ему|ей)(?:\s|[.,?!]|$)/iu.test(question);
         const mixed = managementIntent(question) && /выгруз|позици|пересмен|координат|опоздан/iu.test(question);
-        const operational=externalEnabled && !managementIntent(question) && ['missing','clarify','analysis','answered'].includes(direct.status) && agentIntent(question).some(intent=>intent!=='location') && agentSession(db,user,question);
+        if(externalEnabled) recordShadow(db,user,id,question,direct);
+        const grounded=externalEnabled && referenceRoute(question,direct);
+        const mastered=grounded && eligibleRoutes(db).includes(grounded.primary);
+        const operational=!mastered && externalEnabled && !staffShiftIntent(question) && !managementIntent(question) && ['missing','clarify','analysis','answered'].includes(direct.status) && agentIntent(question).some(intent=>intent!=='location') && agentSession(db,user,question);
         needsModel=operational || linkedRecipient || mixed || (direct.status==='missing' && !direct.topic) || (direct.status==='clarify' && !direct.direct);
       }
       if (needsModel) {

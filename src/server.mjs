@@ -1,3 +1,4 @@
+import {shadowWorker} from './assistant-routing.mjs';
 import { probeDeepSeek } from './deepseek.mjs';
 import { processAnalysis } from './assistant-analysis.mjs';
 import { languageReply, languageWorker } from './assistant-language-worker.mjs';
@@ -8561,6 +8562,8 @@ function agentKey(){
   const connector=db.prepare("SELECT token_cipher FROM integration_connectors WHERE id='deepseek' AND enabled=1 AND last_success_at IS NOT NULL").get();
   return connector && decryptSecret(connector.token_cipher,config.appSecret);
 }
+const internalShadow=shadowWorker(db);
+const runShadow=()=>{if(agentKey()) setImmediate(()=>internalShadow().catch(()=>console.error('Сбой фоновой оценки помощника')));};
 const runLanguageJobs=languageWorker(db,{env:process.env,sendMessage,agentKey,
   staffSettings:()=>settingsObject(db).staff || {},
   notify:userId=>{ for (const stream of assistantListeners.get(userId)||[]) stream.write('data: {}\n\n'); }
@@ -9999,6 +10002,7 @@ async function api(request, response, url) {
       }
       saveAssistantQuestion(db, user, id, question, process.env, sendMessage,settingsObject(db).staff || {},Boolean(agentKey()));
       runLanguageJobs();
+      runShadow();
       return json(response, 202, { id });
     }
   }
@@ -18338,6 +18342,7 @@ export const server = http.createServer(async (request, response) => {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(config.port, config.host, () => {
     runLanguageJobs();
+    runShadow();
     console.log(`Пегас-Авто · Планер: http://${config.host}:${config.port}`);
     if (!config.isProduction && config.admin.password === 'ChangeMe-2026!') {
       console.warn('Первый вход: admin / ChangeMe-2026! — смените пароль в настройках.');
