@@ -1728,6 +1728,9 @@ function migrateColumns(db) {
     PRIMARY KEY(user_id, request_key)
   );
   CREATE INDEX IF NOT EXISTS idx_assistant_inbox_history ON assistant_inbox(user_id, created_at);
+  CREATE TABLE IF NOT EXISTS assistant_operations (
+    operation_key TEXT PRIMARY KEY, steps TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
   CREATE TABLE IF NOT EXISTS assistant_reports (
     user_id TEXT NOT NULL, request_key TEXT NOT NULL, snapshot TEXT NOT NULL,
     PRIMARY KEY(user_id,request_key),

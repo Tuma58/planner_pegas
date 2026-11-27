@@ -20,7 +20,40 @@ function formatTime(value) {
   return Number.isFinite(+date) ? time.format(date) + ' МСК' : 'время неизвестно';
 }
 
-export function resolveAssistantQuery(db, user, query, now = Date.now()) {
+function composeVehicleAnswer(db,user,query,now,learn) {
+  const position = /где|координат|местоположен|позици/iu.test(query);
+  const shift = /пересмен/iu.test(query);
+  const route = query.match(/расстояни[ея].*?от\s+(.+?)\s+до\s+(.+?)(?:[?!.;,]|$)/iu);
+  const steps = [position && 'position',shift && 'shift',route && 'route'].filter(Boolean);
+  if (steps.length < 2) return null;
+  if (!hasPermission(user,'planner:read')) return denied;
+  const plate = query.match(platePattern)?.[1];
+  if (!plate) return clarify('Укажите госномер машины для составного запроса.');
+  const key = steps.join('+');
+  const stored = db.prepare('SELECT steps FROM assistant_operations WHERE operation_key=?').get(key);
+  const plan = stored?.steps === JSON.stringify(steps) ? JSON.parse(stored.steps) : steps;
+  const prompts = {position:'Где ТС '+plate+'?', shift:'Когда пересменка '+plate+'?',route:route?.[0]};
+  const answers = plan.map(step => resolveSingleQuery(db,user,prompts[step],now));
+  const allAnswered = answers.every(item => item.status==='answered');
+  if (learn && allAnswered && !stored) {
+    db.prepare('INSERT INTO assistant_operations(operation_key,steps) VALUES(?,?) ON CONFLICT DO NOTHING')
+      .run(key,JSON.stringify(plan));
+  }
+  const labels = {position:'Позиция',shift:'Пересменка',route:'Расстояние'};
+  const text = answers.map((item,i)=>labels[plan[i]]+' — '+item.text+(item.source?' ('+item.source+')':''));
+  if (/успе|успев/iu.test(query)) text.push('Для оценки прибытия нужны место пересменки и прогноз времени в пути.');
+  return {status:allAnswered?'answered':'missing',text:text.join('\n'),topic:plan[answers.findIndex(item=>item.status!=='answered')]};
+}
+
+export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false) {
+  if (!managementIntent(query) && !/^(как|инструкция|порядок)\s/iu.test(query)) {
+    const composed = composeVehicleAnswer(db,user,query,now,learn);
+    if (composed) return composed;
+  }
+  return resolveSingleQuery(db,user,query,now);
+}
+
+function resolveSingleQuery(db, user, query, now) {
   if (/эффективност[ьи] помощника|отч[её]т по помощнику/iu.test(query)) {
     if (!managesTasks(user)) return denied;
     const counts = db.prepare(`SELECT COUNT(*) total, COUNT(h.message_id) forwarded
@@ -151,7 +184,7 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
 }
 
 function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
-  const result = resolveAssistantQuery(db, user, question);
+  const result = resolveAssistantQuery(db, user, question, Date.now(), true);
   if (result.status !== 'missing') return;
   const dutyRole = {position:'dispatcher',route:'logist',shift:'resource'}[result.topic];
   const owners = [];

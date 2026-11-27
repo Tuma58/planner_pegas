@@ -27,6 +27,17 @@ test('помощник читает источники и проверяет д�
     const now = Date.parse('2026-11-27T08:20:00Z');
     const ask = (question, user = reader) => resolveAssistantQuery(db, user, question, now);
 
+    db.exec('CREATE TABLE assistant_operations(operation_key TEXT PRIMARY KEY,steps TEXT)');
+    const combo = 'Где машина А123ВС58 и когда пересменка?';
+    assert.equal(resolveAssistantQuery(db,reader,combo,now,true).status,'answered');
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM assistant_operations').get().n,1);
+    assert.equal(ask(combo,guard).status,'denied');
+    db.exec('UPDATE vehicle_positions SET longitude=46');
+    assert.match(ask(combo).text,/46.00000/);
+    db.exec('UPDATE vehicle_positions SET longitude=45');
+    db.exec('DELETE FROM vehicle_positions');
+    assert.equal(ask(combo).status,'missing');
+    db.exec("INSERT INTO vehicle_positions VALUES(1,53.2,45,'2026-11-27T08:00:00Z')");
     assert.match(ask('Где ТС А123ВС58?').text, /53.20000.*45.00000/);
     assert.match(ask('Где машина A123BC58?').text, /устареть/);
     assert.equal(ask('Где ТС А123ВС58?', guard).status, 'denied');
