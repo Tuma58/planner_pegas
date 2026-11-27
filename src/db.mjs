@@ -1737,6 +1737,11 @@ function migrateColumns(db) {
     FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS assistant_language_pending ON assistant_language_jobs(created_at) WHERE state='pending';
+  CREATE TABLE IF NOT EXISTS assistant_agent_results (
+    user_id TEXT NOT NULL,request_key TEXT NOT NULL,result_json TEXT NOT NULL,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS assistant_operations (
     operation_key TEXT PRIMARY KEY, steps TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );

@@ -1,3 +1,5 @@
+import {agentIntent,agentSession} from './deepseek-agent.mjs';
+import { externalForecastStops } from './assistant-external-forecast.mjs';
 import { nearestCity } from './assistant-location.mjs';
 import { roadKm, settingsObject } from './db.mjs';
 import { scheduleAttendanceFor } from './schedule.mjs';
@@ -95,6 +97,7 @@ function forecast(db,user,query,now,calculation,tripId=null) {
   return {status:results.every(r=>r.status==='missing')?'missing':'answered',topic:'position',
     text:results.map((r,i)=>(i===0 && singleTrip?'Ближайшая выгрузка':'Выгрузка '+(i+1))+'. '+r.text).join('\n\n'),
     source:'Точки рейса · Pilot · норматив Планера',
+    [externalForecastStops]:results.map(r=>r[externalForecastStops]?.[0] ?? null),
     marginMinutes:margins.some(n=>n<0) || margins.length===results.length ? Math.min(...margins) : undefined};
 
   function estimate(target) {
@@ -124,7 +127,8 @@ function forecast(db,user,query,now,calculation,tripId=null) {
     const conclusion=plan<now ? 'Плановый срок уже прошёл. Прибытие в Планере не отмечено.' : delta<0 ? 'По нормативу машина рискует опоздать на '+duration+'.' : 'По нормативу машина успевает с запасом '+duration+'.';
     return {...answer(conclusion+(priorOverdue?' Прогноз условный: у предыдущей точки истёк плановый срок без отметки прибытия. Уточните прохождение точки.':'')+'\n'+prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
       '.\nОценка расстояния по координатам с дорожным коэффициентом: '+km+
-      ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера'),marginMinutes:delta};
+      ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера'),marginMinutes:delta,
+      [externalForecastStops]:[{marginMinutes:delta,remainingKm:km,pastDeadline:plan<now,priorUnconfirmed:priorOverdue}]};
   }
 }
 
@@ -325,7 +329,7 @@ const ownerSettings = {
   shift: 'ASSISTANT_SHIFT_OWNER'
 };
 
-export function saveAssistantQuestion(db, user, id, question, env, sendMessage, staff = {}) {
+export function saveAssistantQuestion(db, user, id, question, env, sendMessage, staff = {}, externalEnabled=false) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const { changes } = db.prepare(`INSERT INTO assistant_inbox(user_id,request_key,question)
@@ -348,7 +352,8 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
         const direct=resolveAssistantQuery(db,user,forecastContext(db,user,id,question));
         const linkedRecipient=managementIntent(question)==='task' && /(?:^|\s)(ему|ей)(?:\s|[.,?!]|$)/iu.test(question);
         const mixed = managementIntent(question) && /выгруз|позици|пересмен|координат|опоздан/iu.test(question);
-        needsModel=linkedRecipient || mixed || (direct.status==='missing' && !direct.topic) || (direct.status==='clarify' && !direct.direct);
+        const operational=externalEnabled && !managementIntent(question) && ['missing','clarify','analysis','answered'].includes(direct.status) && agentIntent(question).some(intent=>intent!=='location') && agentSession(db,user,question);
+        needsModel=operational || linkedRecipient || mixed || (direct.status==='missing' && !direct.topic) || (direct.status==='clarify' && !direct.direct);
       }
       if (needsModel) {
         db.prepare('INSERT INTO assistant_language_jobs(user_id,request_key,original) VALUES(?,?,?)').run(user.id,id,question);

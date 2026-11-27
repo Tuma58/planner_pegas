@@ -1,10 +1,11 @@
+import {agentSession,runDeepSeekAgent,renderAgentResult} from './deepseek-agent.mjs';
 import {managesTasks,taskSnapshot} from './assistant-reports.mjs';
 import {understandQuestion} from './assistant-language.mjs';
 import {assistantReply,finishAssistantQuestion} from './assistant-queries.mjs';
 
 // One inference at a time. The SQLite row survives shutdown until a complete
 // plan, any report snapshot and any handoff have committed together.
-export function languageWorker(db,{env,sendMessage,staffSettings,notify,understand=understandQuestion}) {
+export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey,understand=understandQuestion}) {
   let running=false;
   async function drain() {
     if (running || env.ASSISTANT_LANGUAGE_ENABLED!=='true') return;
@@ -18,6 +19,26 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,understa
           WHERE current.user_id=? AND current.request_key=? AND datetime(q.created_at)>=datetime(current.created_at,'-30 minutes')
           ORDER BY q.rowid DESC LIMIT 4`).all(job.user_id,job.request_key).reverse().map(row=>row.question);
         const start=Date.now();
+        if(agentKey){
+          const key=agentKey();
+          const session=key && agentSession(db,{id:job.user_id},job.original,history);
+          if(session){
+            let result;
+            try {
+              result=await runDeepSeekAgent(session,key,fetch,()=>agentKey()===key);
+            } catch {
+              result={external:false,calls:[],steps:[],conclusion:'Доступ к данным изменился. Повторите запрос.',fingerprint:''};
+            }
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              db.prepare('INSERT OR REPLACE INTO assistant_agent_results VALUES(?,?,?)').run(job.user_id,job.request_key,JSON.stringify({...result,context:history.slice(-1)}));
+              db.prepare("UPDATE assistant_language_jobs SET state='ready',operations=?,elapsed_ms=? WHERE user_id=? AND request_key=?").run('["external_agent"]',Date.now()-start,job.user_id,job.request_key);
+              db.exec('COMMIT');
+            } catch(error){db.exec('ROLLBACK');throw error;}
+            notify(job.user_id);
+            continue;
+          }
+        }
         let plan=null,state='unknown';
         try {
           plan=await understand(job.original,history,env);
@@ -55,6 +76,12 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,understa
 export function languageReply(db,user,id,question,calculation) {
   const job=db.prepare('SELECT state,extra_queries,operations,original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
   if (job?.state==='pending') return {status:'processing',text:'Разбираю вопрос…'};
+  if(job?.operations==='["external_agent"]'){
+    const row=db.prepare('SELECT result_json FROM assistant_agent_results WHERE user_id=? AND request_key=?').get(user.id,id);
+    if(!row) return {status:'missing',text:'Ответ недоступен.'};
+    const result=JSON.parse(row.result_json);
+    return renderAgentResult(agentSession(db,user,job.original,result.context),result);
+  }
   // Старые версии переписывали запрос о водителе в номер машины.
   // При наличии оригинала сверяем график самого водителя.
   const current=job?.operations==='["shift"]' && /пересмен\p{L}*\s+у\s+\p{L}/iu.test(job.original) ? job.original : question;

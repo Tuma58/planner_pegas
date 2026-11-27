@@ -650,6 +650,7 @@ function renderIntegration() {
       <label class="field">API-ключ DeepSeek<input id="deepseekKey" type="password" autocomplete="new-password" maxlength="2048"></label>
       <div class="actions"><button class="button" type="button" id="deepseekSave" disabled>Сохранить ключ</button>
         <button class="button ghost" type="button" id="deepseekCheck" ${cfg.deepseek?.hasKey ? '' : 'disabled'}>Проверить соединение</button></div>
+      <label class="check"><input id="deepseekMode" type="checkbox" ${cfg.deepseek?.enabled?'checked':''} ${cfg.deepseek?.checkedAt?'':'disabled'}> Использовать в помощнике</label>
       <p class="muted" role="status" id="deepseekStatus">${cfg.deepseek?.hasKey ? 'Ключ сохранён.' : 'Ключ ещё не задан.'}
       ${cfg.deepseek?.checkedAt ? 'Последняя успешная проверка: '+formatDate(cfg.deepseek.checkedAt,{ dateStyle:'short',timeStyle:'short' }) : ''}</p>`,
       { span: 's6' }),
@@ -767,6 +768,16 @@ function renderIntegration() {
     saveKey.disabled = !keyField.value.trim();
     checkKey.disabled = !cfg.deepseek?.hasKey || Boolean(keyField.value.trim());
   }
+  const mode=byId('deepseekMode');
+  mode.onchange=async()=>{
+    mode.disabled=true;
+    const enabled=mode.checked;
+    try {
+      await api('/api/admin/integration/deepseek/mode',{method:'PUT',body:JSON.stringify({enabled})});
+      keyStatus.textContent=enabled?'DeepSeek включён в помощнике.':'DeepSeek отключён в помощнике.';
+    } catch(error){ mode.checked=!enabled; keyStatus.textContent=error.message; }
+    finally { mode.disabled=false; }
+  };
   keyField.oninput = updateKeyButtons;
   async function deepseekAction(save) {
     saveKey.disabled = checkKey.disabled = keyField.disabled = true;
@@ -775,9 +786,11 @@ function renderIntegration() {
         await api('/api/admin/integration/deepseek',{method:'PUT',body:JSON.stringify({key:keyField.value.trim()})});
         keyField.value = '';
         cfg.deepseek = {hasKey:true};
+        mode.checked=false; mode.disabled=true;
         keyStatus.textContent = 'Ключ сохранён. Можно проверить соединение.';
       } else {
         await api('/api/admin/integration/deepseek/test',{method:'POST'});
+        mode.disabled=false;
         keyStatus.textContent = 'Соединение с DeepSeek подтверждено.';
       }
     } catch (error) { keyStatus.textContent = error.message; }

@@ -8557,7 +8557,11 @@ function parkReportData(from, to) {
 }
 
 const assistantListeners = new Map();
-const runLanguageJobs=languageWorker(db,{env:process.env,sendMessage,
+function agentKey(){
+  const connector=db.prepare("SELECT token_cipher FROM integration_connectors WHERE id='deepseek' AND enabled=1 AND last_success_at IS NOT NULL").get();
+  return connector && decryptSecret(connector.token_cipher,config.appSecret);
+}
+const runLanguageJobs=languageWorker(db,{env:process.env,sendMessage,agentKey,
   staffSettings:()=>settingsObject(db).staff || {},
   notify:userId=>{ for (const stream of assistantListeners.get(userId)||[]) stream.write('data: {}\n\n'); }
 });
@@ -9993,7 +9997,7 @@ async function api(request, response, url) {
       if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id) || !question || question.length > 500) {
         return errorJson(response, 422, 'Введите вопрос длиной до 500 символов');
       }
-      saveAssistantQuestion(db, user, id, question, process.env, sendMessage,settingsObject(db).staff || {});
+      saveAssistantQuestion(db, user, id, question, process.env, sendMessage,settingsObject(db).staff || {},Boolean(agentKey()));
       runLanguageJobs();
       return json(response, 202, { id });
     }
@@ -17701,7 +17705,7 @@ async function api(request, response, url) {
         WHERE a.ends_at > datetime('now','-30 days') ORDER BY a.starts_at`).all(),
       periodSnapshots: db.prepare('SELECT * FROM period_snapshots ORDER BY period_start DESC').all(),
       network: { currentIp: requestIp(request) },
-      integration: { ...integrationPublic(), deepseek: db.prepare(`SELECT token_cipher IS NOT NULL AS hasKey,
+      integration: { ...integrationPublic(), deepseek: db.prepare(`SELECT token_cipher IS NOT NULL AS hasKey,enabled,
         last_success_at AS checkedAt FROM integration_connectors WHERE id='deepseek'`).get() || { hasKey:false } },
       mappings: db.prepare('SELECT * FROM integration_mappings ORDER BY entity').all(),
       jobs: db.prepare('SELECT * FROM sync_jobs ORDER BY started_at DESC LIMIT 30').all(),
@@ -17818,6 +17822,16 @@ async function api(request, response, url) {
     }, requestIp(request));
     return json(response, 200, { ok: true });
   }
+  if(request.method==='PUT' && pathname==='/api/admin/integration/deepseek/mode'){
+    const user=requirePermission(request,response,'integration:write');
+    if(!user) return;
+    const body=await readJson(request,1024);
+    if(typeof body?.enabled!=='boolean') return errorJson(response,422,'Укажите режим помощника.');
+    const updated=db.prepare("UPDATE integration_connectors SET enabled=? WHERE id='deepseek' AND (?=0 OR (token_cipher IS NOT NULL AND last_success_at IS NOT NULL))").run(+body.enabled,+body.enabled);
+    if(!updated.changes) return errorJson(response,409,'Сначала сохраните ключ и проверьте соединение.');
+    audit(db,user,'update','integration','deepseek',{assistantEnabled:body.enabled},requestIp(request));
+    return json(response,200,{ok:true});
+  }
   if ((request.method === 'PUT' && pathname === '/api/admin/integration/deepseek') ||
       (request.method === 'POST' && pathname === '/api/admin/integration/deepseek/test')) {
     const user = requirePermission(request, response, 'integration:write');
@@ -17827,7 +17841,7 @@ async function api(request, response, url) {
       const key = typeof body?.key === 'string' ? body.key.trim() : '';
       if (!/^[!-~]{1,2048}$/.test(key)) return errorJson(response,422,'Введите API-ключ DeepSeek без пробелов.');
       db.prepare(`INSERT INTO integration_connectors(id,name,token_cipher) VALUES('deepseek','DeepSeek',?)
-        ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher,last_success_at=NULL,
+        ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher,last_success_at=NULL,enabled=0,
         updated_at=CURRENT_TIMESTAMP`).run(encryptSecret(key,config.appSecret));
       audit(db,user,'update','integration','deepseek',{keySaved:true},requestIp(request));
       return json(response,200,{ok:true});

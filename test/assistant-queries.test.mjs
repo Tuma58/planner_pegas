@@ -1,3 +1,4 @@
+import {externalForecastPayload} from '../src/assistant-external-forecast.mjs';
 import {nearestCity} from '../src/assistant-location.mjs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -145,6 +146,14 @@ test('диалог «где 287?» → прогноз выгрузки → ра�
     assert.equal(ask('1').source,'Pilot');
     assert.match(ask('2').text,/13 км/);
     assert.match(ask('4').text,/успевает с запасом/);
+    db.prepare('UPDATE trips SET order_no=?').run('Ставка 77000');
+    const question='287 успевает на выгрузку? Зарплата 55000.';
+    const withMoney=assistantReply(db,{id:'u',active:1,role:'dispatcher'},'2',question,()=>({techSpeedKmh:50}));
+    const outgoing=externalForecastPayload(withMoney);
+    assert.equal(outgoing.operation,'assess_unloading_forecast');
+    assert.deepEqual(Object.keys(outgoing.stops[0]).sort(),['marginMinutes','pastDeadline','priorUnconfirmed','remainingKm','state']);
+    assert.doesNotMatch(JSON.stringify(outgoing),/Ставка|Зарплата|77000|55000|287|База/u);
+    assert.equal(externalForecastPayload(ask('4','guard')),null);
     assert.equal(ask('4','guard').status,'denied');
     db.exec("UPDATE vehicle_positions SET fixed_at='2020-01-01T00:00:00Z'");
     assert.match(ask('4').text,/свежая позиция/);
