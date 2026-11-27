@@ -1,3 +1,4 @@
+import { processAnalysis } from './assistant-analysis.mjs';
 import { languageReply, languageWorker } from './assistant-language-worker.mjs';
 import { exportTaskReport, managesTasks } from './assistant-reports.mjs';
 import { assistantReply, clarifyQuestion, knowledgeAudiences, knowledgePhrase, saveAssistantQuestion } from './assistant-queries.mjs';
@@ -10035,6 +10036,19 @@ async function api(request, response, url) {
           .run(user.id, assistantResult[1], reply.messageId);
       }
       return json(response, 200, { ok: true });
+    }
+    if (reply.analysis && request.method==='GET') {
+      const job=db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1]);
+      const analysis=await processAnalysis(job?.original || row.question,async path=>{
+        const readUrl=new URL(path,'http://planner.local');
+        const internal={method:'GET',url:path,headers:request.headers,socket:request.socket};
+        let status=500,data;
+        await api(internal,{writeHead(code){status=code;},end(body){data=JSON.parse(body);}},readUrl);
+        return {status,data};
+      });
+      const text=reply.text.replace('Анализ доступных рабочих данных',()=>analysis.text);
+      return json(response,200,{...reply,text,source:[reply.source,analysis.source].filter(Boolean).join(' · '),
+        status:reply.status==='analysis' ? analysis.status : reply.status});
     }
     return json(response, 200, reply);
   }

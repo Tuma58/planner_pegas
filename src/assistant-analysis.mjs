@@ -1,0 +1,74 @@
+// Each path below goes through its regular authenticated GET handler.
+// Only labelled facts are projected into the answer; source payloads stay internal.
+const number=value=>Number(value).toLocaleString('ru-RU',{maximumFractionDigits:1});
+const fact=(text,attention=false)=>({text,attention});
+const sources=[
+  {name:'Контроль процессов', path:'/api/process-control', match:/процесс|ситуаци|отклонени|стык|состояни.*планер/iu,
+    facts(data,query) {
+      const tokens=query.toLowerCase().match(/[а-яё]{4,}/gu)||[];
+      const specific=tokens.filter(word=>! /^(?:процесс|планер|проанализ|проанали|анализ|состояни|ситуаци|отклонени|сделай|вывод)/u.test(word));
+      const selected=data.processes.filter(p=>specific.some(word=>p.title.toLowerCase().includes(word.slice(0,5))));
+      const items=selected.length ? selected : data.processes;
+      const bad=items.filter(p=>p.status==='bad');
+      const blind=items.filter(p=>p.status==='none');
+      const result=[fact('На '+data.day+' проверено процессов: '+items.length+'. С отклонением: '+bad.length+'. Без оценки: '+blind.length+'.',bad.length>0)];
+      for (const p of bad.slice(0,4)) {
+        const checks=p.checks.filter(c=>c.value!=null).slice(0,3).map(c=>c.label+' — '+c.value+' '+(c.unit||''));
+        result.push(fact(p.title+'. '+checks.join(', '),true));
+      }
+      return result;
+    }},
+  {name:'Моё рабочее место',path:'/api/arm',match:/работ|смен|задач|эффективност|нагрузк/iu,
+    facts(data) {
+      const items=data.zones.analysis.filter(x=>x.kind==='metric' && x.value!=null);
+      const overdue=[...data.zones.tasks,...data.given].filter(x=>x.kind==='task' && x.tone==='neg');
+      return [fact('В рабочем месте просроченных открытых задач: '+overdue.length+'.',overdue.length>0),
+        ...items.map(x=>fact(x.label+' — '+number(x.value)+' '+(x.unit||'')+(x.norm!=null?' при нормативе '+number(x.norm):'')+'. '+(x.note||''),['neg','warn'].includes(x.tone)))];
+    }},
+  {name:'Пульс дня',path:'/api/tablo-pulse',match:/показател|динамик|норматив|общая картина/iu,
+    facts:d=>d.quotes.filter(q=>q.value!=null && q.norm!=null).map(q=>fact(q.label+' на '+d.today+' — '+number(q.value)+' '+q.unit+', медиана предыдущих дней — '+number(q.norm)+'.',q.tone==='bad'))},
+  {name:'Ресурс за день',path:'/api/reports/resource-day',match:/парк|ресурс|сцепк|экипаж/iu,
+    facts:d=>[fact('На '+d.day+' в парке '+d.fleet+' ТС. '+d.order.filter(k=>d.counters[k]>0).map(k=>d.titles[k]+' — '+d.counters[k]).join(', ')+'.')]},
+  {name:'Ремзона',path:'/api/repairs',match:/ремонт|ремзон|техготовност/iu,
+    facts:d=>[fact('В очереди на ремонт: '+d.items.filter(r=>r.status==='queued').length+'. В работе: '+d.items.filter(r=>r.status==='in_progress').length+'. Открытые запросы на выпуск: '+d.releaseRequests.filter(r=>r.status==='open').length+'.')]},
+  {name:'Выпуск',path:'/api/release',match:/выпуск|техконтрол/iu,
+    facts:({summary:s})=>[fact('В окне выпуска '+s.total+' ТС, опаздывают '+s.late+', в зоне риска '+s.risk+'.',s.late+s.risk>0)]},
+  {name:'Безопасность движения',path:'/api/safety',match:/бдд|безопасност|дтп/iu,
+    facts:d=>[fact('За '+d.from+' — '+d.to+' зарегистрировано ДТП: '+d.summary.dtp+'. Открытые события: '+d.summary.open+'. Требуют внимания сроки документов: '+d.summary.termsDue+'.',d.summary.open>0)]},
+  {name:'Клиенты и расчёты',path:'/api/crm/summary',match:/клиент|долг|дебитор|договор/iu,
+    facts:d=>[fact('На '+d.today+' клиентов с рейсами: '+d.coverage.withTrips+', с договором: '+d.coverage.withContract+'.'),...(d.totals?.overdueCount!=null?[fact('Просроченных оплат: '+d.totals.overdueCount+'.',d.totals.overdueCount>0)]:[])]},
+  {name:'Центры финансовой ответственности',path:'/api/cfo',match:/финанс|затрат|расход|прибыл|цфо/iu,
+    facts:d=>d.total?[fact('За '+d.from+' — '+d.to+' выручка '+number(d.total.revenue)+' ₽, затраты '+number(d.total.costs)+' ₽, результат '+number(d.total.profit)+' ₽.',d.total.profit<0)]:
+      d.centers.filter(c=>Number.isFinite(c.net)).map(c=>fact(c.name+': затраты '+number(c.net)+' ₽ за '+d.from+' — '+d.to+'.'))},
+  {name:'ФОТ водителей',path:'/api/payroll',match:/фот|зарплат|ведомост/iu,
+    facts:d=>[fact('За '+d.from+' — '+d.to+' в ведомости '+d.totals.drivers+' водителей. К выплате '+number(d.totals.payable)+' ₽.')]},
+  {name:'Движение персонала',path:'/api/turnover',match:/текучест|кадр|увольнен/iu,
+    facts:d=>[fact('За '+d.from+' — '+d.to+' принято '+d.hired+', уволено '+d.fired+'.',d.fired>d.hired)]},
+  {name:'Склад запчастей',path:'/api/parts/to-buy',match:/запчаст|склад|закуп/iu,
+    facts:d=>[fact('На '+d.today+' требуется пополнение по '+d.items.length+' позициям склада.',d.items.length>0)]}
+];
+
+export async function processAnalysis(query,read,now=new Date()) {
+  query=query.replace(/^Анализ процессов Планера\s*/iu,'');
+  const selected=sources.filter(source=>source.match.test(query));
+  const scope=selected.some(s=>s!==sources[0]) ? selected : sources;
+  const facts=[],unavailable=[];
+  let denied=0;
+  for (const source of scope) {
+    try {
+      const {status,data}=await read(source.path);
+      if (status===401 || status===403) {denied++; continue;}
+      if (status!==200) {unavailable.push(source.name);continue;}
+      for (const item of source.facts(data,query)) facts.push({...item,source:source.name});
+    } catch {unavailable.push(source.name);}
+  }
+  if (!facts.length && denied===scope.length) return {status:'denied',text:'Для этого анализа требуется доступ к выбранным экранам.'};
+  if (!facts.length) return {status:'missing',text:'Недостаточно доступных показателей для вывода.'};
+  const priority=facts.filter(f=>f.attention);
+  const lead=priority[0] || facts[0];
+  const rest=facts.filter(f=>f!==lead);
+  return {status:'answered',text:'Вывод. '+lead.text+' ('+lead.source+')'+
+    (rest.length?'\n\n'+rest.map(f=>f.source+' · '+f.text).join('\n'):'')+
+    (unavailable.length?'\nНе удалось прочитать: '+unavailable.join(', ')+'.':''),
+    source:'Срез Планера на '+now.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'};
+}

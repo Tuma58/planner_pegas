@@ -1,3 +1,4 @@
+import {nearestCity} from '../src/assistant-location.mjs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -33,12 +34,12 @@ test('помощник читает источники и проверяет д�
     assert.equal(db.prepare('SELECT COUNT(*) n FROM assistant_operations').get().n,1);
     assert.equal(ask(combo,guard).status,'denied');
     db.exec('UPDATE vehicle_positions SET longitude=46');
-    assert.match(ask(combo).text,/46.00000/);
+    assert.ok(ask(combo).text.includes(nearestCity(53.2,46).km+' км'));
     db.exec('UPDATE vehicle_positions SET longitude=45');
     db.exec('DELETE FROM vehicle_positions');
     assert.equal(ask(combo).status,'missing');
     db.exec("INSERT INTO vehicle_positions VALUES(1,53.2,45,'2026-11-27T08:00:00Z')");
-    assert.match(ask('Где ТС А123ВС58?').text, /53.20000.*45.00000/);
+    assert.match(ask('Где ТС А123ВС58?').text, /До Пензы примерно/);
     assert.match(ask('Где машина A123BC58?').text, /устареть/);
     assert.equal(ask('Где ТС А123ВС58?', guard).status, 'denied');
     assert.equal(ask('Где ТС?').status, 'clarify');
@@ -48,7 +49,7 @@ test('помощник читает источники и проверяет д�
     db.exec(`INSERT INTO vehicles VALUES (2,'р287ма58'),(3,'А770ВС287');
       INSERT INTO vehicle_positions VALUES (2,53.1,45.2,'2026-11-27T08:19:00Z')`);
     for (const question of ['где 287?', 'ГДЕ 287?', 'Где Р287МА58?', 'Где P287MA58?']) {
-      assert.match(ask(question).text,/р287ма58.*53.10000, 45.20000/iu);
+      assert.match(ask(question).text,/р287ма58.*До Пензы примерно/iu);
     }
     assert.equal(ask('где 287?',guard).status,'denied');
     db.exec("INSERT INTO vehicles VALUES (4,'К287ХТ58')");
@@ -148,4 +149,13 @@ test('диалог «где 287?» → прогноз выгрузки → ра�
     db.exec("INSERT INTO trip_stops SELECT trip_id,2,kind,point,planned_arrival,NULL,NULL FROM trip_stops");
     assert.equal(ask('4').status,'clarify');
   } finally { db.close(); }
+});
+
+test('ориентир Pilot: Омск, точная граница между городами и отсутствующие координаты',()=>{
+  assert.equal(nearestCity(54.99,73.37).genitive,'Омска');
+  const two=[['А','А',55,40],['Б','Б',55,42]];
+  assert.equal(nearestCity(55,40.9999,two).name,'А');
+  assert.equal(nearestCity(55,41.0001,two).name,'Б');
+  assert.equal(nearestCity(55,40,two).km,0);
+  assert.equal(nearestCity(null,40,two),null);
 });

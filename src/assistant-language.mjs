@@ -3,6 +3,7 @@ const catalog = {
   position: 'последняя позиция машины по Pilot',
   shift: 'плановая пересменка экипажа',
   forecast: 'успевает ли машина к выгрузке, время прибытия, запас или опоздание',
+  analysis: 'состояние рабочих процессов, показатели и отклонения, вывод по отделу, эксплуатации, финансам или безопасности',
   risks: 'список рисков опоздания для моих закреплённых активных рейсов',
   distance: 'километраж между двумя пунктами',
   task: 'подготовить карточку поручения для подтверждения',
@@ -69,6 +70,7 @@ export function validatePlan(plan, question, history = []) {
       case 'position': reads.push('Где'+(plate || ' ТС')+'?'); break;
       case 'shift': reads.push('Когда пересменка'+plate+'?'); break;
       case 'forecast': reads.push('Успевает на выгрузку'+plate+(stop?' точка '+stop:'')+'?'); break;
+      case 'analysis': reads.push('Анализ процессов Планера '+question); break;
       case 'risks': reads.push('Риски выгрузки по закреплённым за мной рейсам'); break;
       case 'distance':
         if (!origin || !destination) return null;

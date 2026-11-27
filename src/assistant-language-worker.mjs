@@ -72,5 +72,6 @@ export function languageReply(db,user,id,question,calculation) {
       AND datetime(q.created_at)>=datetime(current.created_at,'-30 minutes') ORDER BY q.rowid DESC LIMIT 1`).get(user.id,id);
     recipientId=prior?.to_user_id;
   }
-  return {...primary,recipientId,languageRead:true,hasReport:managesTasks(user) && JSON.parse(job.operations).includes('report'),text:[primary.text,...extra.map(r=>r.text)].join('\n')};
+  const parts=[primary,...extra];
+  return {...primary,analysis:parts.some(r=>r.analysis),recipientId,languageRead:true,hasReport:managesTasks(user) && JSON.parse(job.operations).includes('report'),text:[primary.text,...extra.map(r=>r.text)].join('\n')};
 }

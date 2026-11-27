@@ -20,7 +20,7 @@ async function mount() {
   const dialog = document.createElement('dialog');
   dialog.className = 'assistant-dialog';
   dialog.setAttribute('aria-label', 'Помощник');
-  dialog.innerHTML = '<div class="assistant-heading"><strong>Помощник</strong><button type="button" class="icon-button" aria-label="Закрыть">×</button></div><form><label for="assistant-question">Вопрос по Планеру</label><textarea id="assistant-question" required maxlength="500" rows="3"></textarea><button class="button" type="submit">Отправить</button></form><p role="status"></p><div class="assistant-answer"></div><details><summary>История</summary><ul></ul></details>';
+  dialog.innerHTML = '<div class="assistant-heading"><strong>Помощник</strong><button type="button" class="icon-button" aria-label="Свернуть помощника" title="Свернуть помощника">×</button></div><form><label for="assistant-question">Вопрос по Планеру</label><textarea id="assistant-question" required maxlength="500" rows="3"></textarea><button class="button" type="submit">Отправить</button></form><p role="status"></p><div class="assistant-answer"></div><details><summary>История</summary><ul></ul></details>';
   document.body.append(dialog);
   const form = dialog.querySelector('form');
   const field = dialog.querySelector('textarea');
@@ -170,7 +170,6 @@ async function mount() {
       field.value = '';
       history.items = [{ id, question }, ...history.items.filter(item => item.id !== id)].slice(0, 30);
       renderHistory();
-      dialog.close();
       await openResult(id, true);
     } catch (error) {
       status.textContent = error.message;

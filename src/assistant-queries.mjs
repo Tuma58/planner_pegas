@@ -1,3 +1,4 @@
+import { nearestCity } from './assistant-location.mjs';
 import { roadKm, settingsObject } from './db.mjs';
 import { transitHours } from './planner-service.mjs';
 import { managesTasks, managementIntent, taskSnapshot } from './assistant-reports.mjs';
@@ -100,7 +101,8 @@ function forecast(db,user,query,now,calculation) {
   }
   const hours=transitHours(km,calculation ? calculation() : settingsObject(db).calculation,pending.length-1);
   const eta=now+hours*3600000,delta=Math.round((plan-eta)/60000);
-  return {...answer(prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
+  const conclusion=delta<0 ? 'По нормативу машина рискует опоздать на '+Math.abs(delta)+' мин.' : 'По нормативу машина успевает с запасом '+delta+' мин.';
+  return {...answer(conclusion+'\n'+prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
     '. '+(delta>=0?'Расчётный запас ':'Расчётное опоздание ')+Math.abs(delta)+' мин.\nОценка расстояния по координатам с дорожным коэффициентом: '+km+
     ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера'),marginMinutes:delta};
 }
@@ -142,6 +144,9 @@ export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,c
 }
 
 function resolveSingleQuery(db, user, query, now, calculation) {
+  if (query.startsWith('Анализ процессов Планера') || /^(?:проанализируй|оцени|сделай вывод).*?(?:процесс|ситуаци|парк|смен|работу|финанс|показател|задолжен)/iu.test(query)) {
+    return {status:'analysis',analysis:true,text:'Анализ доступных рабочих данных'};
+  }
   if (query==='Риски выгрузки по закреплённым за мной рейсам') {
     if (!hasPermission(user,'planner:read')) return denied;
     const vehicles=db.prepare(`SELECT DISTINCT v.plate FROM dispatch_assignments a
@@ -219,8 +224,11 @@ function resolveSingleQuery(db, user, query, now, calculation) {
   }
   const row = db.prepare('SELECT latitude, longitude, fixed_at FROM vehicle_positions WHERE vehicle_id=?').get(vehicle.id);
   if (!row || row.latitude == null || row.longitude == null) return missingFor('position');
-  const fresh = Number.isFinite(Date.parse(row.fixed_at)) && now - Date.parse(row.fixed_at) < 15 * 60_000;
-  return answer(`${vehicle.plate}. ${row.latitude.toFixed(5)}, ${row.longitude.toFixed(5)}.
+  const city=nearestCity(row.latitude,row.longitude);
+  if (!city) return missingFor('position');
+  const age=now-Date.parse(row.fixed_at);
+  const fresh=Number.isFinite(age) && age>=0 && age<15*60000;
+  return answer(`${vehicle.plate}. ${city.km===0 ? "У центра города "+city.name : "До "+city.genitive+" примерно "+city.km+" км"}.
 Позиция на ${formatTime(row.fixed_at)}.${fresh ? '' : ' Данные могли устареть.'}`, 'Pilot');
 }
 
