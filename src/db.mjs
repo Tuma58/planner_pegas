@@ -1728,6 +1728,15 @@ function migrateColumns(db) {
     PRIMARY KEY(user_id, request_key)
   );
   CREATE INDEX IF NOT EXISTS idx_assistant_inbox_history ON assistant_inbox(user_id, created_at);
+  CREATE TABLE IF NOT EXISTS assistant_language_jobs (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, original TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', operations TEXT NOT NULL DEFAULT '[]',
+    extra_queries TEXT NOT NULL DEFAULT '[]', elapsed_ms INTEGER, opened INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS assistant_language_pending ON assistant_language_jobs(created_at) WHERE state='pending';
   CREATE TABLE IF NOT EXISTS assistant_operations (
     operation_key TEXT PRIMARY KEY, steps TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );

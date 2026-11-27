@@ -1,3 +1,4 @@
+import { languageReply, languageWorker } from './assistant-language-worker.mjs';
 import { exportTaskReport, managesTasks } from './assistant-reports.mjs';
 import { assistantReply, clarifyQuestion, knowledgeAudiences, knowledgePhrase, saveAssistantQuestion } from './assistant-queries.mjs';
 import http from 'node:http';
@@ -8554,6 +8555,10 @@ function parkReportData(from, to) {
 }
 
 const assistantListeners = new Map();
+const runLanguageJobs=languageWorker(db,{env:process.env,sendMessage,
+  staffSettings:()=>settingsObject(db).staff || {},
+  notify:userId=>{ for (const stream of assistantListeners.get(userId)||[]) stream.write('data: {}\n\n'); }
+});
 
 function assistantEvents(request, response, user) {
   response.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});
@@ -9967,11 +9972,13 @@ async function api(request, response, url) {
     const user = requireUser(request, response);
     if (!user) return;
     if (request.method === 'GET') {
-      const items = db.prepare(`SELECT q.request_key id, q.question,
+      const items = db.prepare(`SELECT q.request_key id, COALESCE(l.original,q.question) question,
+          COALESCE(l.state<>'pending' AND l.opened=0,0) languageUnread,
           EXISTS(SELECT 1 FROM messages m WHERE m.reply_to_id=h.message_id
             AND m.author_id=h.recipient_id AND m.recipient_id=q.user_id AND m.chat_id IS NULL
             AND m.deleted_at IS NULL AND trim(m.text) <> '' AND m.id>COALESCE(r.message_id,0)) unread
         FROM assistant_inbox q
+        LEFT JOIN assistant_language_jobs l USING(user_id,request_key)
         LEFT JOIN assistant_handoffs h USING(user_id,request_key)
         LEFT JOIN assistant_reply_reads r USING(user_id,request_key)
         WHERE q.user_id=? ORDER BY q.created_at DESC, q.rowid DESC LIMIT 30`).all(user.id);
@@ -9985,6 +9992,7 @@ async function api(request, response, url) {
         return errorJson(response, 422, 'Введите вопрос длиной до 500 символов');
       }
       saveAssistantQuestion(db, user, id, question, process.env, sendMessage,settingsObject(db).staff || {});
+      runLanguageJobs();
       return json(response, 202, { id });
     }
   }
@@ -10008,15 +10016,18 @@ async function api(request, response, url) {
     if (!user) return;
     const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id, assistantResult[1]);
     if (!row) return errorJson(response, 404, 'Запрос не найден');
-    const reply = assistantReply(db, user, assistantResult[1], row.question,liveCalc);
+    const reply = languageReply(db, user, assistantResult[1], row.question,liveCalc);
     if (request.method === 'POST') {
       const body = await readJson(request, 4096);
       if (typeof body?.detail === 'string') {
         const detail = body.detail.trim();
-        if (!detail || typeof body.original !== 'string' || !clarifyQuestion(db,user,assistantResult[1],body.original,detail,process.env,sendMessage,settingsObject(db).staff || {})) {
+        if (!detail || typeof body.original !== 'string' || !clarifyQuestion(db,user,assistantResult[1],(db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1])?.original===body.original ? row.question : body.original),detail,process.env,sendMessage,settingsObject(db).staff || {})) {
           return errorJson(response,409,'Откройте запрос ещё раз и проверьте уточнение');
         }
         return json(response,200,{ok:true});
+      }
+      if (body?.languageRead === true) {
+        db.prepare("UPDATE assistant_language_jobs SET opened=1 WHERE user_id=? AND request_key=? AND state<>'pending'").run(user.id,assistantResult[1]);
       }
       if (reply.messageId && body?.messageId === reply.messageId) {
         db.prepare(`INSERT INTO assistant_reply_reads(user_id,request_key,message_id) VALUES(?,?,?)
@@ -18241,6 +18252,7 @@ export const server = http.createServer(async (request, response) => {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(config.port, config.host, () => {
+    runLanguageJobs();
     console.log(`Пегас-Авто · Планер: http://${config.host}:${config.port}`);
     if (!config.isProduction && config.admin.password === 'ChangeMe-2026!') {
       console.warn('Первый вход: admin / ChangeMe-2026! — смените пароль в настройках.');

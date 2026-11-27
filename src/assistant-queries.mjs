@@ -100,9 +100,9 @@ function forecast(db,user,query,now,calculation) {
   }
   const hours=transitHours(km,calculation ? calculation() : settingsObject(db).calculation,pending.length-1);
   const eta=now+hours*3600000,delta=Math.round((plan-eta)/60000);
-  return answer(prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
+  return {...answer(prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
     '. '+(delta>=0?'Расчётный запас ':'Расчётное опоздание ')+Math.abs(delta)+' мин.\nОценка расстояния по координатам с дорожным коэффициентом: '+km+
-    ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера');
+    ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера'),marginMinutes:delta};
 }
 
 function composeVehicleAnswer(db,user,query,now,learn) {
@@ -138,18 +138,40 @@ export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,c
     const composed = composeVehicleAnswer(db,user,query,now,learn);
     if (composed) return composed;
   }
-  return resolveSingleQuery(db,user,query,now);
+  return resolveSingleQuery(db,user,query,now,calculation);
 }
 
-function resolveSingleQuery(db, user, query, now) {
+function resolveSingleQuery(db, user, query, now, calculation) {
+  if (query==='Риски выгрузки по закреплённым за мной рейсам') {
+    if (!hasPermission(user,'planner:read')) return denied;
+    const vehicles=db.prepare(`SELECT DISTINCT v.plate FROM dispatch_assignments a
+      JOIN trips t ON t.id=a.trip_id JOIN vehicles v ON v.id=t.vehicle_id
+      WHERE t.status='run' AND a.name=? ORDER BY v.plate`).all(user.full_name || '');
+    if (!vehicles.length) return answer('За вами нет закреплённых активных рейсов.','Диспетчерская');
+    const lines=[];
+    let unknown=0;
+    for (const vehicle of vehicles) {
+      const result=forecast(db,user,'Успевает на выгрузку ТС '+vehicle.plate+'?',now,calculation);
+      if (result.marginMinutes<0) lines.push(result.text);
+      else if (!Number.isFinite(result.marginMinutes)) {
+        unknown++;
+        lines.push(vehicle.plate+' · '+result.text);
+      }
+    }
+    return answer('Проверено закреплённых машин: '+vehicles.length+'. Требуют уточнения: '+unknown+'.\n'+
+      (lines.join('\n') || 'Расчётных опозданий нет.'),'Диспетчерская · Pilot · норматив Планера');
+  }
   if (/эффективност[ьи] помощника|отч[её]т по помощнику/iu.test(query)) {
     if (!managesTasks(user)) return denied;
     const counts = db.prepare(`SELECT COUNT(*) total, COUNT(h.message_id) forwarded
       FROM assistant_inbox q LEFT JOIN assistant_handoffs h USING(user_id,request_key)
       WHERE datetime(q.created_at)>=datetime('now','-30 days')`).get();
     const learned = db.prepare('SELECT COUNT(*) count FROM assistant_search_examples').get().count;
+    const model=db.prepare(`SELECT COUNT(*) total,SUM(state='ready') ready,SUM(state='unavailable') failures,ROUND(AVG(elapsed_ms)) ms
+      FROM assistant_language_jobs WHERE state<>'pending' AND datetime(created_at)>=datetime('now','-30 days')`).get();
     return answer('За 30 дней вопросов: '+counts.total+', передано ответственным: '+counts.forwarded+
-      '. Формулировок в библиотеке: '+learned+'.','Журнал помощника');
+      '. Формулировок в библиотеке: '+learned+'. Модель разобрала '+(model.ready||0)+' из '+model.total+
+      ' сложных вопросов. Сбоев: '+(model.failures||0)+'. Среднее время обработки: '+(model.ms||0)+' мс.','Журнал помощника');
   }
   const intent = managementIntent(query);
   if (intent) {
@@ -236,16 +258,31 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
   try {
     const { changes } = db.prepare(`INSERT INTO assistant_inbox(user_id,request_key,question)
       VALUES(?,?,?) ON CONFLICT(user_id,request_key) DO NOTHING`).run(user.id, id, question);
-    if (changes && managesTasks(user) && managementIntent(question) === 'report') {
-      const snapshot = taskSnapshot(db,user,question);
-      db.prepare('INSERT INTO assistant_reports VALUES(?,?,?)').run(user.id,id,JSON.stringify(snapshot));
+    if (changes) {
+      let needsModel=false;
+      if (env.ASSISTANT_LANGUAGE_ENABLED==='true') {
+        const direct=resolveAssistantQuery(db,user,forecastContext(db,user,id,question));
+        const linkedRecipient=managementIntent(question)==='task' && /(?:^|\s)(ему|ей)(?:\s|[.,?!]|$)/iu.test(question);
+        const mixed = managementIntent(question) && /выгруз|позици|пересмен|координат|опоздан/iu.test(question);
+        needsModel=linkedRecipient || mixed || (direct.status==='missing' && !direct.topic) || direct.status==='clarify';
+      }
+      if (needsModel) {
+        db.prepare('INSERT INTO assistant_language_jobs(user_id,request_key,original) VALUES(?,?,?)').run(user.id,id,question);
+      } else finishAssistantQuestion(db,user,id,question,env,sendMessage,staff);
     }
-    if (changes && !managementIntent(question)) handoffMissingQuery(db, user, id, question, env, sendMessage, staff);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+export function finishAssistantQuestion(db,user,id,query,env,sendMessage,staff,original=query) {
+  if (managesTasks(user) && managementIntent(query)==='report') {
+    const snapshot=taskSnapshot(db,user,query);
+    db.prepare('INSERT OR IGNORE INTO assistant_reports VALUES(?,?,?)').run(user.id,id,JSON.stringify(snapshot));
+  }
+  if (!managementIntent(query)) handoffMissingQuery(db,user,id,query,env,sendMessage,staff,original);
 }
 
 export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff) {
@@ -269,7 +306,7 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
   }
 }
 
-function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
+function handoffMissingQuery(db, user, id, question, env, sendMessage, staff,original=question) {
   const result = resolveAssistantQuery(db, user, forecastContext(db,user,id,question), Date.now(), true);
   if (result.status !== 'missing') return;
   const dutyRole = {position:'dispatcher',route:'logist',shift:'resource'}[result.topic];
@@ -299,7 +336,7 @@ function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
     if (!owner?.trim()) continue;
     const recipient = lookup.get(owner.trim(), user.id);
     if (!recipient || (result.topic && !hasPermission(recipient, 'planner:read'))) continue;
-    const message = sendMessage(db, user, { text: question, recipientId: recipient.id });
+    const message = sendMessage(db, user, { text: original, recipientId: recipient.id });
     if (!message.ok) throw new Error(message.error);
     db.prepare(`INSERT INTO assistant_handoffs(user_id,request_key,recipient_id,message_id)
       VALUES(?,?,?,?)`).run(user.id, id, recipient.id, message.id);

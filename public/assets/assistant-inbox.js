@@ -44,7 +44,7 @@ async function mount() {
       const entry = document.createElement('button');
       entry.type = 'button';
       entry.className = 'button ghost';
-      entry.textContent = item.question + (item.unread ? ' · Новый ответ' : '');
+      entry.textContent = item.question + ((item.unread || item.languageUnread) ? ' · Новый ответ' : '');
       entry.addEventListener('click', () => openResult(item.id));
       li.append(entry);
       return li;
@@ -54,7 +54,7 @@ async function mount() {
   function open() {
     if (!dialog.open) dialog.showModal();
     notice.hidden = true;
-    button.classList.toggle('has-result', history.items.some(item => item.unread));
+    button.classList.toggle('has-result', history.items.some(item => item.unread || item.languageUnread));
     if (renderedReply?.id === selected) markRead(renderedReply);
     field.focus();
   }
@@ -69,6 +69,10 @@ async function mount() {
       if (selected !== id) return;
       status.textContent = '';
       result.textContent = [reply.text, reply.source].filter(Boolean).join('\n');
+      if (reply.status === 'processing') {
+        setTimeout(() => { if (selected===id) openResult(id,announce); },1500);
+        return;
+      }
       if (reply.status === 'clarify') {
         const clarification = document.createElement('form');
         clarification.innerHTML = '<label>Уточнение<input required maxlength="300"></label><button type="submit" class="button">Уточнить</button>';
@@ -85,7 +89,7 @@ async function mount() {
         };
         result.append(clarification);
       }
-      if (reply.status === 'report') {
+      if (reply.status === 'report' || reply.hasReport) {
         for (const format of ['xlsx','pptx']) {
           const link = document.createElement('a');
           link.className = 'button ghost small';
@@ -107,6 +111,9 @@ async function mount() {
           if (question.toLowerCase().includes(person.name.toLowerCase())) matches.push(person.id);
         }
         if (matches.length === 1) draft.elements.toUserId.value = matches[0];
+        else if (!matches.length && people.some(person=>person.id===reply.recipientId && !person.driver)) {
+          draft.elements.toUserId.value=reply.recipientId;
+        }
         draft.onsubmit = async event => {
           event.preventDefault();
           const confirm = draft.querySelector('button');
@@ -124,8 +131,8 @@ async function mount() {
         };
         result.append(draft);
       }
-      if (reply.messageId) {
-        renderedReply = { id, messageId: reply.messageId };
+      if (reply.messageId || reply.languageRead) {
+        renderedReply = { id, messageId: reply.messageId, languageRead: reply.languageRead };
         if (dialog.open) markRead(renderedReply);
       }
       if (announce && !dialog.open) {
@@ -145,7 +152,7 @@ async function mount() {
 
   button.addEventListener('click', open);
   notice.addEventListener('click', () => {
-    const unread = history.items.find(item => item.unread);
+    const unread = history.items.find(item => item.unread || item.languageUnread);
     open();
     if (unread) openResult(unread.id);
   });
@@ -173,7 +180,7 @@ async function mount() {
   });
   async function markRead(reply) {
     try {
-      await request('/' + reply.id, { messageId: reply.messageId });
+      await request('/' + reply.id, { messageId: reply.messageId, languageRead:reply.languageRead });
       await refresh();
     } catch { /* сохранённый ответ можно открыть повторно */ }
   }
@@ -181,12 +188,12 @@ async function mount() {
   async function refresh() {
     history = await request();
     renderHistory();
-    const unread = history.items.filter(item => item.unread);
+    const unread = history.items.filter(item => item.unread || item.languageUnread);
     if (unread.length) button.classList.add('has-result');
     else if (notice.hidden) button.classList.remove('has-result');
     const unseen = unread.filter(item => !announced.has(item.id));
     if (!dialog.open && unseen.length) {
-      notice.textContent = 'Новый ответ от ответственного';
+      notice.textContent = 'Новый ответ в помощнике';
       notice.hidden = false;
       unseen.forEach(item => announced.add(item.id));
     }
@@ -196,7 +203,7 @@ async function mount() {
     if (!document.hidden) refresh().catch(() => {});
   };
   renderHistory();
-  if (history.items.some(item => item.unread)) refreshVisible();
+  if (history.items.some(item => item.unread || item.languageUnread)) refreshVisible();
   const events = new EventSource('/api/assistant/events');
   events.onmessage = refreshVisible;
   events.onopen = refreshVisible;

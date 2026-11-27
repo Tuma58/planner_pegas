@@ -1,0 +1,28 @@
+# docker compose -f compose.yaml -f compose.language.yaml up -d
+services:
+  planner:
+    environment:
+      ASSISTANT_LANGUAGE_ENABLED: "true"
+      ASSISTANT_MODEL_ENDPOINT: http://assistant-model:11434
+    networks: [default, assistant-internal]
+  assistant-model:
+    image: ollama/ollama:0.40.13@sha256:93c1376d651a9f1579ee40cc5763852f08b204466371e4bb64bca2a1d8d08e2d
+    restart: unless-stopped
+    networks: [assistant-internal]
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - assistant-weights:/root/.ollama/models
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2560m
+networks:
+  assistant-internal:
+    internal: true
+volumes:
+  assistant-weights:
+    name: pegas-assistant-weights
