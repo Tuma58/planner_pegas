@@ -69,7 +69,8 @@ export function validatePlan(plan, question, history = []) {
   for (const op of ops) {
     switch(op) {
       case 'position': reads.push('Где'+(plate || ' ТС')+'?'); break;
-      case 'shift': reads.push('Когда пересменка'+plate+'?'); break;
+      case 'shift': reads.push(/пересмен\p{L}*\s+у\s+\p{L}/iu.test(question) ? question : 'Когда пересменка'+plate+'?'); break;
+      case 'next': reads.push('Следующее задание'+plate+'?'); break;
       case 'forecast': reads.push('Успевает на выгрузку'+plate+(stop?' точка '+stop:'')+'?'); break;
       case 'analysis': reads.push('Анализ процессов Планера '+question); break;
       case 'risks': reads.push('Риски выгрузки по закреплённым за мной рейсам'); break;

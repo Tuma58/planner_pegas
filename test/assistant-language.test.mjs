@@ -33,3 +33,8 @@ test('очередь переживает перезапуск и возвращ
     assert.equal(db.prepare('SELECT COUNT(*) n FROM assistant_language_jobs').get().n,1);
   } finally {db.close();}
 });
+
+test('модель связывает следующее назначение с ТС из диалога',()=>{
+  const plan=validatePlan({operations:['next'],vehicle:'459'},'Что у него по плану?',['Где ТС 459?']);
+  assert.deepEqual(plan.queries,['Следующее задание ТС 459?']);
+});
