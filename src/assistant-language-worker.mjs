@@ -55,7 +55,10 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,understa
 export function languageReply(db,user,id,question,calculation) {
   const job=db.prepare('SELECT state,extra_queries,operations,original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
   if (job?.state==='pending') return {status:'processing',text:'Разбираю вопрос…'};
-  const primary=assistantReply(db,user,id,question,calculation);
+  // Старые версии переписывали запрос о водителе в номер машины.
+  // При наличии оригинала сверяем график самого водителя.
+  const current=job?.operations==='["shift"]' && /пересмен\p{L}*\s+у\s+\p{L}/iu.test(job.original) ? job.original : question;
+  const primary=assistantReply(db,user,id,current,calculation);
   if (!job) return primary;
   if (primary.status==='denied') return {...primary,languageRead:true};
   const extra=JSON.parse(job.extra_queries).map(query=>assistantReply(db,user,id,query,calculation));

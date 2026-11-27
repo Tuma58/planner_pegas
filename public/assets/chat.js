@@ -1422,7 +1422,14 @@ export function setupChat(state) {
   if (pendingPageContainer && document.contains(pendingPageContainer)) {
     pageControls.mount(pendingPageContainer);
   }
-  Promise.all([loadContacts(), loadGroups()]).then(() => poll(true));
+  Promise.all([loadContacts(), loadGroups()]).then(async () => {
+    await poll(true);
+    const dm=new URLSearchParams(location.search).get('dm');
+    if (dm && contacts.some(person=>person.id===dm)) {
+      panel.classList.remove('hidden');
+      openRoom('dm:'+dm);
+    }
+  });
   setInterval(poll, POLL_MS);
   // Группы (создание/удаление/восстановление коллегами) — раз в минуту.
   setInterval(async () => {

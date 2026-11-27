@@ -1745,6 +1745,16 @@ function migrateColumns(db) {
     PRIMARY KEY(user_id,request_key),
     FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS assistant_vehicle_context (
+    user_id TEXT NOT NULL,request_key TEXT NOT NULL, plate TEXT NOT NULL,trip_id TEXT,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_delivery (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, display_ms INTEGER, message_id INTEGER, recipient_id TEXT,
+    PRIMARY KEY(user_id, request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS assistant_task_links (
     user_id TEXT NOT NULL, request_key TEXT NOT NULL, task_id TEXT NOT NULL,
     PRIMARY KEY(user_id,request_key),

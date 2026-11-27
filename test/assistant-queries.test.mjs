@@ -71,6 +71,7 @@ test('обращение уходит резервному получателю 
       CREATE TABLE assistant_search_examples(phrase,article_id);
       CREATE TABLE users(id, username, active, guest, deleted_at);
       CREATE TABLE assistant_inbox(user_id, request_key, question, PRIMARY KEY(user_id,request_key));
+      CREATE TABLE assistant_vehicle_context(user_id,request_key,plate,trip_id);
       CREATE TABLE assistant_handoffs(user_id,request_key,recipient_id,message_id);
       CREATE TABLE messages(id INTEGER PRIMARY KEY, text, reply_to_id, author_id, recipient_id, chat_id, deleted_at);
       INSERT INTO users VALUES ('owner', 'queue', 1, 0, NULL);
@@ -134,6 +135,7 @@ test('диалог «где 287?» → прогноз выгрузки → ра�
       CREATE TABLE vehicle_positions(vehicle_id,latitude,longitude,fixed_at);
       INSERT INTO vehicle_positions VALUES(1,54,45.2,strftime('%Y-%m-%dT%H:%M:%SZ','now'));
       CREATE TABLE assistant_inbox(user_id,request_key,question,created_at DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE assistant_vehicle_context(user_id,request_key,plate,trip_id);
       CREATE TABLE assistant_handoffs(user_id,request_key,recipient_id,message_id);
       INSERT INTO assistant_inbox(user_id,request_key,question) VALUES
         ('u','1','где 287?'),('u','2','287 успевает на плановую выгрузку?'),
@@ -142,12 +144,12 @@ test('диалог «где 287?» → прогноз выгрузки → ра�
       db.prepare('SELECT question FROM assistant_inbox WHERE request_key=?').get(key).question,()=>({techSpeedKmh:50}));
     assert.equal(ask('1').source,'Pilot');
     assert.match(ask('2').text,/13 км/);
-    assert.match(ask('4').text,/Расчётный запас/);
+    assert.match(ask('4').text,/успевает с запасом/);
     assert.equal(ask('4','guard').status,'denied');
     db.exec("UPDATE vehicle_positions SET fixed_at='2020-01-01T00:00:00Z'");
     assert.match(ask('4').text,/свежая позиция/);
     db.exec("INSERT INTO trip_stops SELECT trip_id,2,kind,point,planned_arrival,NULL,NULL FROM trip_stops");
-    assert.equal(ask('4').status,'clarify');
+    assert.match(ask('4').text,/Ближайшая выгрузка[\s\S]+Выгрузка 2/);
   } finally { db.close(); }
 });
 
@@ -158,4 +160,51 @@ test('ориентир Pilot: Омск, точная граница между �
   assert.equal(nearestCity(55,41.0001,two).name,'Б');
   assert.equal(nearestCity(55,40,two).km,0);
   assert.equal(nearestCity(null,40,two),null);
+});
+
+test('девять рабочих формулировок: позиция, все выгрузки, задание, водитель и личное сообщение',()=>{
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE vehicles(id,plate);
+      INSERT INTO vehicles VALUES(1,'Р287МА58'),(2,'Р459ХУ58'),(3,'С669МХ58');
+      CREATE TABLE vehicle_positions(vehicle_id,latitude,longitude,fixed_at);
+      INSERT INTO vehicle_positions SELECT id,55,73,CURRENT_TIMESTAMP FROM vehicles;
+      CREATE TABLE trips(id,vehicle_id,status,order_no,starts_at);
+      INSERT INTO trips VALUES('t1',1,'run','101','2026-11-25'),('t2',2,'run','102','2026-11-25'),
+        ('t3',3,'run','103','2026-11-25'),('next',2,'plan','104','2026-11-28');
+      CREATE TABLE trip_stops(trip_id,seq,kind,point,planned_arrival,actual_arrival,actual_departure);
+      INSERT INTO trip_stops SELECT id,1,'D','Склад',datetime('now','+2 days'),NULL,NULL FROM trips;
+      INSERT INTO trip_stops SELECT trip_id,2,'D','Терминал',planned_arrival,NULL,NULL FROM trip_stops WHERE trip_id='t1';
+      CREATE TABLE addresses(id,name,address,latitude,longitude);
+      INSERT INTO addresses VALUES(1,'Склад','Склад',55,74),(2,'Терминал','Терминал',55,75);
+      CREATE TABLE vehicle_dispositions(vehicle_id,kind,purpose,address_id,starts_at,ends_at,arrived_at);
+      CREATE TABLE drivers(id,full_name,status,vehicle_id);
+      INSERT INTO drivers VALUES('driver','Апаликов Иван','active',2);
+      CREATE TABLE driver_assignments(driver_id,vehicle_id,starts_at,ends_at,created_at);
+      CREATE TABLE app_meta(key,value);
+      CREATE TABLE schedule_crews(id,body);
+      CREATE TABLE assistant_inbox(user_id,request_key,question,created_at DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE assistant_vehicle_context(user_id,request_key,plate,trip_id);
+      CREATE TABLE assistant_handoffs(user_id,request_key,recipient_id,message_id);`);
+    const day=new Date(Date.now()+86400000).toISOString().slice(0,10);
+    const codes=Array(Number(day.slice(8))-1).fill('').concat('П');
+    db.prepare('INSERT INTO schedule_crews VALUES(?,?)').run('crew',JSON.stringify({id:'crew',drv:[{fio:'Апаликов Иван',plan:{[day.slice(0,7)]:codes}}]}));
+    const ask=q=>{
+      db.prepare('INSERT INTO assistant_inbox(user_id,request_key,question) VALUES(?,?,?)').run('u',q,q);
+      return assistantReply(db,{id:'u',role:'dispatcher',active:1},q,q,()=>({techSpeedKmh:50}));
+    };
+    assert.match(ask('где 287?').text,/Р287МА58/);
+    assert.match(ask('287 успевает на плановую выгрузку?').text,/Склад[\s\S]+Терминал/);
+    assert.match(ask('Проверь по координатам от фактического местоположения до выгрузки, и по норме транзитного времени подсчитай успевает к платновому времени выгрузки или нет').text,/Ближайшая выгрузка[\s\S]+Выгрузка 2/);
+    assert.match(ask('где 459').text,/Р459ХУ58/);
+    assert.match(ask('какое у него следующее задание?').text,/Р459ХУ58[\s\S]+102[\s\S]+104/);
+    assert.match(ask('где 669?').text,/С669МХ58/);
+    assert.match(ask('успевает на выгрузку?').text,/С669МХ58[\s\S]+Прогноз/);
+    assert.match(ask('когда пересменка у Апаликова?').text,/Апаликов Иван · Р459ХУ58.+По графику водителя/);
+    const draft=ask('отправь сообщение Глебу Петрову,\nСпроси как дела?');
+    assert.equal(draft.status,'message');
+    assert.equal(draft.body,'Как дела?');
+    db.exec("INSERT INTO drivers VALUES('second','Апаликов Пётр','active',NULL)");
+    assert.equal(ask('Когда пересменка у Апаликова?').status,'clarify');
+  } finally { db.close(); }
 });

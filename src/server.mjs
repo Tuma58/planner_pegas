@@ -10020,6 +10020,33 @@ async function api(request, response, url) {
     const reply = languageReply(db, user, assistantResult[1], row.question,liveCalc);
     if (request.method === 'POST') {
       const body = await readJson(request, 4096);
+      if (Number.isSafeInteger(body?.displayMs) && body.displayMs>=0 && body.displayMs<=86400000) {
+        db.prepare(`INSERT INTO assistant_delivery(user_id,request_key,display_ms) VALUES(?,?,?)
+          ON CONFLICT(user_id,request_key) DO UPDATE SET display_ms=coalesce(display_ms,excluded.display_ms)`).run(user.id,assistantResult[1],body.displayMs);
+        return json(response,200,{ok:true});
+      }
+      if (body?.confirmMessage===true && reply.status==='message') {
+        const key=assistantResult[1];
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const previous=db.prepare('SELECT recipient_id FROM assistant_delivery WHERE user_id=? AND request_key=? AND message_id IS NOT NULL').get(user.id,key);
+          if (previous) {
+            db.exec('COMMIT');
+            return json(response,200,{recipientId:previous.recipient_id});
+          }
+          const recipient=db.prepare('SELECT id FROM users WHERE id=? AND active=1 AND deleted_at IS NULL AND id<>?').get(String(body.recipientId||''),user.id);
+          if (!recipient || typeof body.text!=='string' || !body.text.trim() || body.text.length>500) {
+            db.exec('ROLLBACK');
+            return errorJson(response,422,'Проверьте получателя и текст');
+          }
+          const sent=sendMessage(db,user,{text:body.text,recipientId:recipient.id});
+          if (!sent.ok) throw new Error(sent.error);
+          db.prepare(`INSERT INTO assistant_delivery(user_id,request_key,message_id,recipient_id) VALUES(?,?,?,?)
+            ON CONFLICT(user_id,request_key) DO UPDATE SET message_id=excluded.message_id,recipient_id=excluded.recipient_id`).run(user.id,key,sent.id,recipient.id);
+          db.exec('COMMIT');
+          return json(response,200,{recipientId:recipient.id});
+        } catch(error) { db.exec('ROLLBACK'); throw error; }
+      }
       if (typeof body?.detail === 'string') {
         const detail = body.detail.trim();
         if (!detail || typeof body.original !== 'string' || !clarifyQuestion(db,user,assistantResult[1],(db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1])?.original===body.original ? row.question : body.original),detail,process.env,sendMessage,settingsObject(db).staff || {})) {
@@ -10036,6 +10063,10 @@ async function api(request, response, url) {
           .run(user.id, assistantResult[1], reply.messageId);
       }
       return json(response, 200, { ok: true });
+    }
+    if (reply.status==='message') {
+      const sent=db.prepare('SELECT recipient_id FROM assistant_delivery WHERE user_id=? AND request_key=? AND message_id IS NOT NULL').get(user.id,assistantResult[1]);
+      if (sent) return json(response,200,{status:'sent',text:'Личное сообщение отправлено.',recipientId:sent.recipient_id});
     }
     if (reply.analysis && request.method==='GET') {
       const job=db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1]);

@@ -37,6 +37,7 @@ async function mount() {
   let selected;
   let attempt;
   let renderedReply;
+  const started=new Map();
   const announced = new Set();
   function renderHistory() {
     list.replaceChildren(...history.items.map(item => {
@@ -72,6 +73,33 @@ async function mount() {
       if (reply.status === 'processing') {
         setTimeout(() => { if (selected===id) openResult(id,announce); },1500);
         return;
+      }
+      if (reply.status==='sent') {
+        const link=document.createElement('a');
+        link.href='/planner?dm='+encodeURIComponent(reply.recipientId);
+        link.textContent='Открыть диалог';
+        result.append(document.createElement('br'),link);
+      }
+      if (reply.status==='message') {
+        const {items}=await api('/api/chat/users');
+        if (selected!==id) return;
+        const draft=document.createElement('form');
+        draft.innerHTML='<label>Получатель<select required name="recipient"><option value="">Выберите сотрудника</option></select></label><label>Сообщение<textarea required maxlength="500" name="text"></textarea></label><button type="submit" class="button">Отправить сообщение</button>';
+        const words=reply.person.toLowerCase().replaceAll('ё','е').split(/\s+/);
+        const matches=items.filter(p=>words.every(w=>p.full_name.toLowerCase().replaceAll('ё','е').split(/\s+/).some(n=>w===n || w.replace(/[ую]$/u,'')===n || w.replace(/е$/u,'а')===n)));
+        for(const p of (matches.length?matches:items)) draft.elements.recipient.add(new Option(p.full_name,p.id));
+        if(matches.length===1) draft.elements.recipient.value=matches[0].id;
+        draft.elements.text.value=reply.body;
+        draft.onsubmit=async event=>{
+          event.preventDefault();
+          const confirm=draft.querySelector('button');
+          confirm.disabled=true;
+          try {
+            await request('/'+id,{confirmMessage:true,recipientId:draft.elements.recipient.value,text:draft.elements.text.value});
+            if(selected===id) await openResult(id);
+          } catch(error){status.textContent=error.message;confirm.disabled=false;}
+        };
+        result.append(draft);
       }
       if (reply.status === 'clarify') {
         const clarification = document.createElement('form');
@@ -131,6 +159,13 @@ async function mount() {
         };
         result.append(draft);
       }
+      if (started.has(id)) {
+        const start=started.get(id);
+        started.delete(id);
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          if (selected===id && dialog.open) request('/'+id,{displayMs:Math.round(performance.now()-start)}).catch(()=>{});
+        }));
+      }
       if (reply.messageId || reply.languageRead) {
         renderedReply = { id, messageId: reply.messageId, languageRead: reply.languageRead };
         if (dialog.open) markRead(renderedReply);
@@ -163,6 +198,7 @@ async function mount() {
     if (!question || submit.disabled) return;
     if (attempt?.question !== question) attempt = { id: crypto.randomUUID(), question };
     submit.disabled = true;
+    started.set(attempt.id,performance.now());
     status.textContent = 'Отправляю…';
     try {
       const { id } = await request('', attempt);
