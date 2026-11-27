@@ -33,6 +33,7 @@ test('агент сам читает инструменты, защищает п
     const send=async(url,opts)=>{
       assert.equal(url,'https://api.deepseek.com/chat/completions');
       assert.doesNotMatch(opts.body,/Тестов|987654|77777|премия|ставка/iu);
+      if(JSON.parse(opts.body).response_format) return Response.json({choices:[{message:{content:'{"selected":["tasks"]}'}}]});
       const batch=[['subject'],['tasks','vehicle']][round++];
       const message=batch?{tool_calls:batch.map((name,i)=>({id:'c'+i,type:'function',function:{name,arguments:'{}'}}))}:{content:'Есть открытое поручение.'};
       return Response.json({choices:[{message}]});

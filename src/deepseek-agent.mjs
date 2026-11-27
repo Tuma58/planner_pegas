@@ -155,7 +155,30 @@ export function agentSession(db,user,question,history=[]) {
       if(intent.includes('shift')) read('shift');
     }
   }
-  return {intent:intent.map(k=>operations[k]),read,complete,lines,outputs,canRead};
+  const allowed=subject.fleet?['fleet']:['subject',...(!employees?['vehicle']:[]),
+    ...(intent.includes('assignment') && people?['tasks']:[]),
+    ...(!employees && (intent.includes('assignment') || intent.includes('route'))?['trips','stops']:[]),
+    ...(!employees?intent.filter(k=>['location','forecast','shift'].includes(k)).map(k=>k==='location'?'position':k):[])];
+  return {intent:intent.map(k=>operations[k]),allowed,read,complete,lines,outputs,canRead};
+}
+
+// Only validated interpretations can become user-visible conclusions.
+function conclusions(facts){
+  const choices={};
+  const trips=facts.get('trips')?.trips || [];
+  const running=trips.filter(t=>t.status==='run').length;
+  if(running>1) choices.parallel='В Планере одновременно открыты несколько рейсов. Очерёдность заданий между ними требует подтверждения диспетчера.';
+  else if(running===1) choices.active='За машиной числится один рейс в работе.';
+  const stops=facts.get('stops') || [];
+  if(stops.some(s=>s.arrived)) choices.arrival='По одной или нескольким точкам отмечено прибытие, но отметки убытия ещё нет.';
+  if(stops.some(s=>!s.arrived && s.at && Date.parse(s.at)<Date.now())) choices.overdue='У одной или нескольких точек прошёл плановый срок без отметки прибытия. Фактическое прохождение нужно уточнить.';
+  if(facts.has('tasks')) choices.tasks=facts.get('tasks').open?'Есть открытые поручения от вас.':'Открытых поручений от вас нет.';
+  if(facts.has('vehicle') && !facts.get('vehicle').assigned) choices.unassigned='Закрепление машины за водителем отсутствует.';
+  if(facts.has('position')) choices.location='Ориентир рассчитан по последней доступной позиции, если она зафиксирована.';
+  if(facts.has('shift')) choices.shift='Проверен график пересменки.';
+  if(facts.has('forecast')) choices.forecast='Прогноз зависит от актуальности GPS и отметок по точкам рейса.';
+  if(!Object.keys(choices).length) choices.facts='Результат проверки приведён ниже.';
+  return choices;
 }
 
 export async function runDeepSeekAgent(session,key,send=fetch,enabled=()=>true){
@@ -169,7 +192,7 @@ export async function runDeepSeekAgent(session,key,send=fetch,enabled=()=>true){
       if(!enabled() || !session.canRead()) throw Error('disabled');
       const response=await send('https://api.deepseek.com/chat/completions',{method:'POST',redirect:'error',signal,
         headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
-        body:JSON.stringify({model:'deepseek-flash',thinking:{type:'disabled'},temperature:0,max_tokens:450,messages,tools:schemas})});
+        body:JSON.stringify({model:'deepseek-flash',thinking:{type:'disabled'},temperature:0,max_tokens:450,messages,tools:schemas.filter(t=>session.allowed.includes(t.function.name))})});
       if(!response.ok) throw Error('provider');
       const message=(await response.json()).choices?.[0]?.message;
       if(!message) throw Error('format');
@@ -180,13 +203,24 @@ export async function runDeepSeekAgent(session,key,send=fetch,enabled=()=>true){
           messages.push({role:'user',content:'Дополнительные проверенные факты: '+JSON.stringify(Object.fromEntries(session.outputs))});
           continue;
         }
-        conclusion=String(message.content||'').trim().slice(0,1800);
+        const supported=conclusions(session.outputs);
+        if(!enabled() || !session.canRead()) throw Error('disabled');
+        const ranking=await send('https://api.deepseek.com/chat/completions',{method:'POST',redirect:'error',signal,
+          headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({
+            model:'deepseek-flash',thinking:{type:'disabled'},temperature:0,max_tokens:100,response_format:{type:'json_object'},
+            messages:[{role:'system',content:'Выбери до трёх наиболее важных для ответа подтверждённых выводов. Верни JSON {"selected":["код"]}. При наличии конфликта рейсов или пропущенных отметок укажи их.'},
+              {role:'user',content:JSON.stringify({request:session.intent,choices:supported})}]
+          })});
+        if(!ranking.ok) throw Error('provider');
+        const selected=JSON.parse((await ranking.json()).choices[0].message.content).selected;
+        if(!Array.isArray(selected) || !selected.length || selected.some(k=>!Object.hasOwn(supported,k))) throw Error('invalid_selection');
+        conclusion=[...new Set(selected)].slice(0,3).map(k=>supported[k]).join(' ');
         break;
       }
       messages.push({role:'assistant',content:null,tool_calls:message.tool_calls});
       for(const call of message.tool_calls){
-        const result=session.read(call.function.name);
-        if(Object.hasOwn(tools,call.function.name)) calls.push(call.function.name);
+        const result=session.allowed.includes(call.function.name)?session.read(call.function.name):{error:'unavailable'};
+        if(session.allowed.includes(call.function.name)) calls.push(call.function.name);
         messages.push({role:'tool',tool_call_id:call.id,content:JSON.stringify(result)});
       }
     }
