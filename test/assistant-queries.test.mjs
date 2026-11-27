@@ -118,3 +118,34 @@ test('проверенные формулировки учитывают рол�
     assert.equal(ask('logist').status,'missing');
   } finally { db.close(); }
 });
+
+test('диалог «где 287?» → прогноз выгрузки → расчёт по координатам', () => {
+  const db=new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE vehicles(id,plate);
+      INSERT INTO vehicles VALUES(1,'р287ма58');
+      CREATE TABLE trips(id,vehicle_id,status,order_no);
+      INSERT INTO trips VALUES('t',1,'run','123');
+      CREATE TABLE trip_stops(trip_id,seq,kind,point,planned_arrival,actual_arrival,actual_departure);
+      INSERT INTO trip_stops VALUES('t',1,'D','База','2030-01-01T10:00:00Z',NULL,NULL);
+      CREATE TABLE addresses(name,address,latitude,longitude);
+      INSERT INTO addresses VALUES('База','База',54.1,45.2);
+      CREATE TABLE vehicle_positions(vehicle_id,latitude,longitude,fixed_at);
+      INSERT INTO vehicle_positions VALUES(1,54,45.2,strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+      CREATE TABLE assistant_inbox(user_id,request_key,question,created_at DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE assistant_handoffs(user_id,request_key,recipient_id,message_id);
+      INSERT INTO assistant_inbox(user_id,request_key,question) VALUES
+        ('u','1','где 287?'),('u','2','287 успевает на плановую выгрузку?'),
+        ('other','3','где 123?'),('u','4','Проверь по координатам до выгрузки и подсчитай успевает ли');`);
+    const ask=(key,role='dispatcher')=>assistantReply(db,{id:'u',active:1,role},key,
+      db.prepare('SELECT question FROM assistant_inbox WHERE request_key=?').get(key).question,()=>({techSpeedKmh:50}));
+    assert.equal(ask('1').source,'Pilot');
+    assert.match(ask('2').text,/13 км/);
+    assert.match(ask('4').text,/Расчётный запас/);
+    assert.equal(ask('4','guard').status,'denied');
+    db.exec("UPDATE vehicle_positions SET fixed_at='2020-01-01T00:00:00Z'");
+    assert.match(ask('4').text,/свежая позиция/);
+    db.exec("INSERT INTO trip_stops SELECT trip_id,2,kind,point,planned_arrival,NULL,NULL FROM trip_stops");
+    assert.equal(ask('4').status,'clarify');
+  } finally { db.close(); }
+});

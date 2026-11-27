@@ -10008,7 +10008,7 @@ async function api(request, response, url) {
     if (!user) return;
     const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id, assistantResult[1]);
     if (!row) return errorJson(response, 404, 'Запрос не найден');
-    const reply = assistantReply(db, user, assistantResult[1], row.question);
+    const reply = assistantReply(db, user, assistantResult[1], row.question,liveCalc);
     if (request.method === 'POST') {
       const body = await readJson(request, 4096);
       if (typeof body?.detail === 'string') {

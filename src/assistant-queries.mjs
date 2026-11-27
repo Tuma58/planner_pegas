@@ -1,3 +1,5 @@
+import { roadKm, settingsObject } from './db.mjs';
+import { transitHours } from './planner-service.mjs';
 import { managesTasks, managementIntent, taskSnapshot } from './assistant-reports.mjs';
 import { kbSearch, kbStem, kbTokens } from '../public/assets/kb.js';
 import { hasPermission, rolesOf } from './permissions.mjs';
@@ -42,6 +44,67 @@ function formatTime(value) {
   return Number.isFinite(+date) ? time.format(date) + ' МСК' : 'время неизвестно';
 }
 
+const unloadForecast = text => /выгруз/iu.test(text) && /успе|опозд|прибуд|прогноз|транзит|прибыт/iu.test(text);
+const forecastPlate = text => vehicleReference(text) || text.match(/^\s*(\d{3})(?=\s|[?!.,]|$)/u)?.[1]
+  || text.match(/(?:тс|машин[аыу]|номер)\s*[№#]?\s*(\d{3})(?!\d)/iu)?.[1];
+
+function forecastContext(db,user,id,text) {
+  if (!unloadForecast(text) || forecastPlate(text)) return text;
+  const earlier = db.prepare(`SELECT prev.question FROM assistant_inbox here JOIN assistant_inbox prev
+    ON prev.user_id=here.user_id AND prev.rowid<here.rowid
+    AND datetime(prev.created_at)>=datetime(here.created_at,'-30 minutes')
+    WHERE here.user_id=? AND here.request_key=? ORDER BY prev.rowid DESC LIMIT 6`).all(user.id,id);
+  for (const item of earlier) {
+    const plate = unloadForecast(item.question) ? forecastPlate(item.question) : vehicleReference(item.question);
+    if (plate) return text+' ТС '+plate;
+    if (!unloadForecast(item.question)) break;
+  }
+  return text;
+}
+
+function forecast(db,user,query,now,calculation) {
+  if (!hasPermission(user,'planner:read')) return denied;
+  const plate = forecastPlate(query);
+  if (!plate) return clarify('Для какой машины проверить выгрузку? Укажите госномер.');
+  const vehicles = matchingVehicles(db,plate);
+  if (vehicles.length>1) return clarify('Уточните полный госномер: '+vehicles.map(v=>normalizePlate(v.plate)).join(', '));
+  const unavailable = text => ({status:'missing',topic:'position',text});
+  if (!vehicles.length) return unavailable('В парке нет машины с таким номером.');
+  const vehicle=vehicles[0];
+  const stops=db.prepare(`SELECT t.id trip_id,t.order_no,s.seq,s.kind,s.point,s.planned_arrival,s.actual_arrival,s.actual_departure
+    FROM trips t LEFT JOIN trip_stops s ON s.trip_id=t.id
+    WHERE t.vehicle_id=? AND t.status='run' ORDER BY t.id,s.seq`).all(vehicle.id);
+  const candidates=stops.filter(s=>s.kind==='D' && !s.actual_departure);
+  if (!candidates.length) return unavailable(vehicle.plate+' · Нет предстоящей выгрузки в активном рейсе.');
+  const choices=candidates.map((s,i)=>(i+1)+'. Рейс '+(s.order_no||s.trip_id)+' · '+s.point);
+  const index=query.match(/(?:точк[ау]|вариант)\s*[№#]?\s*(\d+)/iu);
+  const target=index ? candidates[Number(index[1])-1] : candidates.length===1 ? candidates[0] : null;
+  if (!target) return clarify(vehicle.plate+' · Выберите выгрузку, например «точка 1».\n'+choices.join('\n'));
+  const prefix=vehicle.plate+' · рейс '+(target.order_no||target.trip_id)+' · '+target.point+'\n';
+  const plan=Date.parse(target.planned_arrival);
+  if (!Number.isFinite(plan)) return unavailable(prefix+'Для точки не указано плановое время прибытия.');
+  if (target.actual_arrival) return answer(prefix+'Прибытие зафиксировано '+formatTime(target.actual_arrival)+'. План: '+formatTime(target.planned_arrival)+'.','Факты рейса');
+  const gps=db.prepare('SELECT latitude,longitude,fixed_at FROM vehicle_positions WHERE vehicle_id=?').get(vehicle.id);
+  const age=now-Date.parse(gps?.fixed_at);
+  if (!Number.isFinite(age)||age<0||age>15*60000||![gps.latitude,gps.longitude].every(Number.isFinite)) {
+    return unavailable(prefix+'План: '+formatTime(target.planned_arrival)+'. Для прогноза нужна свежая позиция Pilot.');
+  }
+  const pending=stops.filter(s=>s.trip_id===target.trip_id && !s.actual_departure && s.seq<=target.seq);
+  let previous=gps,km=0;
+  for (const stop of pending) {
+    const points=db.prepare(`SELECT DISTINCT latitude,longitude FROM addresses WHERE (name=? OR address=?)
+      AND latitude IS NOT NULL AND longitude IS NOT NULL LIMIT 2`).all(stop.point,stop.point);
+    if (points.length!==1) return unavailable(prefix+'Требуются однозначные координаты точки «'+stop.point+'».');
+    km+=roadKm(previous.latitude,previous.longitude,points[0].latitude,points[0].longitude);
+    previous=points[0];
+  }
+  const hours=transitHours(km,calculation ? calculation() : settingsObject(db).calculation,pending.length-1);
+  const eta=now+hours*3600000,delta=Math.round((plan-eta)/60000);
+  return answer(prefix+'План: '+formatTime(target.planned_arrival)+'. Прогноз: '+formatTime(new Date(eta).toISOString())+
+    '. '+(delta>=0?'Расчётный запас ':'Расчётное опоздание ')+Math.abs(delta)+' мин.\nОценка расстояния по координатам с дорожным коэффициентом: '+km+
+    ' км. Норматив транзита: '+hours.toFixed(1)+' ч. Позиция на '+formatTime(gps.fixed_at)+'.','Pilot · точки рейса · норматив Планера');
+}
+
 function composeVehicleAnswer(db,user,query,now,learn) {
   const position = /где|координат|местоположен|позици/iu.test(query);
   const shift = /пересмен/iu.test(query);
@@ -69,7 +132,8 @@ function composeVehicleAnswer(db,user,query,now,learn) {
   return {status:allAnswered?'answered':'missing',text:text.join('\n'),topic:plan[answers.findIndex(item=>item.status!=='answered')]};
 }
 
-export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false) {
+export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,calculation) {
+  if (!managementIntent(query) && unloadForecast(query)) return forecast(db,user,query,now,calculation);
   if (!managementIntent(query) && !/^(как|инструкция|порядок)\s/iu.test(query)) {
     const composed = composeVehicleAnswer(db,user,query,now,learn);
     if (composed) return composed;
@@ -190,7 +254,7 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
   db.exec('BEGIN IMMEDIATE');
   try {
     const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id,id);
-    if (row?.question === original && resolveAssistantQuery(db,user,original).status === 'clarify') {
+    if (row?.question === original && resolveAssistantQuery(db,user,forecastContext(db,user,id,original)).status === 'clarify') {
       db.prepare('UPDATE assistant_inbox SET question=? WHERE user_id=? AND request_key=?').run(question,user.id,id);
       handoffMissingQuery(db,user,id,question,env,sendMessage,staff);
     } else if (row?.question !== question) {
@@ -206,7 +270,7 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
 }
 
 function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
-  const result = resolveAssistantQuery(db, user, question, Date.now(), true);
+  const result = resolveAssistantQuery(db, user, forecastContext(db,user,id,question), Date.now(), true);
   if (result.status !== 'missing') return;
   const dutyRole = {position:'dispatcher',route:'logist',shift:'resource'}[result.topic];
   const owners = [];
@@ -243,8 +307,8 @@ function handoffMissingQuery(db, user, id, question, env, sendMessage, staff) {
   }
 }
 
-export function assistantReply(db, user, id, question) {
-  const current = resolveAssistantQuery(db, user, question);
+export function assistantReply(db, user, id, question, calculation) {
+  const current = resolveAssistantQuery(db, user, forecastContext(db,user,id,question),Date.now(),false,calculation);
   if (current.status === 'denied') return current;
   if (current.status === 'report') {
     const row = db.prepare('SELECT snapshot FROM assistant_reports WHERE user_id=? AND request_key=?').get(user.id,id);
@@ -265,5 +329,5 @@ export function assistantReply(db, user, id, question) {
       AND deleted_at IS NULL AND trim(text) <> ''
     ORDER BY id DESC LIMIT 1`).get(handoff.message_id, handoff.recipient_id, user.id);
   if (reply) return { ...answer(reply.text, 'Ответ ответственного в мессенджере'), messageId: reply.id };
-  return { status: 'forwarded', text: 'Вопрос передан ответственному. Ответ появится в истории помощника.' };
+  return { status: 'forwarded', text: (unloadForecast(question) ? current.text+'\n' : '')+'Вопрос передан ответственному. Ответ появится в истории помощника.' };
 }
