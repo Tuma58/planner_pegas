@@ -1,3 +1,4 @@
+import { probeDeepSeek } from './deepseek.mjs';
 import { processAnalysis } from './assistant-analysis.mjs';
 import { languageReply, languageWorker } from './assistant-language-worker.mjs';
 import { exportTaskReport, managesTasks } from './assistant-reports.mjs';
@@ -17700,7 +17701,8 @@ async function api(request, response, url) {
         WHERE a.ends_at > datetime('now','-30 days') ORDER BY a.starts_at`).all(),
       periodSnapshots: db.prepare('SELECT * FROM period_snapshots ORDER BY period_start DESC').all(),
       network: { currentIp: requestIp(request) },
-      integration: integrationPublic(),
+      integration: { ...integrationPublic(), deepseek: db.prepare(`SELECT token_cipher IS NOT NULL AS hasKey,
+        last_success_at AS checkedAt FROM integration_connectors WHERE id='deepseek'`).get() || { hasKey:false } },
       mappings: db.prepare('SELECT * FROM integration_mappings ORDER BY entity').all(),
       jobs: db.prepare('SELECT * FROM sync_jobs ORDER BY started_at DESC LIMIT 30').all(),
       outbox: db.prepare('SELECT * FROM outbox ORDER BY created_at DESC LIMIT 100').all()
@@ -17815,6 +17817,30 @@ async function api(request, response, url) {
       routeRates: body.routeRates?.length || 0
     }, requestIp(request));
     return json(response, 200, { ok: true });
+  }
+  if ((request.method === 'PUT' && pathname === '/api/admin/integration/deepseek') ||
+      (request.method === 'POST' && pathname === '/api/admin/integration/deepseek/test')) {
+    const user = requirePermission(request, response, 'integration:write');
+    if (!user) return;
+    if (request.method === 'PUT') {
+      const body = await readJson(request, 4096);
+      const key = typeof body?.key === 'string' ? body.key.trim() : '';
+      if (!/^[!-~]{1,2048}$/.test(key)) return errorJson(response,422,'Введите API-ключ DeepSeek без пробелов.');
+      db.prepare(`INSERT INTO integration_connectors(id,name,token_cipher) VALUES('deepseek','DeepSeek',?)
+        ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher,last_success_at=NULL,
+        updated_at=CURRENT_TIMESTAMP`).run(encryptSecret(key,config.appSecret));
+      audit(db,user,'update','integration','deepseek',{keySaved:true},requestIp(request));
+      return json(response,200,{ok:true});
+    }
+    const row = db.prepare("SELECT token_cipher FROM integration_connectors WHERE id='deepseek'").get();
+    if (!row?.token_cipher) return errorJson(response,422,'Сначала сохраните API-ключ DeepSeek.');
+    const key = decryptSecret(row.token_cipher,config.appSecret);
+    const check = await probeDeepSeek(key);
+    if (!check.ok) return errorJson(response,502,check.error);
+    const updated = db.prepare(`UPDATE integration_connectors SET last_success_at=CURRENT_TIMESTAMP
+      WHERE id='deepseek' AND token_cipher=?`).run(row.token_cipher);
+    if (!updated.changes) return errorJson(response,409,'Ключ был заменён. Проверьте соединение ещё раз.');
+    return json(response,200,{ok:true});
   }
   if (request.method === 'PUT' && pathname === '/api/admin/integration') {
     const user = requirePermission(request, response, 'integration:write');
