@@ -10,6 +10,28 @@ const clarify = text => ({ status: 'clarify', text });
 const platePattern = /(?:^|[^\p{L}\d])([A-ZА-Я]\s*\d{3}\s*[A-ZА-Я]{2}\s*\d{2,3})(?!\d)/iu;
 const latinPlate = 'ABEKMHOPCTYX';
 const cyrillicPlate = 'АВЕКМНОРСТУХ';
+// Диспетчеры часто называют машину только по трём цифрам основной части номера.
+function vehicleReference(query) {
+  const full = query.match(platePattern)?.[1];
+  if (full) return full;
+  return query.match(/(?:^|\s)(?:где(?:\s+(?:сейчас|находится))?(?:\s+(?:тс|машина|тягач))?|пересменка(?:\s+по)?|координаты(?:\s+тс)?)\s*[№#]?\s+(\d{3})(?=$|[?!.;,\s])/iu)?.[1];
+}
+
+function normalizePlate(value) {
+  return value.replace(/\s/g, '').toUpperCase()
+    .replace(/[ABEKMHOPCTYX]/g, char => cyrillicPlate[latinPlate.indexOf(char)]);
+}
+
+function matchingVehicles(db, reference) {
+  const key = normalizePlate(reference);
+  const digits = key.match(/\d{3}/)[0];
+  return db.prepare('SELECT id, plate FROM vehicles WHERE plate LIKE ? ORDER BY plate').all('%'+digits+'%')
+    .filter(vehicle => {
+      const number = normalizePlate(vehicle.plate);
+      return key.length === 3 ? /^[А-Я](\d{3})[А-Я]{2}\d{2,3}$/u.exec(number)?.[1] === key : number === key;
+    });
+}
+
 const time = new Intl.DateTimeFormat('ru-RU', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Moscow'
 });
@@ -27,13 +49,15 @@ function composeVehicleAnswer(db,user,query,now,learn) {
   const steps = [position && 'position',shift && 'shift',route && 'route'].filter(Boolean);
   if (steps.length < 2) return null;
   if (!hasPermission(user,'planner:read')) return denied;
-  const plate = query.match(platePattern)?.[1];
+  const plate = vehicleReference(query);
   if (!plate) return clarify('Укажите госномер машины для составного запроса.');
   const key = steps.join('+');
   const stored = db.prepare('SELECT steps FROM assistant_operations WHERE operation_key=?').get(key);
   const plan = stored?.steps === JSON.stringify(steps) ? JSON.parse(stored.steps) : steps;
   const prompts = {position:'Где ТС '+plate+'?', shift:'Когда пересменка '+plate+'?',route:route?.[0]};
   const answers = plan.map(step => resolveSingleQuery(db,user,prompts[step],now));
+  const clarification = answers.find(item => item.status === 'clarify');
+  if (clarification) return clarification;
   const allAnswered = answers.every(item => item.status==='answered');
   if (learn && allAnswered && !stored) {
     db.prepare('INSERT INTO assistant_operations(operation_key,steps) VALUES(?,?) ON CONFLICT DO NOTHING')
@@ -71,7 +95,7 @@ function resolveSingleQuery(db, user, query, now) {
   if (/^(?:как|инструкция|порядок)\s/iu.test(query)) return searchKnowledge(db, query, user);
   const route = query.match(/расстояни[ея].*?от\s+(.+?)\s+до\s+(.+?)[?!.]*$/iu);
   const shift = /пересмен/iu.test(query);
-  const plate = query.match(platePattern)?.[1];
+  const plate = vehicleReference(query);
   const position = /где|позици|местоположен|координат/iu.test(query) &&
     (plate || /(?:^|[^\p{L}])ТС(?!\p{L})|машин|тягач|госномер/iu.test(query));
   if (!(route || shift || position)) return searchKnowledge(db, query, user);
@@ -97,11 +121,9 @@ function resolveSingleQuery(db, user, query, now) {
     return row?.distance_km > 0 ? answer(`${row.distance_km} км`, 'Справочник маршрутов') : missingFor('route');
   }
   if (!plate) return clarify(shift ? 'Укажите госномер машины для поиска пересменки.' : 'Укажите госномер машины.');
-  const normalized = plate.replace(/\s/g, '').toUpperCase()
-    .replace(/[A-Z]/g, char => cyrillicPlate[latinPlate.indexOf(char)] ?? char);
-  const latin = normalized.replace(/[А-Я]/g, char => latinPlate[cyrillicPlate.indexOf(char)] ?? char);
-  const vehicles = db.prepare('SELECT id, plate FROM vehicles WHERE plate IN (?, ?) COLLATE NOCASE').all(normalized, latin);
-  if (vehicles.length !== 1) return vehicles.length ? clarify('Найдено несколько карточек с этим номером.') : missingFor(shift ? 'shift' : 'position');
+  const vehicles = matchingVehicles(db,plate);
+  if (!vehicles.length) return missingFor(shift ? 'shift' : 'position');
+  if (vehicles.length > 1) return clarify('Уточните полный госномер: '+vehicles.map(v=>normalizePlate(v.plate)).join(', ')+'.');
   const vehicle = vehicles[0];
   if (shift) {
     const row = db.prepare(`SELECT starts_at, ends_at FROM vehicle_dispositions

@@ -45,6 +45,17 @@ test('помощник читает источники и проверяет д�
     assert.equal(ask('Какое расстояние от Пензы до Самары?').text, '420 км');
     assert.match(ask('Когда пересменка А123ВС58?').text, /28 нояб.*11:00/);
     assert.equal(ask('Как оформить пересменку?', guard).text, 'Откройте график ТС.');
+    db.exec(`INSERT INTO vehicles VALUES (2,'р287ма58'),(3,'А770ВС287');
+      INSERT INTO vehicle_positions VALUES (2,53.1,45.2,'2026-11-27T08:19:00Z')`);
+    for (const question of ['где 287?', 'ГДЕ 287?', 'Где Р287МА58?', 'Где P287MA58?']) {
+      assert.match(ask(question).text,/р287ма58.*53.10000, 45.20000/iu);
+    }
+    assert.equal(ask('где 287?',guard).status,'denied');
+    db.exec("INSERT INTO vehicles VALUES (4,'К287ХТ58')");
+    assert.equal(ask('где 287?').status,'clarify');
+    assert.match(ask('где 287?').text,/Р287МА58/);
+    assert.match(ask('где 287?').text,/К287ХТ58/);
+    assert.equal(ask('где заказ 287?').status,'missing');
     assert.equal(ask('Где ТС А321ВС58?').status, 'missing');
   } finally {
     db.close();
