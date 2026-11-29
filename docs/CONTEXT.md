@@ -893,6 +893,11 @@ GPS/CAN (Пилот), экономика рейсов и самонастраи�
   `.secrets/smsc_apikey`) + SMTP reg.ru (`info@pegasavto.ru`,
   `.secrets/smtp_password`); сценарии — notifyRules + notifyChannels.
   См. docs/notifications-sms-smtp.md.
+- API AI-агента (PAT, вариант A): Bearer `pln_…` от имени сотрудника
+  (`user_api_tokens`, кнопка «🤖»), scopes `agent:read`/`agent:suggest`;
+  `/api/agent/v1/*` — whoami, search/orders/trips/guides, suggest
+  assign/explain без записи; rate limit + `agent_api_log`; IP как у UI
+  (`networkAccess`). docs/agent-api.md. Act/confirm — не в v1.
 - Мониторинг: Pilot-GPS (blade.pilot-gps.com), позиции/датчики/одометры;
   лимит 8 rps, X-Node обязателен.
 

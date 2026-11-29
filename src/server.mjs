@@ -67,6 +67,13 @@ import {
   createToken as createAgentToken, listAllTokens as listAllAgentTokens, listTokens as listAgentTokens,
   resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
 } from './agent-tokens.mjs';
+import {
+  agentContext, agentGetOrder, agentGetTrip, agentGuides, agentListOrders, agentListTrips,
+  agentNormsSummary, agentSearch, agentSuggestAssign, agentSuggestExplain,
+  checkAgentRateLimit, logAgentApi
+} from './agent-api.mjs';
+import { GUIDES as AGENT_GUIDES } from '../public/assets/guide.js';
+import { kbSearch, kbSearchGuides } from '../public/assets/kb.js';
 import { directionGoals } from '../public/assets/goals-core.js';
 import { archiveGoal, goalsData, goalsDigestLine, goalsOrphans, saveGoal, scopeGoals } from './goals.mjs';
 import { cfoData, cfoScope } from './cfo.mjs';
@@ -317,6 +324,7 @@ function currentUser(request) {
 }
 
 function requireAgentApi(request, response, scope = 'agent:read') {
+  const started = Date.now();
   const user = requireUser(request, response);
   if (!user) return null;
   if (request.plannerAuth?.kind !== 'pat') {
@@ -331,7 +339,34 @@ function requireAgentApi(request, response, scope = 'agent:read') {
     errorJson(response, 403, `Нет scope ${scope}`);
     return null;
   }
+  const rate = checkAgentRateLimit({
+    tokenId: request.plannerAuth.tokenId, userId: user.id
+  });
+  if (!rate.ok) {
+    response.setHeader?.('Retry-After', String(rate.retryAfterSec || 60));
+    errorJson(response, 429, 'Слишком много запросов агента — подождите минуту');
+    logAgentApi(db, {
+      tokenId: request.plannerAuth.tokenId, userId: user.id,
+      method: request.method, path: request.url || '', status: 429,
+      durationMs: Date.now() - started, ip: requestIp(request)
+    });
+    return null;
+  }
+  request._agentApiStarted = started;
   return user;
+}
+
+function finishAgentApi(request, response, status) {
+  if (request.plannerAuth?.kind !== 'pat') return;
+  logAgentApi(db, {
+    tokenId: request.plannerAuth.tokenId,
+    userId: request._plannerUser?.id || null,
+    method: request.method,
+    path: String(request.url || '').split('?')[0].slice(0, 200),
+    status,
+    durationMs: Date.now() - (request._agentApiStarted || Date.now()),
+    ip: requestIp(request)
+  });
 }
 
 // Отчёты периода (сводный, экономика по типам и клиентам, машино-ёмкость
@@ -2665,7 +2700,9 @@ function bodyTypeMatches(orderBodyType, vehicleTypeName) {
   return !allowed || allowed.includes(String(vehicleTypeName || '').trim());
 }
 
-function pickVehicleFor(order) {
+// Ранжированный подбор ТС (тот же контур, что ночные черновики и
+// agent suggest/assign). limit=1 — поведение прежнего pickVehicleFor.
+function rankVehiclesFor(order, { limit = 5 } = {}) {
   const windowFrom = order.window_from;
   const windowTo = order.window_to || windowFrom;
   // Свободна на ВСЁМ окне погрузки: нет рейса, пересекающего окно (в том
@@ -2716,7 +2753,7 @@ function pickVehicleFor(order) {
   // только позиция сцепки против этой точки, иначе сотня LIKE-поисков
   // адреса на каждую заявку.
   const target = addressPointById(order.from_address_id) || addressPointByText(order.from_point);
-  if (!target) return null;
+  if (!target) return [];
   // Доступность по графику (этап 3, 04.10): у машины, которая ведётся в
   // графике, пустой план на дни окна погрузки = осознанное «без водителя»
   // (межвахта, отпуск, вакансия) — такую не рекомендуем. Машины вне
@@ -2735,8 +2772,7 @@ function pickVehicleFor(order) {
   const noDriverBySchedule = vid => sched && loadDays.length &&
     sched.scheduledVids.has(vid) &&
     loadDays.every(day => !sched.holder.has(vid + '|' + day));
-  let best = null;
-  let bestDominant = null;
+  const scored = [];
   for (const vehicle of candidates) {
     if (!bodyTypeMatches(order.body_type, vehicle.type_name)) continue;
     if (noDriverBySchedule(vehicle.id)) continue;
@@ -2753,17 +2789,37 @@ function pickVehicleFor(order) {
       const arriveMs = Math.max(released, Date.now()) + transitHours(km, liveCalc(), 0) * 3.6e6;
       if (arriveMs > Date.parse(windowTo)) continue;
     }
-    if (!best || km < best.km) best = { vehicle, km };
-    if (dominant && vehicle.type_name === dominant && (!bestDominant || km < bestDominant.km)) {
-      bestDominant = { vehicle, km };
+    const reasons = [
+      `подгон ~${Math.round(km)} км`,
+      `свободна на окно погрузки`,
+      `кузов «${vehicle.type_name}» совместим`
+    ];
+    if (dominant && vehicle.type_name === dominant) {
+      reasons.push(`привычный тип клиента (${dominant})`);
     }
+    scored.push({
+      vehicle, km, typeName: vehicle.type_name,
+      dominant: Boolean(dominant && vehicle.type_name === dominant),
+      reasons
+    });
   }
-  // Доминирующий тип клиента побеждает, если он не сильно дальше (до +150 км).
-  if (bestDominant && best && bestDominant.vehicle.id !== best.vehicle.id &&
-      bestDominant.km - best.km <= 150) {
-    best = bestDominant;
-  }
-  return best;
+  if (!scored.length) return [];
+  scored.sort((a, b) => a.km - b.km);
+  const bestKm = scored[0].km;
+  // Доминирующий тип клиента поднимается вверх, если не дальше +150 км.
+  scored.sort((a, b) => {
+    const aDom = a.dominant && a.km - bestKm <= 150 ? 0 : 1;
+    const bDom = b.dominant && b.km - bestKm <= 150 ? 0 : 1;
+    if (aDom !== bDom) return aDom - bDom;
+    return a.km - b.km;
+  });
+  const cap = Math.min(20, Math.max(1, Number(limit) || 5));
+  return scored.slice(0, cap);
+}
+
+function pickVehicleFor(order) {
+  const [best] = rankVehiclesFor(order, { limit: 1 });
+  return best ? { vehicle: best.vehicle, km: best.km } : null;
 }
 // ── Утренние направления для продаж ──
 // Продажам не хватало ответа «из какого региона и куда брать грузы»: в
@@ -8810,6 +8866,7 @@ async function api(request, response, url) {
     const user = requireAgentApi(request, response, 'agent:read');
     if (!user) return;
     const pub = publicUser(user);
+    finishAgentApi(request, response, 200);
     return json(response, 200, {
       ok: true,
       data: {
@@ -8823,6 +8880,122 @@ async function api(request, response, url) {
         scopes: request.plannerAuth.scopes || []
       }
     });
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/context') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentContext(db, user);
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/search') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentSearch(db, user, {
+      q: url.searchParams.get('q') || '',
+      limit: url.searchParams.get('limit')
+    });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/orders') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentListOrders(db, user, {
+      status: url.searchParams.get('status') || '',
+      q: url.searchParams.get('q') || '',
+      limit: url.searchParams.get('limit'),
+      offset: url.searchParams.get('offset')
+    });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  {
+    const orderMatch = pathname.match(/^\/api\/agent\/v1\/orders\/([^/]+)$/);
+    if (request.method === 'GET' && orderMatch) {
+      const user = requireAgentApi(request, response, 'agent:read');
+      if (!user) return;
+      const result = agentGetOrder(db, user, orderMatch[1]);
+      finishAgentApi(request, response, result.ok ? 200 : result.status);
+      if (!result.ok) return errorJson(response, result.status, result.error);
+      return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+    }
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/trips') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentListTrips(db, user, {
+      status: url.searchParams.get('status') || '',
+      q: url.searchParams.get('q') || '',
+      limit: url.searchParams.get('limit'),
+      offset: url.searchParams.get('offset')
+    });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  {
+    const tripMatch = pathname.match(/^\/api\/agent\/v1\/trips\/([^/]+)$/);
+    if (request.method === 'GET' && tripMatch) {
+      const user = requireAgentApi(request, response, 'agent:read');
+      if (!user) return;
+      const result = agentGetTrip(db, user, tripMatch[1]);
+      finishAgentApi(request, response, result.ok ? 200 : result.status);
+      if (!result.ok) return errorJson(response, result.status, result.error);
+      return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+    }
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/guides') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentGuides(db, user, AGENT_GUIDES, {
+      id: url.searchParams.get('id') || ''
+    });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/norms/summary') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const result = agentNormsSummary(db, user);
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  // Suggest (этап 3): рекомендации без записи в боевые данные.
+  if (request.method === 'POST' && pathname === '/api/agent/v1/suggest/assign') {
+    const user = requireAgentApi(request, response, 'agent:suggest');
+    if (!user) return;
+    const body = await readJson(request);
+    const result = agentSuggestAssign(db, user, {
+      orderId: body.orderId || body.order_id, limit: body.limit
+    }, { rankFn: rankVehiclesFor });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    audit(db, user, 'agent-suggest', 'order', result.data.orderId,
+      { kind: 'assign', candidates: result.data.candidates?.length || 0 }, requestIp(request));
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
+  }
+  if (request.method === 'POST' && pathname === '/api/agent/v1/suggest/explain') {
+    const user = requireAgentApi(request, response, 'agent:suggest');
+    if (!user) return;
+    const body = await readJson(request);
+    const result = agentSuggestExplain(db, user, {
+      question: body.question || body.q,
+      entityType: body.entityType || body.entity_type,
+      entityId: body.entityId || body.entity_id,
+      guides: AGENT_GUIDES
+    }, { kbSearch, kbSearchGuides });
+    finishAgentApi(request, response, result.ok ? 200 : result.status);
+    if (!result.ok) return errorJson(response, result.status, result.error);
+    audit(db, user, 'agent-suggest', body.entityType || 'kb', body.entityId || null,
+      { kind: 'explain', kb: result.data.kb?.length || 0, guides: result.data.guides?.length || 0 },
+      requestIp(request));
+    return json(response, 200, { ok: true, data: result.data, meta: result.meta });
   }
 
   if (request.method === 'POST' && pathname === '/api/auth/logout') {

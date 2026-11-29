@@ -6,11 +6,19 @@
 
 ## 2026-11-29
 
-- API AI-агента, этап 1 (вариант A) · 03a77c0: PAT `pln_…` от имени
-  сотрудника, таблица `user_api_tokens`, CRUD `/api/me/agent-tokens`,
-  whoami `/api/agent/v1/whoami`, кнопка «🤖» в шапке, отзыв при
-  увольнении и сбросе пароля. Отдельный порт не обходит
-  `networkAccess` (п.4.4). Документ docs/agent-api.md.
+- API AI-агента, этап 3: `POST /suggest/assign` (ранжированный подбор ТС
+  через `rankVehiclesFor`, без записи) и `/suggest/explain` (KB+GUIDES,
+  без LLM); audit `agent-suggest`; счётчики в app_meta.
+
+- API AI-агента, этап 2: read — `/search`, `/orders`, `/trips`, `/guides`,
+  `/context`, `/norms/summary`; rate limit 60/120 в мин; журнал
+  `agent_api_log`; деньги режутся по уровню набора. docs/agent-api.md.
+
+- API AI-агента, этап 1 (вариант A): PAT `pln_…` от имени сотрудника,
+  таблица `user_api_tokens`, CRUD `/api/me/agent-tokens`, whoami
+  `/api/agent/v1/whoami`, кнопка «🤖» в шапке, отзыв при увольнении и
+  сбросе пароля. Отдельный порт не обходит `networkAccess` (п.4.4).
+  Документ docs/agent-api.md.
 
 ## 2026-11-20
 
