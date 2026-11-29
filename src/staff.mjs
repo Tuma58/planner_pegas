@@ -179,6 +179,11 @@ export function fireStaffUser(db, id) {
     work_phone='', ext_phone='', telegram_chat_id=NULL,
     updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(id);
   db.prepare(`DELETE FROM sessions WHERE user_id=?`).run(id);
+  // PAT AI-агента гаснут вместе с учёткой (согласование 29.11).
+  try {
+    cleared.agentTokens = db.prepare(`UPDATE user_api_tokens SET revoked_at=CURRENT_TIMESTAMP
+      WHERE user_id=? AND revoked_at IS NULL`).run(id).changes;
+  } catch { cleared.agentTokens = 0; }
   const today = new Date().toISOString().slice(0, 10);
   cleared.futureShifts = db.prepare(`DELETE FROM staff_shifts
     WHERE user_id=? AND day>?`).run(id, today).changes;

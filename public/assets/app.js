@@ -2718,6 +2718,84 @@ function openAddressBook(query = '', region = '') {
   });
 }
 
+// «🤖» — токены AI-агента (PAT): сотрудник выдаёт Bearer pln_… для Cursor
+// и внешних агентов; права = его роли. Секрет показывается один раз.
+function setupAgentTokensButton() {
+  if (state.data.user?.guest || byId('agentTokToggle')) return;
+  const chatSound = document.querySelector('.chat-panel .chat-sound');
+  const host = chatSound || document.querySelector('.toolbar-end') || document.querySelector('.profile');
+  if (!host) return;
+  const toggle = document.createElement('button');
+  toggle.id = 'agentTokToggle';
+  toggle.className = 'button ghost small';
+  toggle.title = 'Токен AI-агента (API от вашего имени)';
+  toggle.textContent = '🤖';
+  if (chatSound) chatSound.prepend(toggle);
+  else host.prepend(toggle);
+  const renderList = async () => {
+    const { items } = await api('/api/me/agent-tokens');
+    const rows = items.length
+      ? `<div class="table-wrap"><table><thead><tr>
+          <th>Имя</th><th>Prefix</th><th>Срок</th><th>Использован</th><th></th></tr></thead>
+          <tbody>${items.map(item => `<tr>
+            <td>${escapeHtml(item.name)}${item.active ? '' : ' <small class="muted">отозван</small>'}</td>
+            <td><code>${escapeHtml(item.prefix)}</code></td>
+            <td>${item.expiresAt ? escapeHtml(formatDateTime(item.expiresAt)) : '—'}</td>
+            <td>${item.lastUsedAt ? escapeHtml(formatDateTime(item.lastUsedAt)) : 'ещё нет'}</td>
+            <td>${item.active
+              ? `<button type="button" class="button ghost small danger" data-revoke="${escapeHtml(item.id)}">Отозвать</button>`
+              : ''}</td>
+          </tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">Активных токенов нет — создайте для Cursor или другого агента.</p>';
+    showModal(`<h2>🤖 AI-агент / API</h2>
+      <p class="muted">Токен действует <b>от вашего имени</b>: те же роли и область.
+        Агент читает и предлагает; писать в рейсы через PAT в v1 нельзя.
+        Секрет показывается <b>один раз</b> — сохраните сразу.</p>
+      ${rows}
+      <form id="agentTokForm" class="fields" style="margin-top:12px">
+        <label class="field">Имя токена<input name="name" placeholder="например: Cursor ноут" maxlength="80"></label>
+        <label class="field">Срок, дней<input name="ttlDays" type="number" min="1" max="365" value="90"></label>
+        <div class="modal-actions">
+          <button type="button" class="button ghost" data-close>Закрыть</button>
+          <button class="button">Создать токен</button>
+        </div>
+      </form>`);
+    byId('agentTokForm').onsubmit = async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      try {
+        const result = await api('/api/me/agent-tokens', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: form.elements.name.value.trim() || 'AI-агент',
+            ttlDays: Number(form.elements.ttlDays.value) || 90
+          })
+        });
+        showModal(`<h2>🤖 Токен создан</h2>
+          <p class="muted">Скопируйте сейчас — повторно секрет не показать.</p>
+          <p><code style="user-select:all;word-break:break-all;display:block;padding:8px;background:var(--surface-2,#f4f4f4);border-radius:6px">${escapeHtml(result.token)}</code></p>
+          <p class="muted">Пример: <code>curl -H "Authorization: Bearer …" …/api/agent/v1/whoami</code></p>
+          <div class="modal-actions">
+            <button type="button" class="button ghost" id="agentTokBack">К списку</button>
+            <button type="button" class="button" data-close>Готово</button>
+          </div>`);
+        byId('agentTokBack').onclick = () => { renderList().catch(error => toast(error.message, 'error')); };
+      } catch (error) { toast(error.message, 'error'); }
+    };
+    document.querySelectorAll('[data-revoke]').forEach(button => {
+      button.onclick = async () => {
+        if (!confirm('Отозвать токен? Агент сразу потеряет доступ.')) return;
+        try {
+          await api(`/api/me/agent-tokens/${button.dataset.revoke}`, { method: 'DELETE' });
+          toast('Токен отозван');
+          await renderList();
+        } catch (error) { toast(error.message, 'error'); }
+      };
+    });
+  };
+  toggle.onclick = () => { renderList().catch(error => toast(error.message, 'error')); };
+}
+
 // «🔔» — Telegram-уведомления на телефон: привязка чата по коду и режим
 // (только аварии / все уведомления). Кнопка видна, если админ настроил бота.
 function setupTelegramButton() {
@@ -3429,6 +3507,7 @@ try {
   state.refreshNavBadges = () => refreshNavBadges(state);
   setupChat(state);
   setupTelegramButton();
+  setupAgentTokensButton();
   setupGuide({
     views: () => MAIN_VIEWS.filter(view => view.show()).map(view => view.id),
     activeView: () => state.view,

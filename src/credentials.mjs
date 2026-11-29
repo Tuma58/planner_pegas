@@ -143,6 +143,11 @@ export function issueAccess(db, userId, { hashPassword, allowAdmin = false }) {
   db.prepare(`UPDATE users SET username=?, password_hash=?, must_change_password=1,
       updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(username, hashPassword(password), user.id);
   db.prepare(`DELETE FROM sessions WHERE user_id=?`).run(user.id);
+  // Сброс пароля админом гасит PAT агента (как сессии).
+  try {
+    db.prepare(`UPDATE user_api_tokens SET revoked_at=CURRENT_TIMESTAMP
+      WHERE user_id=? AND revoked_at IS NULL`).run(user.id);
+  } catch { /* таблица появится миграцией */ }
   return { ok: true, id: user.id, fullName: user.full_name, position: user.job_role || '',
     username, password, reissue, renamedFrom, guestUntil: user.guest_until || null };
 }

@@ -63,6 +63,10 @@ import { crewNorms, effectiveArrival, effectiveFinish, intervalOverlapH, markOve
 import { assignBoardCards, dispatcherShiftLoad, escalateOverdueCards, heroOfWeek, rebuildDispatchProfiles, rebuildDispatcherCapacity, shiftPlanFact, snapshotPlanHour } from './dispatch-load.mjs';
 import { canLogin, createStaffUser, fireStaffUser, restoreStaffUser, setStaffShifts, staffAccess,
   staffList, staffShifts, staffUserCard, updateStaffUser } from './staff.mjs';
+import {
+  createToken as createAgentToken, listAllTokens as listAllAgentTokens, listTokens as listAgentTokens,
+  resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
+} from './agent-tokens.mjs';
 import { directionGoals } from '../public/assets/goals-core.js';
 import { archiveGoal, goalsData, goalsDigestLine, goalsOrphans, saveGoal, scopeGoals } from './goals.mjs';
 import { cfoData, cfoScope } from './cfo.mjs';
@@ -288,13 +292,46 @@ function publicUser(user) {
 }
 
 function currentUser(request) {
+  // Кэш на запрос: currentUser зовут часто; last_used PAT трогаем один раз.
+  if (Object.prototype.hasOwnProperty.call(request, '_plannerUser')) return request._plannerUser;
+  // PAT AI-агента (Bearer pln_…) — тот же user, что cookie-сессия.
+  const pat = resolveBearerToken(db, request.headers.authorization);
+  if (pat) {
+    request.plannerAuth = { kind: 'pat', tokenId: pat.tokenRow.id, scopes: pat.scopes };
+    request._plannerUser = pat.user;
+    return pat.user;
+  }
   const token = parseCookies(request.headers.cookie).planner_session;
-  if (!token) return null;
-  return db.prepare(`
+  if (!token) {
+    request._plannerUser = null;
+    return null;
+  }
+  const user = db.prepare(`
     SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
     WHERE s.token_hash=? AND datetime(s.expires_at)>CURRENT_TIMESTAMP AND u.active=1
       AND NOT (COALESCE(u.guest,0)=1 AND u.guest_until IS NOT NULL AND u.guest_until < date('now'))`
   ).get(tokenHash(token)) || null;
+  if (user) request.plannerAuth = { kind: 'session', scopes: null };
+  request._plannerUser = user;
+  return user;
+}
+
+function requireAgentApi(request, response, scope = 'agent:read') {
+  const user = requireUser(request, response);
+  if (!user) return null;
+  if (request.plannerAuth?.kind !== 'pat') {
+    errorJson(response, 401, 'Нужен Bearer-токен AI-агента (pln_…)');
+    return null;
+  }
+  if (settingsObject(db).agent?.enabled === false) {
+    errorJson(response, 503, 'API агента выключен в настройках');
+    return null;
+  }
+  if (!tokenHasScope(request.plannerAuth.scopes, scope)) {
+    errorJson(response, 403, `Нет scope ${scope}`);
+    return null;
+  }
+  return user;
 }
 
 // Отчёты периода (сводный, экономика по типам и клиентам, машино-ёмкость
@@ -8714,6 +8751,78 @@ async function api(request, response, url) {
     db.prepare(`DELETE FROM sessions WHERE user_id=? AND token_hash<>?`).run(user.id, tokenHash(token || ''));
     audit(db, user, 'password-change', 'user', user.id, {}, requestIp(request));
     return json(response, 200, { ok: true });
+  }
+
+  // ── AI-агент: PAT (вариант A) ──
+  // Управление токенами — только cookie-сессия (человек в браузере).
+  if (request.method === 'GET' && pathname === '/api/me/agent-tokens') {
+    const user = requireUser(request, response);
+    if (!user) return;
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    return json(response, 200, { items: listAgentTokens(db, user.id) });
+  }
+  if (request.method === 'POST' && pathname === '/api/me/agent-tokens') {
+    const user = requireUser(request, response);
+    if (!user) return;
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    if (Number(user.guest)) return errorJson(response, 403, 'Гостю токены агента недоступны');
+    const body = await readJson(request);
+    const created = createAgentToken(db, user.id, {
+      name: body.name, scopes: body.scopes, ttlDays: body.ttlDays,
+      createdBy: user.id, createdIp: requestIp(request)
+    });
+    if (!created.ok) return errorJson(response, 422, created.error);
+    audit(db, user, 'agent-pat-create', 'user_api_token', created.item.id,
+      { name: created.item.name, scopes: created.item.scopes }, requestIp(request));
+    return json(response, 201, { token: created.token, item: created.item });
+  }
+  if (request.method === 'DELETE' && pathname.startsWith('/api/me/agent-tokens/')) {
+    const user = requireUser(request, response);
+    if (!user) return;
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    const id = pathname.slice('/api/me/agent-tokens/'.length);
+    const result = revokeAgentToken(db, id, { userId: user.id });
+    if (!result.ok) return errorJson(response, 404, result.error);
+    audit(db, user, 'agent-pat-revoke', 'user_api_token', id, {}, requestIp(request));
+    return json(response, 200, { ok: true });
+  }
+  if (request.method === 'GET' && pathname === '/api/admin/agent-tokens') {
+    const user = requirePermission(request, response, 'users:write');
+    if (!user) return;
+    return json(response, 200, { items: listAllAgentTokens(db) });
+  }
+  if (request.method === 'DELETE' && pathname.startsWith('/api/admin/agent-tokens/')) {
+    const user = requirePermission(request, response, 'users:write');
+    if (!user) return;
+    const id = pathname.slice('/api/admin/agent-tokens/'.length);
+    const result = revokeAgentToken(db, id);
+    if (!result.ok) return errorJson(response, 404, result.error);
+    audit(db, user, 'agent-pat-revoke-admin', 'user_api_token', id, {}, requestIp(request));
+    return json(response, 200, { ok: true });
+  }
+  if (request.method === 'GET' && pathname === '/api/agent/v1/whoami') {
+    const user = requireAgentApi(request, response, 'agent:read');
+    if (!user) return;
+    const pub = publicUser(user);
+    return json(response, 200, {
+      ok: true,
+      data: {
+        id: pub.id, username: pub.username, fullName: pub.fullName,
+        roles: pub.roles, roleLabel: pub.roleLabel, permissions: pub.permissions,
+        access: pub.access, guest: pub.guest, dept: pub.dept
+      },
+      meta: {
+        auth: 'pat',
+        tokenId: request.plannerAuth.tokenId,
+        scopes: request.plannerAuth.scopes || []
+      }
+    });
   }
 
   if (request.method === 'POST' && pathname === '/api/auth/logout') {
@@ -17545,7 +17654,7 @@ async function api(request, response, url) {
     }
     for (const key of ['general', 'calculation', 'statuses', 'rejectionReasons',
       'orderOptions', 'networkAccess', 'telephony', 'telegram', 'notifyRules',
-      'notifyChannels', 'sms', 'smtp',
+      'notifyChannels', 'sms', 'smtp', 'agent',
       'monitoring', 'bodyCompat', 'staff', 'dispatch', 'expenses']) {
       if (body[key] !== undefined) update.run(key, JSON.stringify(body[key]), user.id);
     }

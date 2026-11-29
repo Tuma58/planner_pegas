@@ -187,6 +187,11 @@ export const defaultSettings = {
   // Каналы по категориям: telegram / sms / email. Уровень (off/critical/normal)
   // задаётся отдельно в notifyRules. По умолчанию только Telegram.
   notifyChannels: {},
+  // AI-агент (PAT): выкл. — /api/agent/* отвечает 503. Отдельный порт не
+  // обходит networkAccess: проверка IP та же (клиент → nginx/прокси → app).
+  agent: {
+    enabled: true
+  },
   general: {
     companyName: 'Пегас-Авто',
     appName: 'Планер',
