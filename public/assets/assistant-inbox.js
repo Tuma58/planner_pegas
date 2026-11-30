@@ -86,7 +86,7 @@ async function mount() {
         const draft=document.createElement('form');
         draft.innerHTML='<label>Получатель<select required name="recipient"><option value="">Выберите сотрудника</option></select></label><label>Сообщение<textarea required maxlength="500" name="text"></textarea></label><button type="submit" class="button">Отправить сообщение</button>';
         const words=reply.person.toLowerCase().replaceAll('ё','е').split(/\s+/);
-        const matches=items.filter(p=>words.every(w=>p.full_name.toLowerCase().replaceAll('ё','е').split(/\s+/).some(n=>w===n || w.replace(/[ую]$/u,'')===n || w.replace(/е$/u,'а')===n)));
+        const matches=items.filter(p=>words.every(w=>p.full_name.toLowerCase().replaceAll('ё','е').split(/\s+/).some(n=>w===n || w.replace(/(?:овой|евой|иной)$/u,ending=>ending.slice(0,-2)+'а')===n || w.replace(/[ую]$/u,'')===n || w.replace(/е$/u,'а')===n)));
         for(const p of (matches.length?matches:items)) draft.elements.recipient.add(new Option(p.full_name,p.id));
         if(matches.length===1) draft.elements.recipient.value=matches[0].id;
         draft.elements.text.value=reply.body;

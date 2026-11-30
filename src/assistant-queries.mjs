@@ -1,3 +1,4 @@
+import {evidenceAnswer,evidenceIntent} from './assistant-evidence.mjs';
 import {recordShadow,eligibleRoutes,referenceRoute} from './assistant-routing.mjs';
 import {staffShiftIntent,staffShiftAnswer} from './assistant-staff-shifts.mjs';
 import {agentIntent,agentSession} from './deepseek-agent.mjs';
@@ -61,6 +62,27 @@ const nextPlate = text => forecastPlate(text) || text.match(/(?:^|\s)(\d{3})(?=[
 const nextIntent = text => /следующ\p{L}*\s+(?:задани|рейс|точк)|что\s+(?:у\s+(?:него|неё)\s+)?дальше/iu.test(text);
 
 function forecastContext(db,user,id,text) {
+  const kind=evidenceIntent(text);
+  if(kind==='regional' && /сегодня|завтра/iu.test(text) && !/\d{4}-\d{2}-\d{2}/u.test(text)){
+    const offset=/послезавтра/iu.test(text)?2:/завтра/iu.test(text)?1:0;
+    const day=db.prepare("SELECT date(created_at,'+3 hours',?) day FROM assistant_inbox WHERE user_id=? AND request_key=?").get('+'+offset+' days',user.id,id)?.day;
+    return day ? text+' '+day : text;
+  }
+  if(kind==='notification' && hasPermission(user,'planner:read')){
+    const alias=text.match(/^([а-яё-]{4,})у\s+(?:уже\s+)?(?:отправили|выслали|передали)/iu)?.[1]?.toLowerCase();
+    if(alias){
+      const previous=db.prepare(`SELECT coalesce(j.original,p.question) q FROM assistant_inbox c JOIN assistant_inbox p ON p.user_id=c.user_id AND p.rowid<c.rowid
+        LEFT JOIN assistant_language_jobs j ON j.user_id=p.user_id AND j.request_key=p.request_key
+        WHERE c.user_id=? AND c.request_key=? AND datetime(p.created_at)>=datetime(c.created_at,'-30 minutes') ORDER BY p.rowid DESC LIMIT 1`).get(user.id,id);
+      const names=previous && db.prepare("SELECT full_name FROM drivers WHERE status<>'fired'").all().filter(d=>{
+        const parts=d.full_name.toLowerCase().split(/\s+/u);
+        const words=previous.q.toLowerCase().match(/[а-яё-]+/gu)||[];
+        return parts.some(n=>n.startsWith(alias)) && parts.filter(n=>words.some(w=>w===n || w===n+'а' || w===n+'у')).length>=2;
+      });
+      if(names?.length===1) return text+' '+names[0].full_name;
+    }
+  }
+  if(kind) return text;
   if (!(unloadForecast(text) || nextIntent(text)) || (nextIntent(text)?nextPlate(text):forecastPlate(text))) return text;
   const earlier = db.prepare(`SELECT prev.question,ctx.plate remembered FROM assistant_inbox here JOIN assistant_inbox prev
     ON prev.user_id=here.user_id AND prev.rowid<here.rowid
@@ -162,6 +184,8 @@ function composeVehicleAnswer(db,user,query,now,learn) {
 }
 
 export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,calculation,tripId=null) {
+  const evidence=evidenceAnswer(db,user,query,now,{matchingVehicles,formatTime,platePattern});
+  if(evidence) return evidence;
   if (query.startsWith('Отчёт о сменах офиса ')) return staffShiftAnswer(db,user,query.slice('Отчёт о сменах офиса '.length),now);
   if (!managementIntent(query) && staffShiftIntent(query)) return staffShiftAnswer(db,user,query,now);
   const message=query.match(/^(?:отправь|напиши|пошли)\s+(?:личное\s+)?(?:сообщение\s+)?([^,:\n]+)[,:\n]+\s*([\s\S]+)$/iu);
@@ -360,7 +384,7 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
         if(externalEnabled) recordShadow(db,user,id,question,direct);
         const grounded=externalEnabled && referenceRoute(question,direct);
         const mastered=grounded && eligibleRoutes(db).includes(grounded.primary);
-        const operational=!mastered && externalEnabled && !staffShiftIntent(question) && !managementIntent(question) && ['missing','clarify','analysis','answered'].includes(direct.status) && agentIntent(question).some(intent=>intent!=='location') && agentSession(db,user,question);
+        const operational=!direct.direct && !mastered && externalEnabled && !staffShiftIntent(question) && !managementIntent(question) && ['missing','clarify','analysis','answered'].includes(direct.status) && agentIntent(question).some(intent=>intent!=='location') && agentSession(db,user,question);
         needsModel=operational || linkedRecipient || mixed || (direct.status==='missing' && !direct.topic) || (direct.status==='clarify' && !direct.direct);
       }
       if (needsModel) {
@@ -388,9 +412,12 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
   db.exec('BEGIN IMMEDIATE');
   try {
     const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id,id);
-    if (row?.question === original && resolveAssistantQuery(db,user,forecastContext(db,user,id,original)).status === 'clarify') {
-      db.prepare('UPDATE assistant_inbox SET question=? WHERE user_id=? AND request_key=?').run(question,user.id,id);
-      handoffMissingQuery(db,user,id,question,env,sendMessage,staff);
+    const saved=db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
+    const base=saved && evidenceIntent(saved.original) && !row?.question.startsWith(saved.original.replace(/[?!.,]+$/,'')) ? saved.original : original;
+    const revised=base===original ? question : base.replace(/[?!.,]+$/,'')+' '+detail;
+    if (revised.length<=500 && row?.question === original && resolveAssistantQuery(db,user,forecastContext(db,user,id,base)).status === 'clarify') {
+      db.prepare('UPDATE assistant_inbox SET question=? WHERE user_id=? AND request_key=?').run(revised,user.id,id);
+      handoffMissingQuery(db,user,id,revised,env,sendMessage,staff);
     } else if (row?.question !== question) {
       db.exec('ROLLBACK');
       return false;
@@ -443,9 +470,9 @@ function handoffMissingQuery(db, user, id, question, env, sendMessage, staff,ori
 
 export function assistantReply(db, user, id, question, calculation) {
   const contextual=forecastContext(db,user,id,question);
-  const trip=(unloadForecast(contextual) || nextIntent(contextual)) && db.prepare('SELECT trip_id FROM assistant_vehicle_context WHERE user_id=? AND request_key=?').get(user.id,id);
+  const trip=!evidenceIntent(contextual) && (unloadForecast(contextual) || nextIntent(contextual)) && db.prepare('SELECT trip_id FROM assistant_vehicle_context WHERE user_id=? AND request_key=?').get(user.id,id);
   const current = resolveAssistantQuery(db, user, contextual,Date.now(),false,calculation,trip?.trip_id || null);
-  if (current.status === 'denied') return current;
+  if (current.direct || current.status==='message' || current.status === 'denied') return current;
   if (current.status === 'report') {
     const row = db.prepare('SELECT snapshot FROM assistant_reports WHERE user_id=? AND request_key=?').get(user.id,id);
     if (!row) return missing;
