@@ -1723,6 +1723,87 @@ function migrateColumns(db) {
     }
     db.prepare(`INSERT INTO app_meta(key,value) VALUES('ltl_warehouses_seed_v1',datetime('now'))`).run();
   }
+  ensure('kb_articles','audience',"TEXT NOT NULL DEFAULT ''");
+  db.exec(`CREATE TABLE IF NOT EXISTS assistant_inbox (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request_key TEXT NOT NULL,
+    question TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(user_id, request_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_assistant_inbox_history ON assistant_inbox(user_id, created_at);
+  CREATE TABLE IF NOT EXISTS assistant_language_jobs (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, original TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', operations TEXT NOT NULL DEFAULT '[]',
+    extra_queries TEXT NOT NULL DEFAULT '[]', elapsed_ms INTEGER, opened INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS assistant_language_pending ON assistant_language_jobs(created_at) WHERE state='pending';
+  CREATE TABLE IF NOT EXISTS assistant_shadow (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, shape TEXT NOT NULL, reference TEXT,
+    teacher TEXT, result TEXT, matched INTEGER, holdout INTEGER NOT NULL,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS assistant_shadow_pending ON assistant_shadow(user_id,request_key) WHERE result IS NULL;
+  CREATE TABLE IF NOT EXISTS assistant_agent_results (
+    user_id TEXT NOT NULL,request_key TEXT NOT NULL,result_json TEXT NOT NULL,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_operations (
+    operation_key TEXT PRIMARY KEY, steps TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS assistant_reports (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, snapshot TEXT NOT NULL,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_vehicle_context (
+    user_id TEXT NOT NULL,request_key TEXT NOT NULL, plate TEXT NOT NULL,trip_id TEXT,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_delivery (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, display_ms INTEGER, message_id INTEGER, recipient_id TEXT,
+    PRIMARY KEY(user_id, request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_task_links (
+    user_id TEXT NOT NULL, request_key TEXT NOT NULL, task_id TEXT NOT NULL,
+    PRIMARY KEY(user_id,request_key),
+    FOREIGN KEY(user_id,request_key) REFERENCES assistant_inbox(user_id,request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_handoffs (
+    user_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY(user_id, request_key),
+    FOREIGN KEY(user_id, request_key) REFERENCES assistant_inbox(user_id, request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_reply_reads (
+    user_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY(user_id, request_key),
+    FOREIGN KEY(user_id, request_key) REFERENCES assistant_handoffs(user_id, request_key) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS assistant_search_examples (
+    phrase TEXT NOT NULL, article_id TEXT NOT NULL REFERENCES kb_articles(id) ON DELETE CASCADE,
+    PRIMARY KEY(phrase,article_id)
+  );
+  CREATE TABLE IF NOT EXISTS assistant_library_reviews (
+    message_id INTEGER PRIMARY KEY,
+    article_id TEXT,
+    decision TEXT NOT NULL CHECK(decision IN ('published','archived')),
+    reviewer_id TEXT,
+    reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_messages_assistant_reply ON messages(reply_to_id)
+    WHERE reply_to_id IS NOT NULL;`);
   // Подсказки помощника (ступень 2, 02.11): журнал показов и оценок —
   // троттлинг «раз в сутки на человека» и дрейф пользы правил.
   db.exec(`CREATE TABLE IF NOT EXISTS assistant_hints (

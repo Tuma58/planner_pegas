@@ -1,3 +1,9 @@
+import {shadowWorker} from './assistant-routing.mjs';
+import { probeDeepSeek } from './deepseek.mjs';
+import { processAnalysis } from './assistant-analysis.mjs';
+import { languageReply, languageWorker } from './assistant-language-worker.mjs';
+import { exportTaskReport, managesTasks } from './assistant-reports.mjs';
+import { assistantReply, clarifyQuestion, knowledgeAudiences, knowledgePhrase, saveAssistantQuestion } from './assistant-queries.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
@@ -8283,6 +8289,19 @@ function normalizeTrip(body) {
   };
 }
 
+// Деньги ДАШБОРДА (решение руководителя 20.11): отдел Логистики видит
+// дашборд как руководитель — план месяца, прогноз, выручку в пульсе и
+// точках. Это уровень дашборда, а не полный money-доступ: отчёты,
+// сверка, ТОиР и прографик остаются по уровню набора. Повышается
+// только «ставки»→«все» и только для мелкой части снимка (план/прогноз)
+// и роутов табло; наборы «без денег» не повышаются.
+function dashboardMoneyFull(user) {
+  if (hasPermission(user, 'reports:read')) return true;
+  const access = accessOf(db, user);
+  return access.money === 'full'
+    || (!access.legacy && access.money === 'rates' && access.scope.depts.includes('log'));
+}
+
 let bootstrapCache = { at: 0, shared: '', sharedBuf: Buffer.alloc(0), rev: '' };
 // Тяжёлые разделы полного снимка (trips/orders) — свой короткий кэш:
 // в тиках они едут дельтой, полный нужен входам и часовому рефрешу.
@@ -8629,6 +8648,35 @@ function parkReportData(from, to) {
     .sort((a, b) => b.rev - a.rev).slice(0, 12);
   return { total, weeks, clients,
     canon: 'на линии = «на линию»→выгрузка (+перегоны); под грузом = убытие с погрузки→прибытие на выгрузку; КИП = работа экипажа (дорога км/Vтех + норматив ворот на каждую операцию вкл. крайние) / фонд экипажа (время с водителем минус ремонты), потолок 67% = 100%; сверхнормативы ворот, отдых в пути и перегоны — строками водопада фонда' };
+}
+
+const assistantListeners = new Map();
+function agentKey(){
+  const connector=db.prepare("SELECT token_cipher FROM integration_connectors WHERE id='deepseek' AND enabled=1 AND last_success_at IS NOT NULL").get();
+  return connector && decryptSecret(connector.token_cipher,config.appSecret);
+}
+const internalShadow=shadowWorker(db);
+const runShadow=()=>{if(agentKey()) setImmediate(()=>internalShadow().catch(()=>console.error('Сбой фоновой оценки помощника')));};
+const runLanguageJobs=languageWorker(db,{env:process.env,sendMessage,agentKey,
+  staffSettings:()=>settingsObject(db).staff || {},
+  notify:userId=>{ for (const stream of assistantListeners.get(userId)||[]) stream.write('data: {}\n\n'); }
+});
+
+function assistantEvents(request, response, user) {
+  response.writeHead(200, {'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});
+  response.write(': connected\n\n');
+  let listeners = assistantListeners.get(user.id);
+  if (!listeners) assistantListeners.set(user.id,listeners = new Set());
+  listeners.add(response);
+  const heartbeat = setInterval(() => {
+    if (currentUser(request)?.id !== user.id) response.end();
+    else response.write(': heartbeat\n\n');
+  },25000);
+  response.on('close', () => {
+    clearInterval(heartbeat);
+    listeners.delete(response);
+    if (!listeners.size) assistantListeners.delete(user.id);
+  });
 }
 
 async function api(request, response, url) {
@@ -9111,7 +9159,7 @@ async function api(request, response, url) {
       const prefix = `{"user":${JSON.stringify(publicUser(user))},"rev":${JSON.stringify(compositeRev)},` +
         `"sync":${JSON.stringify(syncInfo)},`;
       return sendJsonParts(request, response,
-        [prefix, smallBufFor(accessOf(db, user).money).subarray(1)]);
+        [prefix, smallBufFor(dashboardMoneyFull(user) ? 'full' : accessOf(db, user).money).subarray(1)]);
     }
     // Дельта тяжёлых разделов: только строки, изменённые с «since»
     // клиента (>= и дедуп по id на клиенте — одновременные правки одной
@@ -9186,7 +9234,7 @@ async function api(request, response, url) {
       };
       const money = accessOf(db, user).money;
       if (money === 'full') return json(response, 200, filtered);
-      return json(response, 200, { ...stripSmall(filtered, money),
+      return json(response, 200, { ...stripSmall(filtered, dashboardMoneyFull(user) ? 'full' : money),
         trips: stripTrips(filtered.trips, money), orders: stripOrders(filtered.orders, money) });
     }
     // Полный снимок (вход, смена справочников, плановый часовой рефреш):
@@ -9202,7 +9250,8 @@ async function api(request, response, url) {
     // subarray(1) срезает «{» мелкой части без копии — куски уходят в
     // сокет (или gzip-поток) по ссылке на общий кэш.
     return sendJsonParts(request, response,
-      [prefix, heavyBufFor(money), ',', smallBufFor(money).subarray(1)]);
+      [prefix, heavyBufFor(money), ',',
+        smallBufFor(dashboardMoneyFull(user) ? 'full' : money).subarray(1)]);
   }
 
   // ── CRM-карточка клиента: сводка, контакты, журнал, реквизиты ──
@@ -10077,7 +10126,7 @@ async function api(request, response, url) {
     const user = requireUser(request, response);
     if (!user) return;
     const payload = {
-      items: db.prepare(`SELECT * FROM kb_articles ORDER BY updated_at DESC LIMIT 500`).all()
+      items: db.prepare(`SELECT * FROM kb_articles WHERE audience IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC LIMIT 500`).all(knowledgeAudiences(user))
     };
     // Дыры базы — руководителю: что спрашивали и не нашли (последние 14 дней).
     if (rolesOf(user).some(role => ['manager', 'admin'].includes(role))) {
@@ -10116,7 +10165,7 @@ async function api(request, response, url) {
     if (!rolesOf(user).some(role => ['manager', 'admin'].includes(role))) {
       return errorJson(response, 403, 'Статьи базы знаний меняет руководитель или администратор');
     }
-    const article = db.prepare('SELECT id FROM kb_articles WHERE id=?').get(kbMatch[0]);
+    const article = db.prepare('SELECT id FROM kb_articles WHERE id=? AND audience IN (SELECT value FROM json_each(?))').get(kbMatch[0],knowledgeAudiences(user));
     if (!article) return errorJson(response, 404, 'Статья не найдена');
     if (request.method === 'DELETE') {
       db.prepare('DELETE FROM kb_articles WHERE id=?').run(kbMatch[0]);
@@ -10141,14 +10190,191 @@ async function api(request, response, url) {
     if (!user) return;
     const body = await readJson(request);
     const column = body.helped ? 'helped' : 'not_helped';
-    const updated = db.prepare(`UPDATE kb_articles SET ${column}=${column}+1 WHERE id=?`)
-      .run(kbVoteMatch[0]);
+    const updated = db.prepare(`UPDATE kb_articles SET ${column}=${column}+1 WHERE id=? AND audience IN (SELECT value FROM json_each(?))`)
+      .run(kbVoteMatch[0],knowledgeAudiences(user));
     if (!updated.changes) return errorJson(response, 404, 'Статья не найдена');
     return json(response, 200, { ok: true });
   }
   // ── 🤖 Подсказки помощника в момент работы (ступень 2, 02.11) ──
   // Правило «ворота клиента»: при выборе заказчика в форме заявки.
   // Не чаще раза в сутки на человека по клиенту; каждая оценивается.
+  if (pathname === '/api/assistant/events' && request.method === 'GET' && process.env.ASSISTANT_INBOX_ENABLED === 'true') {
+    const user = requireUser(request,response);
+    if (user) assistantEvents(request,response,user);
+    return;
+  }
+  if (pathname === '/api/assistant/library' && ['GET', 'POST'].includes(request.method)) {
+    if (process.env.ASSISTANT_INBOX_ENABLED !== 'true') return errorJson(response, 404, 'Раздел недоступен');
+    const user = requirePermission(request, response, 'users:write');
+    if (!user) return;
+    if (request.method === 'GET') {
+      const items = db.prepare(`SELECT m.id, q.question, m.text answer
+        FROM assistant_handoffs h JOIN assistant_inbox q USING(user_id,request_key)
+        JOIN messages m ON m.reply_to_id=h.message_id AND m.author_id=h.recipient_id
+          AND m.recipient_id=q.user_id AND m.chat_id IS NULL
+        LEFT JOIN assistant_library_reviews r ON r.message_id=m.id
+        WHERE m.deleted_at IS NULL AND trim(m.text)<>'' AND r.message_id IS NULL
+        ORDER BY m.id DESC LIMIT 50`).all();
+      return json(response, 200, { items, audiences:ROLE_LABELS });
+    }
+    const body = await readJson(request, 12000);
+    const { id, decision } = body || {};
+    const question = typeof body?.question === 'string' ? body.question.trim() : '';
+    const answer = typeof body?.answer === 'string' ? body.answer.trim() : '';
+    const section = typeof body?.section === 'string' ? body.section.trim().slice(0, 60) : '';
+    if (!Number.isSafeInteger(id) || !['published', 'archived'].includes(decision)) {
+      return errorJson(response, 422, 'Укажите черновик и действие');
+    }
+    if (decision === 'published' && (question.length < 5 || question.length > 300 || answer.length < 5 || answer.length > 2000)) {
+      return errorJson(response, 422, 'Введите проверенные вопрос и ответ');
+    }
+    const audience = body.audience || '';
+    if (audience && !Object.hasOwn(ROLE_LABELS,audience)) return errorJson(response,422,'Неизвестная роль');
+    const linked = db.prepare(`SELECT m.id, q.question FROM messages m JOIN assistant_handoffs h
+      ON m.reply_to_id=h.message_id AND m.author_id=h.recipient_id AND m.recipient_id=h.user_id
+      JOIN assistant_inbox q ON q.user_id=h.user_id AND q.request_key=h.request_key
+      WHERE m.id=? AND m.chat_id IS NULL AND m.deleted_at IS NULL AND trim(m.text)<>''`).get(id);
+    if (!linked) return errorJson(response, 404, 'Черновик не найден');
+    const articleId = decision === 'published' ? randomUUID() : null;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const reviewed = db.prepare(`INSERT INTO assistant_library_reviews(message_id,article_id,decision,reviewer_id)
+        VALUES(?,?,?,?) ON CONFLICT(message_id) DO NOTHING`).run(id, articleId, decision, user.id);
+      if (!reviewed.changes) {
+        db.exec('ROLLBACK');
+        return errorJson(response, 409, 'Черновик уже разобран');
+      }
+      if (articleId) db.prepare(`INSERT INTO kb_articles(id,question,answer,section,source,created_by_name,audience)
+        VALUES(?,?,?,?,?,?,?)`).run(articleId, question, answer, section, 'Помощник', user.full_name || user.username,audience);
+      if (articleId && /^(как|инструкция|порядок)\s/iu.test(linked.question)) {
+        db.prepare('INSERT INTO assistant_search_examples(phrase,article_id) VALUES(?,?)')
+          .run(knowledgePhrase(linked.question),articleId);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return json(response, 200, { articleId });
+  }
+
+  if (pathname === '/api/assistant/inbox') {
+    if (process.env.ASSISTANT_INBOX_ENABLED !== 'true') return errorJson(response, 404, 'Раздел недоступен');
+    const user = requireUser(request, response);
+    if (!user) return;
+    if (request.method === 'GET') {
+      const items = db.prepare(`SELECT q.request_key id, COALESCE(l.original,q.question) question,
+          COALESCE(l.state<>'pending' AND l.opened=0,0) languageUnread,
+          EXISTS(SELECT 1 FROM messages m WHERE m.reply_to_id=h.message_id
+            AND m.author_id=h.recipient_id AND m.recipient_id=q.user_id AND m.chat_id IS NULL
+            AND m.deleted_at IS NULL AND trim(m.text) <> '' AND m.id>COALESCE(r.message_id,0)) unread
+        FROM assistant_inbox q
+        LEFT JOIN assistant_language_jobs l USING(user_id,request_key)
+        LEFT JOIN assistant_handoffs h USING(user_id,request_key)
+        LEFT JOIN assistant_reply_reads r USING(user_id,request_key)
+        WHERE q.user_id=? ORDER BY q.created_at DESC, q.rowid DESC LIMIT 30`).all(user.id);
+      return json(response, 200, { items });
+    }
+    if (request.method === 'POST') {
+      const body = await readJson(request, 4096);
+      const question = typeof body?.question === 'string' ? body.question.trim() : '';
+      const id = body?.id;
+      if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id) || !question || question.length > 500) {
+        return errorJson(response, 422, 'Введите вопрос длиной до 500 символов');
+      }
+      saveAssistantQuestion(db, user, id, question, process.env, sendMessage,settingsObject(db).staff || {},Boolean(agentKey()));
+      runLanguageJobs();
+      runShadow();
+      return json(response, 202, { id });
+    }
+  }
+  const reportFile = pathname.match(/^\/api\/assistant\/inbox\/([a-f0-9-]{36})\.(xlsx|pptx)$/i);
+  if (reportFile && request.method === 'GET' && process.env.ASSISTANT_INBOX_ENABLED === 'true') {
+    const user = requireUser(request,response);
+    if (!user) return;
+    if (!managesTasks(user)) return errorJson(response,403,'Доступ руководителя');
+    const row = db.prepare('SELECT snapshot FROM assistant_reports WHERE user_id=? AND request_key=?').get(user.id,reportFile[1]);
+    if (!row) return errorJson(response,404,'Отчёт не найден');
+    const format = reportFile[2];
+    const data = await exportTaskReport(JSON.parse(row.snapshot),format);
+    response.writeHead(200, {'Content-Type': format === 'pptx' ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Cache-Control':'private, no-store','Content-Disposition':'attachment; filename="tasks.' + format + '"' });
+    return response.end(data);
+  }
+  const assistantResult = pathname.match(/^\/api\/assistant\/inbox\/([a-f0-9-]{36})$/i);
+  if (assistantResult && ['GET', 'POST'].includes(request.method)) {
+    if (process.env.ASSISTANT_INBOX_ENABLED !== 'true') return errorJson(response, 404, 'Раздел недоступен');
+    const user = requireUser(request, response);
+    if (!user) return;
+    const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id, assistantResult[1]);
+    if (!row) return errorJson(response, 404, 'Запрос не найден');
+    const reply = languageReply(db, user, assistantResult[1], row.question,liveCalc);
+    if (request.method === 'POST') {
+      const body = await readJson(request, 4096);
+      if (Number.isSafeInteger(body?.displayMs) && body.displayMs>=0 && body.displayMs<=86400000) {
+        db.prepare(`INSERT INTO assistant_delivery(user_id,request_key,display_ms) VALUES(?,?,?)
+          ON CONFLICT(user_id,request_key) DO UPDATE SET display_ms=coalesce(display_ms,excluded.display_ms)`).run(user.id,assistantResult[1],body.displayMs);
+        return json(response,200,{ok:true});
+      }
+      if (body?.confirmMessage===true && reply.status==='message') {
+        const key=assistantResult[1];
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const previous=db.prepare('SELECT recipient_id FROM assistant_delivery WHERE user_id=? AND request_key=? AND message_id IS NOT NULL').get(user.id,key);
+          if (previous) {
+            db.exec('COMMIT');
+            return json(response,200,{recipientId:previous.recipient_id});
+          }
+          const recipient=db.prepare('SELECT id FROM users WHERE id=? AND active=1 AND deleted_at IS NULL AND id<>?').get(String(body.recipientId||''),user.id);
+          if (!recipient || typeof body.text!=='string' || !body.text.trim() || body.text.length>500) {
+            db.exec('ROLLBACK');
+            return errorJson(response,422,'Проверьте получателя и текст');
+          }
+          const sent=sendMessage(db,user,{text:body.text,recipientId:recipient.id});
+          if (!sent.ok) throw new Error(sent.error);
+          db.prepare(`INSERT INTO assistant_delivery(user_id,request_key,message_id,recipient_id) VALUES(?,?,?,?)
+            ON CONFLICT(user_id,request_key) DO UPDATE SET message_id=excluded.message_id,recipient_id=excluded.recipient_id`).run(user.id,key,sent.id,recipient.id);
+          db.exec('COMMIT');
+          return json(response,200,{recipientId:recipient.id});
+        } catch(error) { db.exec('ROLLBACK'); throw error; }
+      }
+      if (typeof body?.detail === 'string') {
+        const detail = body.detail.trim();
+        if (!detail || typeof body.original !== 'string' || !clarifyQuestion(db,user,assistantResult[1],(db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1])?.original===body.original ? row.question : body.original),detail,process.env,sendMessage,settingsObject(db).staff || {})) {
+          return errorJson(response,409,'Откройте запрос ещё раз и проверьте уточнение');
+        }
+        return json(response,200,{ok:true});
+      }
+      if (body?.languageRead === true) {
+        db.prepare("UPDATE assistant_language_jobs SET opened=1 WHERE user_id=? AND request_key=? AND state<>'pending'").run(user.id,assistantResult[1]);
+      }
+      if (reply.messageId && body?.messageId === reply.messageId) {
+        db.prepare(`INSERT INTO assistant_reply_reads(user_id,request_key,message_id) VALUES(?,?,?)
+          ON CONFLICT(user_id,request_key) DO UPDATE SET message_id=MAX(assistant_reply_reads.message_id, excluded.message_id)`)
+          .run(user.id, assistantResult[1], reply.messageId);
+      }
+      return json(response, 200, { ok: true });
+    }
+    if (reply.status==='message') {
+      const sent=db.prepare('SELECT recipient_id FROM assistant_delivery WHERE user_id=? AND request_key=? AND message_id IS NOT NULL').get(user.id,assistantResult[1]);
+      if (sent) return json(response,200,{status:'sent',text:'Личное сообщение отправлено.',recipientId:sent.recipient_id});
+    }
+    if (reply.analysis && request.method==='GET') {
+      const job=db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,assistantResult[1]);
+      const analysis=await processAnalysis(job?.original || row.question,async path=>{
+        const readUrl=new URL(path,'http://planner.local');
+        const internal={method:'GET',url:path,headers:request.headers,socket:request.socket};
+        let status=500,data;
+        await api(internal,{writeHead(code){status=code;},end(body){data=JSON.parse(body);}},readUrl);
+        return {status,data};
+      });
+      const text=reply.text.replace('Анализ доступных рабочих данных',()=>analysis.text);
+      return json(response,200,{...reply,text,source:[reply.source,analysis.source].filter(Boolean).join(' · '),
+        status:reply.status==='analysis' ? analysis.status : reply.status});
+    }
+    return json(response, 200, reply);
+  }
+
   if (request.method === 'GET' && pathname === '/api/assistant/hint') {
     const user = requireUser(request, response);
     if (!user) return;
@@ -11312,8 +11538,8 @@ async function api(request, response, url) {
       tabloPulseCache.value = tabloPulse(db);
       tabloPulseCache.ts = Date.now();
     }
-    // Уровень денег роли: без «полных денег» нетто и ставка не отдаются.
-    const moneyFull = hasPermission(user, 'reports:read') || accessOf(db, user).money === 'full';
+    // Уровень денег роли: без «денег дашборда» нетто и ставка не отдаются.
+    const moneyFull = dashboardMoneyFull(user);
     const pulse = tabloPulseCache.value;
     return json(response, 200, moneyFull ? pulse
       : { ...pulse, quotes: pulse.quotes.filter(quote => !['net', 'rate'].includes(quote.key)) });
@@ -11327,7 +11553,7 @@ async function api(request, response, url) {
       tabloTapeCache.value = tabloTape(db);
       tabloTapeCache.ts = Date.now();
     }
-    const moneyFull = hasPermission(user, 'reports:read') || accessOf(db, user).money === 'full';
+    const moneyFull = dashboardMoneyFull(user);
     const tape = tabloTapeCache.value;
     return json(response, 200, moneyFull ? tape
       : { ...tape, events: tape.events.map(event => ({ ...event, amount: null })) });
@@ -11341,7 +11567,7 @@ async function api(request, response, url) {
       tabloControlCache.value = tabloControl(db);
       tabloControlCache.ts = Date.now();
     }
-    const moneyFull = hasPermission(user, 'reports:read') || accessOf(db, user).money === 'full';
+    const moneyFull = dashboardMoneyFull(user);
     const control = tabloControlCache.value;
     return json(response, 200, moneyFull ? control : { ...control,
       checkpoints: control.checkpoints.map(point => ({ ...point, amount: null })),
@@ -14620,6 +14846,11 @@ async function api(request, response, url) {
       mentions: Array.isArray(body.mentions) ? body.mentions : [] },
     { notifyUser: (fullName, note) => notifyUserByName(fullName, note) });
     if (!sent.ok) return errorJson(response, sent.status, sent.error);
+    if (recipientId && body.replyToId && assistantListeners.has(recipientId)) {
+      const linked = db.prepare('SELECT 1 FROM assistant_handoffs WHERE user_id=? AND recipient_id=? AND message_id=?')
+        .get(recipientId,user.id,body.replyToId);
+      if (linked) for (const stream of assistantListeners.get(recipientId)) stream.write('data: {}\n\n');
+    }
     // Мост Б24 (Э1, 13.11): сообщение привязанной группы зеркалится в
     // Битрикс асинхронно — отправка планера от моста не зависит.
     if (chatId) mirrorToBitrix(db, bitrixDecrypt, { messageId: sent.id, chatId,
@@ -17760,7 +17991,8 @@ async function api(request, response, url) {
         WHERE a.ends_at > datetime('now','-30 days') ORDER BY a.starts_at`).all(),
       periodSnapshots: db.prepare('SELECT * FROM period_snapshots ORDER BY period_start DESC').all(),
       network: { currentIp: requestIp(request) },
-      integration: integrationPublic(),
+      integration: { ...integrationPublic(), deepseek: db.prepare(`SELECT token_cipher IS NOT NULL AS hasKey,enabled,
+        last_success_at AS checkedAt FROM integration_connectors WHERE id='deepseek'`).get() || { hasKey:false } },
       mappings: db.prepare('SELECT * FROM integration_mappings ORDER BY entity').all(),
       jobs: db.prepare('SELECT * FROM sync_jobs ORDER BY started_at DESC LIMIT 30').all(),
       outbox: db.prepare('SELECT * FROM outbox ORDER BY created_at DESC LIMIT 100').all()
@@ -17875,6 +18107,40 @@ async function api(request, response, url) {
       routeRates: body.routeRates?.length || 0
     }, requestIp(request));
     return json(response, 200, { ok: true });
+  }
+  if(request.method==='PUT' && pathname==='/api/admin/integration/deepseek/mode'){
+    const user=requirePermission(request,response,'integration:write');
+    if(!user) return;
+    const body=await readJson(request,1024);
+    if(typeof body?.enabled!=='boolean') return errorJson(response,422,'Укажите режим помощника.');
+    const updated=db.prepare("UPDATE integration_connectors SET enabled=? WHERE id='deepseek' AND (?=0 OR (token_cipher IS NOT NULL AND last_success_at IS NOT NULL))").run(+body.enabled,+body.enabled);
+    if(!updated.changes) return errorJson(response,409,'Сначала сохраните ключ и проверьте соединение.');
+    audit(db,user,'update','integration','deepseek',{assistantEnabled:body.enabled},requestIp(request));
+    return json(response,200,{ok:true});
+  }
+  if ((request.method === 'PUT' && pathname === '/api/admin/integration/deepseek') ||
+      (request.method === 'POST' && pathname === '/api/admin/integration/deepseek/test')) {
+    const user = requirePermission(request, response, 'integration:write');
+    if (!user) return;
+    if (request.method === 'PUT') {
+      const body = await readJson(request, 4096);
+      const key = typeof body?.key === 'string' ? body.key.trim() : '';
+      if (!/^[!-~]{1,2048}$/.test(key)) return errorJson(response,422,'Введите API-ключ DeepSeek без пробелов.');
+      db.prepare(`INSERT INTO integration_connectors(id,name,token_cipher) VALUES('deepseek','DeepSeek',?)
+        ON CONFLICT(id) DO UPDATE SET token_cipher=excluded.token_cipher,last_success_at=NULL,enabled=0,
+        updated_at=CURRENT_TIMESTAMP`).run(encryptSecret(key,config.appSecret));
+      audit(db,user,'update','integration','deepseek',{keySaved:true},requestIp(request));
+      return json(response,200,{ok:true});
+    }
+    const row = db.prepare("SELECT token_cipher FROM integration_connectors WHERE id='deepseek'").get();
+    if (!row?.token_cipher) return errorJson(response,422,'Сначала сохраните API-ключ DeepSeek.');
+    const key = decryptSecret(row.token_cipher,config.appSecret);
+    const check = await probeDeepSeek(key);
+    if (!check.ok) return errorJson(response,502,check.error);
+    const updated = db.prepare(`UPDATE integration_connectors SET last_success_at=CURRENT_TIMESTAMP
+      WHERE id='deepseek' AND token_cipher=?`).run(row.token_cipher);
+    if (!updated.changes) return errorJson(response,409,'Ключ был заменён. Проверьте соединение ещё раз.');
+    return json(response,200,{ok:true});
   }
   if (request.method === 'PUT' && pathname === '/api/admin/integration') {
     const user = requirePermission(request, response, 'integration:write');
@@ -18357,6 +18623,8 @@ export const server = http.createServer(async (request, response) => {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(config.port, config.host, () => {
+    runLanguageJobs();
+    runShadow();
     console.log(`Пегас-Авто · Планер: http://${config.host}:${config.port}`);
     if (!config.isProduction && config.admin.password === 'ChangeMe-2026!') {
       console.warn('Первый вход: admin / ChangeMe-2026! — смените пароль в настройках.');

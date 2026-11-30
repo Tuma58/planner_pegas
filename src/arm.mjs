@@ -1,3 +1,4 @@
+import { managesTasks, managementIntent } from './assistant-reports.mjs';
 // АРМ — рабочее место сотрудника (проект «Слияние», план 08-arm.md,
 // утверждён руководителем 07.11.2026; этап Э1 — каркас и пилот на четырёх
 // должностях: логист-диспетчер, диспетчер-контролёр, диспетчер учёта,
@@ -928,7 +929,29 @@ export async function armApi(ctx) {
   }
   if (pathname === '/api/arm/tasks' && method === 'POST') {
     const body = await readJson(request) || {};
-    const result = addTask(db, user, access, body);
+    let result;
+    if (body.assistantRequestId) {
+      if (process.env.ASSISTANT_INBOX_ENABLED !== 'true' || !managesTasks(user)) {
+        errorJson(response,403,'Доступ руководителя'); return true;
+      }
+      const key = String(body.assistantRequestId);
+      const question = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id,key);
+      if (!question || managementIntent(question.question) !== 'task' || !String(body.body || '').trim()) {
+        errorJson(response,422,'Проверьте запрос и критерий выполнения'); return true;
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const prior = db.prepare('SELECT task_id FROM assistant_task_links WHERE user_id=? AND request_key=?').get(user.id,key);
+        if (prior) {
+          db.exec('COMMIT'); json(response,200,{id:prior.task_id}); return true;
+        }
+        result = addTask(db,user,access,body);
+        if (result.ok) db.prepare('INSERT INTO assistant_task_links VALUES(?,?,?)').run(user.id,key,result.id);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK'); throw error;
+      }
+    } else result = addTask(db,user,access,body);
     if (!result.ok) { errorJson(response, result.status, result.error); return true; }
     if (result.driver) {
       audit(db, user, 'create', 'arm_task', result.id, { toDriver: result.driver.id, title: body.title }, requestIp(request));

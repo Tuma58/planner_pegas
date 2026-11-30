@@ -646,6 +646,14 @@ function renderIntegration() {
         <button class="button secondary" id="runSync" type="button">Загрузить сейчас</button>
         <span class="muted">Последняя успешная: ${cfg.lastSuccessAt ? formatDate(cfg.lastSuccessAt, { dateStyle: 'short', timeStyle: 'short' }) : 'еще не выполнялась'}</span></div>`,
       { span: 's6' }),
+    biSec('DeepSeek — ИИ-помощник', `
+      <label class="field">API-ключ DeepSeek<input id="deepseekKey" type="password" autocomplete="new-password" maxlength="2048"></label>
+      <div class="actions"><button class="button" type="button" id="deepseekSave" disabled>Сохранить ключ</button>
+        <button class="button ghost" type="button" id="deepseekCheck" ${cfg.deepseek?.hasKey ? '' : 'disabled'}>Проверить соединение</button></div>
+      <label class="check"><input id="deepseekMode" type="checkbox" ${cfg.deepseek?.enabled?'checked':''} ${cfg.deepseek?.checkedAt?'':'disabled'}> Использовать в помощнике</label>
+      <p class="muted" role="status" id="deepseekStatus">${cfg.deepseek?.hasKey ? 'Ключ сохранён.' : 'Ключ ещё не задан.'}
+      ${cfg.deepseek?.checkedAt ? 'Последняя успешная проверка: '+formatDate(cfg.deepseek.checkedAt,{ dateStyle:'short',timeStyle:'short' }) : ''}</p>`,
+      { span: 's6' }),
     biSec('Телематика / мониторинг', `
       <div class="fields">
         <label class="field">URL API<input id="telematicsUrl" type="url" value="${escapeHtml(cfg.telematics?.baseUrl || '')}"></label>
@@ -754,6 +762,42 @@ function renderIntegration() {
       </div>`).join('')}`, { hint: `${mappings.length} сущностей` }),
     biSec('Последние задания', jobsTable(state.admin.jobs), { flush: state.admin.jobs.length > 0 })
   ]);
+  const keyField = byId('deepseekKey'), saveKey = byId('deepseekSave'), checkKey = byId('deepseekCheck');
+  const keyStatus = byId('deepseekStatus');
+  function updateKeyButtons() {
+    saveKey.disabled = !keyField.value.trim();
+    checkKey.disabled = !cfg.deepseek?.hasKey || Boolean(keyField.value.trim());
+  }
+  const mode=byId('deepseekMode');
+  mode.onchange=async()=>{
+    mode.disabled=true;
+    const enabled=mode.checked;
+    try {
+      await api('/api/admin/integration/deepseek/mode',{method:'PUT',body:JSON.stringify({enabled})});
+      keyStatus.textContent=enabled?'DeepSeek включён в помощнике.':'DeepSeek отключён в помощнике.';
+    } catch(error){ mode.checked=!enabled; keyStatus.textContent=error.message; }
+    finally { mode.disabled=false; }
+  };
+  keyField.oninput = updateKeyButtons;
+  async function deepseekAction(save) {
+    saveKey.disabled = checkKey.disabled = keyField.disabled = true;
+    try {
+      if (save) {
+        await api('/api/admin/integration/deepseek',{method:'PUT',body:JSON.stringify({key:keyField.value.trim()})});
+        keyField.value = '';
+        cfg.deepseek = {hasKey:true};
+        mode.checked=false; mode.disabled=true;
+        keyStatus.textContent = 'Ключ сохранён. Можно проверить соединение.';
+      } else {
+        await api('/api/admin/integration/deepseek/test',{method:'POST'});
+        mode.disabled=false;
+        keyStatus.textContent = 'Соединение с DeepSeek подтверждено.';
+      }
+    } catch (error) { keyStatus.textContent = error.message; }
+    finally { keyField.disabled = false; updateKeyButtons(); }
+  }
+  saveKey.onclick = () => deepseekAction(true);
+  checkKey.onclick = () => deepseekAction(false);
   byId('saveIntegration').onclick = saveIntegration;
   byId('dornetSync').onclick = async () => {
     try {
