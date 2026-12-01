@@ -130,7 +130,7 @@ test('диалог «где 287?» → прогноз выгрузки → ра�
       CREATE TABLE trips(id,vehicle_id,status,order_no);
       INSERT INTO trips VALUES('t',1,'run','123');
       CREATE TABLE trip_stops(trip_id,seq,kind,point,planned_arrival,actual_arrival,actual_departure);
-      INSERT INTO trip_stops VALUES('t',1,'D','База','2030-01-01T10:00:00Z',NULL,NULL);
+      INSERT INTO trip_stops VALUES('t',1,'D','База',strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 day'),NULL,NULL);
       CREATE TABLE addresses(name,address,latitude,longitude);
       INSERT INTO addresses VALUES('База','База',54.1,45.2);
       CREATE TABLE vehicle_positions(vehicle_id,latitude,longitude,fixed_at);
