@@ -1,7 +1,7 @@
 // Each path below goes through its regular authenticated GET handler.
 // Only labelled facts are projected into the answer; source payloads stay internal.
 const number=value=>Number(value).toLocaleString('ru-RU',{maximumFractionDigits:1});
-const fact=(text,attention=false)=>({text,attention});
+const fact=(text,attention=false,next='')=>({text,attention,next});
 const sources=[
   {name:'Контроль процессов', path:'/api/process-control', match:/процесс|ситуаци|отклонени|стык|состояни.*планер/iu,
     facts(data,query) {
@@ -22,7 +22,7 @@ const sources=[
     facts(data) {
       const items=data.zones.analysis.filter(x=>x.kind==='metric' && x.value!=null);
       const overdue=[...data.zones.tasks,...data.given].filter(x=>x.kind==='task' && x.tone==='neg');
-      return [fact('В рабочем месте просроченных открытых задач: '+overdue.length+'.',overdue.length>0),
+      return [fact('В рабочем месте просроченных открытых задач: '+overdue.length+'.',overdue.length>0,'Проверьте сроки просроченных поручений и запросите статус у исполнителей.'),
         ...items.map(x=>fact(x.label+' — '+number(x.value)+' '+(x.unit||'')+(x.norm!=null?' при нормативе '+number(x.norm):'')+'. '+(x.note||''),['neg','warn'].includes(x.tone)))];
     }},
   {name:'Пульс дня',path:'/api/tablo-pulse',match:/показател|динамик|норматив|общая картина/iu,
@@ -32,11 +32,11 @@ const sources=[
   {name:'Ремзона',path:'/api/repairs',match:/ремонт|ремзон|техготовност/iu,
     facts:d=>[fact('В очереди на ремонт: '+d.items.filter(r=>r.status==='queued').length+'. В работе: '+d.items.filter(r=>r.status==='in_progress').length+'. Открытые запросы на выпуск: '+d.releaseRequests.filter(r=>r.status==='open').length+'.')]},
   {name:'Выпуск',path:'/api/release',match:/выпуск|техконтрол/iu,
-    facts:({summary:s})=>[fact('В окне выпуска '+s.total+' ТС, опаздывают '+s.late+', в зоне риска '+s.risk+'.',s.late+s.risk>0)]},
+    facts:({summary:s})=>[fact('В окне выпуска '+s.total+' ТС, опаздывают '+s.late+', в зоне риска '+s.risk+'.',s.late+s.risk>0,'Диспетчеру выпуска стоит проверить готовность машин с ближайшими сроками.')]},
   {name:'Безопасность движения',path:'/api/safety',match:/бдд|безопасност|дтп/iu,
-    facts:d=>[fact('За '+d.from+' — '+d.to+' зарегистрировано ДТП: '+d.summary.dtp+'. Открытые события: '+d.summary.open+'. Требуют внимания сроки документов: '+d.summary.termsDue+'.',d.summary.open>0)]},
+    facts:d=>[fact('За '+d.from+' — '+d.to+' зарегистрировано ДТП: '+d.summary.dtp+'. Открытые события: '+d.summary.open+'. Требуют внимания сроки документов: '+d.summary.termsDue+'.',d.summary.open>0,'Проверьте открытые события БДД и назначенных ответственных.')]},
   {name:'Клиенты и расчёты',path:'/api/crm/summary',match:/клиент|долг|дебитор|договор/iu,
-    facts:d=>[fact('На '+d.today+' клиентов с рейсами: '+d.coverage.withTrips+', с договором: '+d.coverage.withContract+'.'),...(d.totals?.overdueCount!=null?[fact('Просроченных оплат: '+d.totals.overdueCount+'.',d.totals.overdueCount>0)]:[])]},
+    facts:d=>[fact('На '+d.today+' клиентов с рейсами: '+d.coverage.withTrips+', с договором: '+d.coverage.withContract+'.'),...(d.totals?.overdueCount!=null?[fact('Просроченных оплат: '+d.totals.overdueCount+'.',d.totals.overdueCount>0,'Сверьте просроченные оплаты с ответственным за расчёты.')]:[])]},
   {name:'Центры финансовой ответственности',path:'/api/cfo',match:/финанс|затрат|расход|прибыл|цфо/iu,
     facts:d=>d.total?[fact('За '+d.from+' — '+d.to+' выручка '+number(d.total.revenue)+' ₽, затраты '+number(d.total.costs)+' ₽, результат '+number(d.total.profit)+' ₽.',d.total.profit<0)]:
       d.centers.filter(c=>Number.isFinite(c.net)).map(c=>fact(c.name+': затраты '+number(c.net)+' ₽ за '+d.from+' — '+d.to+'.'))},
@@ -45,7 +45,7 @@ const sources=[
   {name:'Движение персонала',path:'/api/turnover',match:/текучест|кадр|увольнен/iu,
     facts:d=>[fact('За '+d.from+' — '+d.to+' принято '+d.hired+', уволено '+d.fired+'.',d.fired>d.hired)]},
   {name:'Склад запчастей',path:'/api/parts/to-buy',match:/запчаст|склад|закуп/iu,
-    facts:d=>[fact('На '+d.today+' требуется пополнение по '+d.items.length+' позициям склада.',d.items.length>0)]}
+    facts:d=>[fact('На '+d.today+' требуется пополнение по '+d.items.length+' позициям склада.',d.items.length>0,'Сверьте потребность в запчастях с открытыми заказами поставщикам.')]}
 ];
 
 export async function processAnalysis(query,read,now=new Date()) {
@@ -54,21 +54,31 @@ export async function processAnalysis(query,read,now=new Date()) {
   const scope=selected.some(s=>s!==sources[0]) ? selected : sources;
   const facts=[],unavailable=[];
   let denied=0;
-  for (const source of scope) {
-    try {
+  // Keep the published order stable and bound the simultaneous load on the planner.
+  for(let i=0;i<scope.length;i+=3){
+    const batch=scope.slice(i,i+3);
+    const results=await Promise.allSettled(batch.map(async source=>{
       const {status,data}=await read(source.path);
-      if (status===401 || status===403) {denied++; continue;}
-      if (status!==200) {unavailable.push(source.name);continue;}
-      for (const item of source.facts(data,query)) facts.push({...item,source:source.name});
-    } catch {unavailable.push(source.name);}
+      return {status,items:status===200?source.facts(data,query):[]};
+    }));
+    results.forEach((result,index)=>{
+      const source=batch[index];
+      if(result.status==='rejected'){unavailable.push(source.name);return;}
+      const {status,items}=result.value;
+      if(status===401 || status===403){denied++;return;}
+      if(status!==200){unavailable.push(source.name);return;}
+      facts.push(...items.map(item=>({...item,source:source.name})));
+    });
   }
   if (!facts.length && denied===scope.length) return {status:'denied',text:'Для этого анализа требуется доступ к выбранным экранам.'};
   if (!facts.length) return {status:'missing',text:'Недостаточно доступных показателей для вывода.'};
   const priority=facts.filter(f=>f.attention);
   const lead=priority[0] || facts[0];
+  const next=priority.find(f=>f.next);
   const rest=facts.filter(f=>f!==lead);
   return {status:'answered',text:'Вывод. '+lead.text+' ('+lead.source+')'+
     (rest.length?'\n\n'+rest.map(f=>f.source+' · '+f.text).join('\n'):'')+
+    (next?'\nСледующий шаг ('+next.source+'). '+next.next:'')+
     (unavailable.length?'\nНе удалось прочитать: '+unavailable.join(', ')+'.':''),
     source:'Срез Планера на '+now.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'};
 }

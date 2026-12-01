@@ -29,6 +29,9 @@ test('за пределы Планера уходит словарь, учебн
     insert('v9',1,'validation9',1);
     assert.deepEqual(eligibleRoutes(db),['position']);
     assert.ok(trainingExamples(db,'new').every(r=>!r.question.includes('validation')));
+    db.prepare('INSERT INTO assistant_feedback VALUES(?,?,?)').run(user.id,'t19','source');
+    assert.deepEqual(eligibleRoutes(db),[]);
+    assert.ok(trainingExamples(db,'new').every(r=>r.question!=='training19'));
     insert('err',1,'validation10',0);
     assert.deepEqual(eligibleRoutes(db),[]);
   }finally{db.close();}

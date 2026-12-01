@@ -60,5 +60,5 @@ export function staffShiftAnswer(db,user,q,now=Date.now()){
   const label=kind==='night'?'ночных смен':kind==='day'?'дневных смен':'смен';
   return {status:'answered',text:lead+(shifts.length?'По графику '+label+': '+selected.length+'. Подтверждено входом: '+confirmed+'.':
     'График смен за период не заполнен. Определить число отработанных смен нельзя.')+
-    ' Дней с входом в Планер: '+logins.filter(r=>r.d<end).length+'.',source:'Отчёт «Смены офиса» · график и журнал входов'};
+    ' Дней с входом в Планер: '+logins.filter(r=>r.d<end).length+'.'+(!shifts.length?' Сверьте график с ответственным за смены.':confirmed<selected.length?' Сверьте смены без отметки входа с ответственным за табель.':''),source:'Отчёт «Смены офиса» · график и журнал входов'};
 }

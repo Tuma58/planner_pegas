@@ -1,3 +1,4 @@
+import {nextLoading} from './assistant-loading.mjs';
 import districts from './data/assistant-city-districts.json' with {type:'json'};
 import {activeVehicleForDriver} from './planner-service.mjs';
 import {hasPermission} from './permissions.mjs';
@@ -8,6 +9,7 @@ const askPerson = /^(?:спроси|уточни|узнай)\s+у\s+(.+?)(?:\s*[
 export function evidenceIntent(q) {
   if (askPerson.test(q)) return 'draft';
   if (/^(?:как оформить|как настроить|инструкция|порядок)\s/iu.test(q)) return null;
+  if (/погруз/iu.test(q) && /следующ|когда.*выехать|успе|крайний.*выезд/iu.test(q) && !/поставь|поручи|создай|пересмен|температур|следующ.{0,12}сутк/iu.test(q)) return 'loading';
   if (/температур/iu.test(q) && /прицеп|реф|датчик|\d{3}/iu.test(q)) return 'temperature';
   if (/задани/iu.test(q) && /отправил|отправлен|выслал|уведомил|уведомлен|передал/iu.test(q)) return 'notification';
   if (/выгру[зж]/iu.test(q) && /сибир|сфо/iu.test(q) && /сколько|город|количеств/iu.test(q)) return 'regional';
@@ -71,7 +73,7 @@ function notification(db,q,now,formatTime) {
   return reply([d.full_name+' · '+vehicle.plate+'. Отправка конкретному водителю и получение им сообщения не подтверждены.',
     ...rows.map(r=>r.label+' — '+(r.driver_notified_at?'отметка об уведомлении в карточке '+formatTime(r.driver_notified_at):'отметка об уведомлении отсутствует'))].join('\n'),'График водителей · отметки назначений');
 }
-export function evidenceAnswer(db,user,q,now,{matchingVehicles,formatTime,platePattern}) {
+export function evidenceAnswer(db,user,q,now,{matchingVehicles,formatTime,platePattern,timestamp,calculation}) {
   const kind=evidenceIntent(q);
   if(!kind) return null;
   if(kind==='draft') return draft(q);
@@ -85,6 +87,7 @@ export function evidenceAnswer(db,user,q,now,{matchingVehicles,formatTime,plateP
   if(matches.length>1) return clarify('Уточните полный госномер: '+matches.map(v=>v.plate).join(', '));
   if(!matches.length) return reply('ТС '+ref+' не найдено в парке.','Парк ТС');
   const v=matches[0];
+  if(kind==='loading') return nextLoading(db,v,now,{formatTime,timestamp,calculation});
   if(kind==='temperature'){
     if(/режим|должн|задан|планов|требуем/iu.test(q)){
       const trips=db.prepare("SELECT temperature_mode FROM trips WHERE vehicle_id=? AND status='run'").all(v.id);

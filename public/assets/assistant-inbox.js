@@ -74,6 +74,12 @@ async function mount() {
         setTimeout(() => { if (selected===id) openResult(id,announce); },1500);
         return;
       }
+      if(reply.tripId){
+        const link=document.createElement('a');
+        link.href='/planner?trip='+encodeURIComponent(reply.tripId);
+        link.textContent='Открыть рейс';
+        result.append(document.createElement('br'),link);
+      }
       if (reply.status==='sent') {
         const link=document.createElement('a');
         link.href='/planner?dm='+encodeURIComponent(reply.recipientId);
@@ -158,6 +164,17 @@ async function mount() {
           }
         };
         result.append(draft);
+      }
+      if(['answered','clarify','missing'].includes(reply.status)){
+        const feedback=document.createElement('details');
+        feedback.innerHTML='<summary>Сообщить об ошибке</summary><label>Что исправить <select><option value="object">Объект</option><option value="period">Период</option><option value="source">Источник факта</option><option value="action">Рекомендацию</option><option value="clarification">Лишнее уточнение</option></select></label><button type="button">Сохранить замечание</button>';
+        const save=feedback.querySelector('button');
+        save.onclick=async()=>{
+          save.disabled=true;
+          try{await request('/'+id,{feedback:feedback.querySelector('select').value});feedback.textContent='Замечание сохранено.';}
+          catch(error){save.disabled=false;status.textContent=error.message;}
+        };
+        result.append(feedback);
       }
       if (started.has(id)) {
         const start=started.get(id);

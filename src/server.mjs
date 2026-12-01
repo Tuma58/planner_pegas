@@ -10311,6 +10311,11 @@ async function api(request, response, url) {
     const reply = languageReply(db, user, assistantResult[1], row.question,liveCalc);
     if (request.method === 'POST') {
       const body = await readJson(request, 4096);
+      if(body?.feedback!==undefined){
+        if(!['object','period','source','action','clarification'].includes(body.feedback)) return errorJson(response,422,'Выберите причину');
+        db.prepare(`INSERT INTO assistant_feedback VALUES(?,?,?) ON CONFLICT(user_id,request_key) DO UPDATE SET reason=excluded.reason`).run(user.id,assistantResult[1],body.feedback);
+        return json(response,200,{ok:true});
+      }
       if (Number.isSafeInteger(body?.displayMs) && body.displayMs>=0 && body.displayMs<=86400000) {
         db.prepare(`INSERT INTO assistant_delivery(user_id,request_key,display_ms) VALUES(?,?,?)
           ON CONFLICT(user_id,request_key) DO UPDATE SET display_ms=coalesce(display_ms,excluded.display_ms)`).run(user.id,assistantResult[1],body.displayMs);

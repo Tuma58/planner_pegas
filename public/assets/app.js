@@ -3521,7 +3521,14 @@ try {
     if (what === 'attendance') attendanceDialog(dialogContext);
     if (what === 'timesheet') timesheetDialog(dialogContext);
   };
-  const openParam = new URLSearchParams(location.search).get('open');
+  const params = new URLSearchParams(location.search);
+  const linkedTripId=params.get('trip');
+  if(linkedTripId && can('planner:read')){
+    const trip=state.data.trips.find(t=>t.id===linkedTripId);
+    if(trip) openTrip(trip);
+    else toast('Рейс отсутствует в доступной выборке Планера.', 'error');
+  }
+  const openParam = params.get('open');
   if (openParam === 'attendance' || openParam === 'timesheet') {
     state.view = 'resource';
     renderViewTabs();
