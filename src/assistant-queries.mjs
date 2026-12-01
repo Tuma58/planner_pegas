@@ -82,6 +82,12 @@ function forecastContext(db,user,id,text) {
       if(names?.length===1) return text+' '+names[0].full_name;
     }
   }
+  if(['completion','loading','temperature'].includes(kind) && !nextPlate(text) && hasPermission(user,'planner:read')){
+    const prior=db.prepare(`SELECT ctx.plate FROM assistant_inbox current JOIN assistant_inbox prev ON prev.user_id=current.user_id AND prev.rowid<current.rowid
+      LEFT JOIN assistant_vehicle_context ctx ON ctx.user_id=prev.user_id AND ctx.request_key=prev.request_key
+      WHERE current.user_id=? AND current.request_key=? AND datetime(prev.created_at)>=datetime(current.created_at,'-30 minutes') ORDER BY prev.rowid DESC LIMIT 1`).get(user.id,id);
+    if(prior?.plate) return text+' ТС '+prior.plate;
+  }
   if(kind) return text;
   if (!(unloadForecast(text) || nextIntent(text)) || (nextIntent(text)?nextPlate(text):forecastPlate(text))) return text;
   const earlier = db.prepare(`SELECT prev.question,ctx.plate remembered FROM assistant_inbox here JOIN assistant_inbox prev
@@ -184,7 +190,7 @@ function composeVehicleAnswer(db,user,query,now,learn) {
 }
 
 export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,calculation,tripId=null) {
-  const evidence=evidenceAnswer(db,user,query,now,{matchingVehicles,formatTime,platePattern});
+  const evidence=evidenceAnswer(db,user,query,now,{matchingVehicles,formatTime,platePattern,timestamp,calculation});
   if(evidence) return evidence;
   if (query.startsWith('Отчёт о сменах офиса ')) return staffShiftAnswer(db,user,query.slice('Отчёт о сменах офиса '.length),now);
   if (!managementIntent(query) && staffShiftIntent(query)) return staffShiftAnswer(db,user,query,now);
@@ -221,7 +227,7 @@ export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,c
 }
 
 function resolveSingleQuery(db, user, query, now, calculation) {
-  if (query.startsWith('Анализ процессов Планера') || /^(?:проанализируй|оцени|сделай вывод).*?(?:процесс|ситуаци|парк|смен|работу|финанс|показател|задолжен)/iu.test(query)) {
+  if (query.startsWith('Анализ процессов Планера') || /^(?:проанализируй|оцени|сделай вывод).*?(?:процесс|ситуаци|парк|смен|работу|финанс|показател|задолжен|выпуск|ремонт|склад|запчаст|бдд|клиент|текучест)/iu.test(query)) {
     return {status:'analysis',analysis:true,text:'Анализ доступных рабочих данных'};
   }
   if (query==='Риски выгрузки по закреплённым за мной рейсам') {
@@ -251,12 +257,17 @@ function resolveSingleQuery(db, user, query, now, calculation) {
     const learned = db.prepare('SELECT COUNT(*) count FROM assistant_search_examples').get().count;
     const model=db.prepare(`SELECT COUNT(*) total,SUM(state='ready') ready,SUM(state='unavailable') failures,ROUND(AVG(elapsed_ms)) ms
       FROM assistant_language_jobs WHERE state<>'pending' AND datetime(created_at)>=datetime('now','-30 days')`).get();
-    const display=db.prepare(`SELECT count(*) n,round(avg(d.display_ms)) ms FROM assistant_delivery d
-      JOIN assistant_inbox q USING(user_id,request_key) WHERE d.display_ms IS NOT NULL AND datetime(q.created_at)>=datetime('now','-30 days')`).get();
+    const display=db.prepare(`SELECT d.display_ms ms FROM assistant_delivery d
+      JOIN assistant_inbox q USING(user_id,request_key) WHERE d.display_ms IS NOT NULL AND datetime(q.created_at)>=datetime('now','-30 days') ORDER BY d.display_ms`).all();
+    const feedback=db.prepare(`SELECT reason,count(*) n FROM assistant_feedback f JOIN assistant_inbox q USING(user_id,request_key)
+      WHERE datetime(q.created_at)>=datetime('now','-30 days') GROUP BY reason ORDER BY n DESC`).all();
+    const reasons={object:'объект',period:'период',source:'источник',action:'рекомендация',clarification:'лишнее уточнение'};
+    const feedbackText=feedback.map(f=>reasons[f.reason]+' — '+f.n).join(', ')||'нет';
+    const percentile=p=>display[Math.ceil(display.length*p)-1].ms;
     const shadow=db.prepare("SELECT count(result) done,sum(matched=1) matches,sum(matched=0) misses FROM assistant_shadow").get();
     return answer('За 30 дней вопросов: '+counts.total+', передано ответственным: '+counts.forwarded+
       '. Формулировок в библиотеке: '+learned+'. Модель разобрала '+(model.ready||0)+' из '+model.total+
-      ' сложных вопросов. Сбоев: '+(model.failures||0)+'. Среднее время обработки: '+(model.ms||0)+' мс. От отправки до показа ответа: '+(display.n?display.ms+' мс в среднем по '+display.n+' замерам':'замеров пока нет')+'. Фоновый разбор: '+shadow.done+', совпадений с проверенными данными: '+(shadow.matches||0)+', расхождений: '+(shadow.misses||0)+'. Допущенные операции: '+(eligibleRoutes(db).join(', ')||'пока нет')+'.','Журнал помощника');
+      ' сложных вопросов. Сбоев: '+(model.failures||0)+'. Среднее время обработки: '+(model.ms||0)+' мс. От отправки до показа ответа: '+(display.length?'медиана '+percentile(.5)+' мс, 95-й процентиль '+percentile(.95)+' мс по '+display.length+' замерам':'замеров пока нет')+'. Замечания сотрудников: '+feedbackText+'. Фоновый разбор: '+shadow.done+', совпадений с проверенными данными: '+(shadow.matches||0)+', расхождений: '+(shadow.misses||0)+'. Допущенные операции: '+(eligibleRoutes(db).join(', ')||'пока нет')+'.','Журнал помощника');
   }
   const intent = managementIntent(query);
   if (intent) {
@@ -365,7 +376,7 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
       VALUES(?,?,?) ON CONFLICT(user_id,request_key) DO NOTHING`).run(user.id, id, question);
     if (changes) {
       const contextual=forecastContext(db,user,id,question);
-      const reference=nextIntent(contextual) || unloadForecast(contextual) ? nextPlate(contextual) : vehicleReference(contextual);
+      const reference=['completion','loading','temperature'].includes(evidenceIntent(contextual)) || nextIntent(contextual) || unloadForecast(contextual) ? nextPlate(contextual) : vehicleReference(contextual);
       if (reference && hasPermission(user,'planner:read')) {
         const vehicles=matchingVehicles(db,reference);
         if (vehicles.length===1) {
