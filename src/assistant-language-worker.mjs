@@ -1,3 +1,4 @@
+import {internalIntent} from './assistant-internal.mjs';
 import {evidenceIntent} from './assistant-evidence.mjs';
 import {safeShape,classifyRoute,bindRoute,eligibleRoutes,trainingExamples,referenceRoute} from './assistant-routing.mjs';
 import {staffShiftIntent,staffShiftAnswer} from './assistant-staff-shifts.mjs';
@@ -17,7 +18,7 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey
       for (;;) {
         const job=db.prepare("SELECT * FROM assistant_language_jobs WHERE state='pending' ORDER BY rowid LIMIT 1").get();
         if (!job) break;
-        const verified=evidenceIntent(job.original);
+        const verified=internalIntent(job.original) || evidenceIntent(job.original);
         if(verified){
           db.prepare("UPDATE assistant_language_jobs SET state='ready',operations=?,extra_queries='[]',elapsed_ms=0 WHERE user_id=? AND request_key=? AND state='pending'")
             .run(JSON.stringify([verified]),job.user_id,job.request_key);
@@ -113,7 +114,7 @@ export function languageWorker(db,{env,sendMessage,staffSettings,notify,agentKey
 
 export function languageReply(db,user,id,question,calculation) {
   const job=db.prepare('SELECT state,extra_queries,operations,original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
-  if(job && evidenceIntent(job.original)){
+  if(job && (internalIntent(job.original) || evidenceIntent(job.original))){
     const current=question.startsWith(job.original.replace(/[?!.,]+$/,'')) ? question : job.original;
     return {...assistantReply(db,user,id,current,calculation),languageRead:true};
   }

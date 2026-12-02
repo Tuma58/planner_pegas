@@ -1,3 +1,4 @@
+import {rolesOf} from './permissions.mjs';
 // Мессенджер планера (12.11.2026): операции над сообщениями одним модулем.
 // Это ЕДИНАЯ ТОЧКА записи — сюда же встанет мост во внешние мессенджеры.
 //
@@ -214,4 +215,22 @@ export function deleteMessage(db, user, messageId, { isAdmin = false } = {}) {
   db.prepare(`UPDATE messages SET text='', deleted_at=CURRENT_TIMESTAMP WHERE id=?`)
     .run(message.id);
   return { ok: true };
+}
+
+export function searchVisibleMessages(db,user,query,{referencesOnly=false}={}){
+    // Админ видит и ленты «manager» — как в выдаче чата (разбор 12.11).
+    const searchRoles = rolesOf(user);
+    const rolesJson = JSON.stringify(searchRoles.includes('admin') && !searchRoles.includes('manager')
+      ? [...searchRoles, 'manager'] : searchRoles);
+    const columns=referencesOnly ? 'id,created_at' : 'id,author_id,author_name,kind,text,target_role,recipient_id,chat_id,created_at';
+    return db.prepare(`SELECT ${columns} FROM messages
+      WHERE deleted_at IS NULL AND text LIKE ? ESCAPE '\\' AND (
+        (recipient_id IS NULL AND chat_id IS NULL AND kind='user')
+        OR (kind='auto' AND chat_id IS NULL AND recipient_id IS NULL
+            AND (target_role IS NULL OR target_role IN (SELECT value FROM json_each(?))))
+        OR recipient_id=? OR (author_id=? AND recipient_id IS NOT NULL)
+        OR chat_id IN (SELECT m.chat_id FROM chat_members m
+            JOIN chats c ON c.id=m.chat_id AND c.deleted_at IS NULL WHERE m.user_id=?))
+      ORDER BY id DESC LIMIT ?`)
+      .all(`%${query.replace(/[%_\\]/g, ch => '\\' + ch)}%`, rolesJson, user.id, user.id, user.id,referencesOnly?11:50);
 }

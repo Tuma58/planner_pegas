@@ -35,18 +35,19 @@ export const RELEASE_ITEMS = [
   ['tech', 'Техконтроль'], ['task', 'Задание водителю'], ['gate', 'Выехал с базы (КПП)'], ['line', 'На линии']
 ];
 
-export function releaseBoard(db, nowMs = Date.now()) {
+export function releaseBoard(db, nowMs = Date.now(), vehicleId = null) {
   const from = mskDayStart(nowMs);
   const to = mskDayStart(nowMs, 2);
+  const period=vehicleId ? [from,to,vehicleId] : [from,to];
   const trips = db.prepare(`SELECT t.id, t.vehicle_id, t.starts_at, t.order_no, t.driver_notified_at, t.on_line_at,
       t.status, v.plate, v.driver_name, v.trailer_plate, f.name from_name, z.name to_name
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN zones f ON f.id=t.from_zone_id JOIN zones z ON z.id=t.to_zone_id
-    WHERE t.status IN ('plan','run') AND t.starts_at>=? AND t.starts_at<? ORDER BY t.starts_at`).all(from, to)
+    WHERE t.status IN ('plan','run') AND t.starts_at>=? AND t.starts_at<? ${vehicleId?'AND t.vehicle_id=?':''} ORDER BY t.starts_at`).all(...period)
     .map(row => ({ ...row, kind: 'trip' }));
   const transfers = db.prepare(`SELECT d.id, d.vehicle_id, d.starts_at, d.departed_at, v.plate, v.driver_name,
       v.trailer_plate, a.name to_name FROM vehicle_dispositions d JOIN vehicles v ON v.id=d.vehicle_id
       LEFT JOIN addresses a ON a.id=d.address_id
-    WHERE d.kind='transfer' AND d.starts_at>=? AND d.starts_at<? ORDER BY d.starts_at`).all(from, to)
+    WHERE d.kind='transfer' AND d.starts_at>=? AND d.starts_at<? ${vehicleId?'AND d.vehicle_id=?':''} ORDER BY d.starts_at`).all(...period)
     .map(row => ({ ...row, kind: 'transfer', from_name: 'перегон', on_line_at: row.departed_at, driver_notified_at: null }));
   const noDriver = db.prepare(`SELECT 1 FROM vehicle_dispositions WHERE vehicle_id=? AND kind='no_driver'
     AND starts_at<=? AND ends_at>?`);

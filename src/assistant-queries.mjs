@@ -1,3 +1,4 @@
+import {internalAnswer,internalIntent} from './assistant-internal.mjs';
 import {evidenceAnswer,evidenceIntent} from './assistant-evidence.mjs';
 import {recordShadow,eligibleRoutes,referenceRoute} from './assistant-routing.mjs';
 import {staffShiftIntent,staffShiftAnswer} from './assistant-staff-shifts.mjs';
@@ -190,6 +191,8 @@ function composeVehicleAnswer(db,user,query,now,learn) {
 }
 
 export function resolveAssistantQuery(db,user,query,now=Date.now(),learn=false,calculation,tripId=null) {
+  const internal=internalAnswer(db,user,query,now,{matchingVehicles,platePattern,formatTime});
+  if(internal) return internal;
   const evidence=evidenceAnswer(db,user,query,now,{matchingVehicles,formatTime,platePattern,timestamp,calculation});
   if(evidence) return evidence;
   if (query.startsWith('Отчёт о сменах офиса ')) return staffShiftAnswer(db,user,query.slice('Отчёт о сменах офиса '.length),now);
@@ -388,7 +391,7 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
         }
       }
       let needsModel=false;
-      if (env.ASSISTANT_LANGUAGE_ENABLED==='true') {
+      if (!internalIntent(question) && env.ASSISTANT_LANGUAGE_ENABLED==='true') {
         const direct=resolveAssistantQuery(db,user,forecastContext(db,user,id,question));
         const linkedRecipient=managementIntent(question)==='task' && /(?:^|\s)(ему|ей)(?:\s|[.,?!]|$)/iu.test(question);
         const mixed = managementIntent(question) && /выгруз|позици|пересмен|координат|опоздан/iu.test(question);
@@ -410,6 +413,7 @@ export function saveAssistantQuestion(db, user, id, question, env, sendMessage, 
 }
 
 export function finishAssistantQuestion(db,user,id,query,env,sendMessage,staff,original=query) {
+  if(internalIntent(query)) return;
   if (managesTasks(user) && managementIntent(query)==='report') {
     const snapshot=taskSnapshot(db,user,query);
     db.prepare('INSERT OR IGNORE INTO assistant_reports VALUES(?,?,?)').run(user.id,id,JSON.stringify(snapshot));
@@ -424,7 +428,7 @@ export function clarifyQuestion(db,user,id,original,detail,env,sendMessage,staff
   try {
     const row = db.prepare('SELECT question FROM assistant_inbox WHERE user_id=? AND request_key=?').get(user.id,id);
     const saved=db.prepare('SELECT original FROM assistant_language_jobs WHERE user_id=? AND request_key=?').get(user.id,id);
-    const base=saved && evidenceIntent(saved.original) && !row?.question.startsWith(saved.original.replace(/[?!.,]+$/,'')) ? saved.original : original;
+    const base=saved && (internalIntent(saved.original) || evidenceIntent(saved.original)) && !row?.question.startsWith(saved.original.replace(/[?!.,]+$/,'')) ? saved.original : original;
     const revised=base===original ? question : base.replace(/[?!.,]+$/,'')+' '+detail;
     if (revised.length<=500 && row?.question === original && resolveAssistantQuery(db,user,forecastContext(db,user,id,base)).status === 'clarify') {
       db.prepare('UPDATE assistant_inbox SET question=? WHERE user_id=? AND request_key=?').run(revised,user.id,id);

@@ -1,3 +1,5 @@
+import {searchVisibleMessages} from './messenger.mjs';
+import {openInternalReader} from './assistant-internal.mjs';
 import {shadowWorker} from './assistant-routing.mjs';
 import { probeDeepSeek } from './deepseek.mjs';
 import { processAnalysis } from './assistant-analysis.mjs';
@@ -163,6 +165,7 @@ const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSec
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
 });
+if(process.env.ASSISTANT_INBOX_ENABLED==='true') openInternalReader(db,config.databasePath);
 if (config.embeddedSyncWorker) startIntegrationScheduler(db, config.appSecret);
 const loginAttempts = new Map();
 
@@ -14929,21 +14932,7 @@ async function api(request, response, url) {
     if (!user) return;
     const query = String(url.searchParams.get('q') || '').trim().slice(0, 80);
     if (query.length < 2) return json(response, 200, { items: [] });
-    // Админ видит и ленты «manager» — как в выдаче чата (разбор 12.11).
-    const searchRoles = rolesOf(user);
-    const rolesJson = JSON.stringify(searchRoles.includes('admin') && !searchRoles.includes('manager')
-      ? [...searchRoles, 'manager'] : searchRoles);
-    const items = db.prepare(`SELECT id, author_id, author_name, kind, text, target_role,
-        recipient_id, chat_id, created_at FROM messages
-      WHERE deleted_at IS NULL AND text LIKE ? ESCAPE '\\' AND (
-        (recipient_id IS NULL AND chat_id IS NULL AND kind='user')
-        OR (kind='auto' AND chat_id IS NULL AND recipient_id IS NULL
-            AND (target_role IS NULL OR target_role IN (SELECT value FROM json_each(?))))
-        OR recipient_id=? OR (author_id=? AND recipient_id IS NOT NULL)
-        OR chat_id IN (SELECT m.chat_id FROM chat_members m
-            JOIN chats c ON c.id=m.chat_id AND c.deleted_at IS NULL WHERE m.user_id=?))
-      ORDER BY id DESC LIMIT 50`)
-      .all(`%${query.replace(/[%_\\]/g, ch => '\\' + ch)}%`, rolesJson, user.id, user.id, user.id);
+    const items=searchVisibleMessages(db,user,query);
     return json(response, 200, { items });
   }
   // Реакция на сообщение (toggle), короткий набор — REACTION_SET.
