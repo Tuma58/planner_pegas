@@ -11,10 +11,11 @@ data/
 CLAUDE.md
 .DS_Store
 
-# Не нужно образу (Dockerfile копирует только package.json, src, public, scripts)
-docs/
+# Документация и тесты копируются только в стадию построения индекса.
 deploy/
-test/
 *.md
 Диспетчерская.html
 node_modules/
+
+# Только для сборки локального поискового индекса.
+!docs/**/*.md

@@ -1,4 +1,5 @@
 // Серверный аналитик. Клиент передаёт вопрос, но не SQL, имена таблиц или права.
+import {productAnswer,productIntent} from './assistant-product.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {hasPermission} from './permissions.mjs';
 import {accessOf} from './access.mjs';
@@ -6,6 +7,8 @@ import {vehicleCardRights} from './vehicle-card.mjs';
 import {agentSearch} from './agent-api.mjs';
 import {activeDriverFor} from './planner-service.mjs';
 import {searchVisibleMessages} from './messenger.mjs';
+import {calendarPeriod} from './assistant-staff-shifts.mjs';
+import {mileageReport} from './mileage-report.mjs';
 import {releaseBoard} from './release.mjs';
 
 const connections=new WeakMap();
@@ -19,12 +22,15 @@ const secret=/парол|секрет|токен|api.?ключ|ключ.{0,12}(?
 export function internalIntent(q){
   if(secret.test(q) && !/как (?:сменить|создать|настроить)/iu.test(q)) return 'protected';
   if(/^(?:поставь|поручи|создай|отправь|напиши|спроси у|как оформить)/iu.test(q)) return null;
+  const product=productIntent(q);
+  if(product) return product;
   if(/(?:найди|поиск|поищи).*?(?:по всему планеру|во вс[её]м планере|во всех разделах)/iu.test(q)) return 'search';
   if(/интеграц|синхронизац|обмен с 1с/iu.test(q) && /статус|работа|успеш|сбо|ошиб|провер|состояни|последн/iu.test(q)) return 'integration';
   if(/переписк|в чатах|в сообщениях/iu.test(q) && /найди|поиск|поищи|упоминан/iu.test(q)) return 'messages';
   if(/досье|полную картину|все данные|сводк[ау] по (?:машине|борту|тс)/iu.test(q) && /\d{3}|машин|тягач|госномер/iu.test(q)) return 'dossier';
   if(/ремонт|неисправност|заказ.наряд|тоир|техконтрол|готов.{0,15}выпуск/iu.test(q) &&
      /\d{3}|госномер|машин|тягач|(?:^|\s)тс(?=\s|$)/iu.test(q)) return 'repair';
+  if(/пробег|накат|сколько\s+(?:км|километров).*?(?:проех|прош)|сколько\s+(?:проех|наезд)/iu.test(q)) return 'mileage';
   return null;
 }
 const months=['январ','феврал','март','апрел','ма[йея]','июн','июл','август','сентябр','октябр','ноябр','декабр'];
@@ -59,15 +65,18 @@ export function internalAnswer(main,user,q,now,{matchingVehicles,platePattern,fo
 }
 
 function readAnswer(db,user,q,now,intent,{matchingVehicles,platePattern,formatTime}){
+  if(['guide','code','catalog','workday','processSummary'].includes(intent)) return productAnswer(db,user,q,intent);
   if(intent==='integration') return integrationStatus(db,user,formatTime);
   if(intent==='messages' || intent==='search') return searchProduct(db,user,q,intent,formatTime);
-  if(!hasPermission(user,'planner:read')) return denied();
+  if(!hasPermission(user,intent==='mileage'?'reports:read':'planner:read')) return denied();
   const ref=q.match(platePattern)?.[1] || q.match(/(?:^|[^\p{L}\d])(\d{3})(?![\p{L}\d])/iu)?.[1];
   if(!ref) return clarify('Укажите госномер машины.');
   const vehicles=matchingVehicles(db,ref);
   if(vehicles.length>1) return clarify('Уточните госномер: '+vehicles.map(v=>v.plate).join(', '));
   if(!vehicles.length) return answer('Совпадений в парке нет.','Парк ТС');
-  const v=vehicles[0],access=accessOf(db,user);
+  const v=vehicles[0];
+  if(intent==='mileage') return vehicleMileage(db,v,q.replace(ref,''),now);
+  const access=accessOf(db,user);
   const lines=[v.plate];
   const window=repairPeriod(q.replace(ref,''),now);
   if(!window) return clarify('Для истории укажите один месяц и год, например «ноябрь 2026».');
@@ -150,4 +159,25 @@ function searchProduct(db,user,q,intent,formatTime){
     return answer(lines.length?'Совпадения (до 10 на раздел):\n'+lines.join('\n'):'Совпадений в доступных рейсах, заявках, ТС, личных поручениях и переписке нет.','Поиск по рабочим данным');
   }
   return answer(rows.length?'Совпадения в доступной переписке: '+(rows.length>10?'более 10':rows.length)+'. Последние сообщения: '+rows.slice(0,10).map(r=>'№'+r.id+' ('+formatTime(r.created_at)+')').join(', ')+'.':'В доступной переписке совпадений нет.','Поиск мессенджера');
+}
+
+function vehicleMileage(db,vehicle,question,now){
+  const today=new Date(now+10800000).toISOString().slice(0,10);
+  const dayAfter=day=>new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const range=question.match(/(?:^|\s)с\s+(\d{4}-\d{2}-\d{2})\s+по\s+(\d{4}-\d{2}-\d{2})(?!\d)/iu);
+  const validDay=day=>Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10)===day;
+  const period=range && validDay(range[1]) && validDay(range[2]) ? [range[1],dayAfter(range[2])] : calendarPeriod(question,today);
+  if(!period || period[1]<=period[0]) return clarify('Укажите месяц или даты, например «с 2026-11-01 по 2026-11-30».');
+  const [from,requestedEnd]=period;
+  const source='Отчёт «Пробеги»';
+  if(from>=today) return answer('За этот период ещё нет завершённых суток по Москве.',source);
+  const end=requestedEnd>today?today:requestedEnd;
+  if((Date.parse(end)-Date.parse(from))/86400000>92) return clarify('Выберите период до 92 суток.');
+  const report=mileageReport(db,from,end,vehicle.id);
+  const row=report.perVehicle[0];
+  const label=vehicle.plate+' · '+from+' — '+report.to+'. ';
+  if(!row) return answer(label+'Машина отсутствует в отчёте по рабочему парку.',source);
+  if(row.source==='стоянка/нет') return answer(label+'Движение не подтверждено. По отчёту нельзя отличить стоянку от отсутствия данных.',source);
+  const basis={'одометр':'по одометру','кэш':'по доступным дневным данным CAN/GPS','координаты':'оценка по координатам рейсов'};
+  return answer(label+'Пробег '+row.km.toLocaleString('ru-RU')+' км ('+basis[row.source]+').',source);
 }

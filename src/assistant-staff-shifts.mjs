@@ -10,7 +10,7 @@ export function staffShiftIntent(question){
   return /смен[а-я]*|выход[а-я]*\s+на\s+работу/iu.test(question) && /сколько|количеств|отработ|число|выходил|явк|табель|план.факт/iu.test(question);
 }
 
-function period(q,today){
+export function calendarPeriod(q,today){
   const year=Number(today.slice(0,4)),month=Number(today.slice(5,7))-1;
   const matches=[...q.matchAll(monthPattern)];
   if(matches.length>1 || /\d[./-]\d|(?:с|по|до)\s+\d{1,2}(?!\d)|\d{1,2}\s+(?:дн|недел)|квартал|позапрош|следующ/iu.test(q)) return null;
@@ -34,7 +34,7 @@ const tokens=s=>(s.toLowerCase().replaceAll('ё','е').match(/[а-я-]+/gu)||[])
 export function staffShiftAnswer(db,user,q,now=Date.now()){
   if(!hasPermission(user,'reports:read')) return {status:'denied',text:'Для просмотра смен сотрудников нужен доступ к отчётам.'};
   const today=new Date(now+10800000).toISOString().slice(0,10);
-  const dates=period(q,today);
+  const dates=calendarPeriod(q,today);
   const clarify=text=>({status:'clarify',direct:true,text});
   if(!dates) return clarify('Укажите один месяц и год, например «ноябрь 2026».');
   const terms=new Set(tokens(q));
