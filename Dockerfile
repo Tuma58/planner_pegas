@@ -1,6 +1,16 @@
+FROM node:22-bookworm-slim AS catalog
+WORKDIR /app
+COPY src ./src
+COPY public ./public
+COPY scripts ./scripts
+COPY docs ./docs
+COPY test ./test
+RUN node scripts/build-product-index.mjs
+
 FROM node:22-bookworm-slim
 
 WORKDIR /app
+COPY --from=catalog /app/product-index.json ./product-index.json
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts
 COPY src ./src

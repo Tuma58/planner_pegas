@@ -1998,17 +1998,18 @@ async function openResourceStats() {
     <div style="overflow:auto;max-height:62vh"><table class="rtable"><thead><tr>
       <th>Сцепка</th><th class="num">Работа</th><th class="num">Ремонт</th><th class="num">Без вод.</th>
       <th class="num">Пересм.</th><th class="num">Простой</th><th class="num">КТГ</th>
-      <th class="num">Использование</th><th class="num">Порожн., км</th><th class="num">%</th><th class="num">Рейсов</th><th class="num">Выручка б.НДС</th>
+      <th class="num">Использование</th><th class="num">Движение, км</th><th class="num">Подгон и ремонт, км</th><th class="num">Рейсов</th><th class="num">Выручка б.НДС</th>
     </tr></thead><tbody>
     ${rows.map(row => `<tr>
       <td><strong class="mono">${escapeHtml(row.plate)}</strong>
         <small class="muted" style="display:block">${escapeHtml(row.driver || 'без водителя')} · ${escapeHtml(row.type)}</small></td>
-      <td class="num">${row.work}</td><td class="num ${row.repair > 5 ? 'bad' : ''}">${row.repair}</td>
+      <td class="num">${row.work+row.transfer}</td><td class="num ${row.repair > 5 ? 'bad' : ''}">${row.repair}</td>
       <td class="num ${row.noDriver > 5 ? 'bad' : ''}">${row.noDriver}</td>
       <td class="num">${row.shift}</td>
       <td class="num ${row.idle > 7 ? 'bad' : row.idle > 3 ? 'warn' : ''}">${row.idle}</td>
       <td class="num">${(row.ktg * 100).toFixed(0)}%</td>
       <td class="num"><span class="badge ${light(row.utilization)}">${(row.utilization * 100).toFixed(0)}%</span></td>
+      <td class="num">${row.movementKm??'—'}</td><td class="num">${row.emptyKm}</td>
       <td class="num">${row.trips}</td>
       <td class="num">${money(row.netRevenue)}</td></tr>`).join('')}
     </tbody></table></div>

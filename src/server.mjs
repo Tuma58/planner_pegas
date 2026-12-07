@@ -1,3 +1,4 @@
+import {mileageReport} from './mileage-report.mjs';
 import {searchVisibleMessages} from './messenger.mjs';
 import {openInternalReader} from './assistant-internal.mjs';
 import {shadowWorker} from './assistant-routing.mjs';
@@ -1821,90 +1822,59 @@ function runDailyFleetReport() {
     if (sent?.value === todayIso) return;
     const dayIso = new Date(Date.parse(`${todayIso}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
     const snap = reportSnapshot(db, dayIso, todayIso);
-    const dayStart = Date.parse(`${dayIso}T00:00:00Z`);
-    const dayEnd = dayStart + 86_400_000;
-    const fleet = db.prepare(`SELECT id,plate FROM vehicles WHERE status='work'`).all();
-    // В рейсе — по факту (вывод на линию → фактическая выгрузка), как в
-    // отчётах и на дашборде; плановые даты занижали число машин на линии.
-    const dayTrips = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
-      WHERE status<>'rejected' AND starts_at<datetime(?,'+3 days') AND ends_at>datetime(?,'-3 days')`)
-      .all(new Date(dayEnd).toISOString(), new Date(dayStart).toISOString())
-      .filter(trip => { const r = tripBusyRange(trip); return r.from < dayEnd && r.to > dayStart; });
-    const inTrip = new Set(dayTrips.map(row => row.vehicle_id));
-    const dispositions = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at FROM vehicle_dispositions
-      WHERE starts_at<? AND ends_at>?`)
-      .all(new Date(dayEnd).toISOString(), new Date(dayStart).toISOString());
-    const counts = { repair: 0, shift: 0, no_driver: 0, reserve: 0 };
-    const idlePlates = [];
-    for (const vehicle of fleet) {
-      if (inTrip.has(vehicle.id)) continue;
-      const covering = dispositions.filter(item => item.vehicle_id === vehicle.id)
-        .sort((a, b) =>
-          (Math.min(Date.parse(b.ends_at), dayEnd) - Math.max(Date.parse(b.starts_at), dayStart)) -
-          (Math.min(Date.parse(a.ends_at), dayEnd) - Math.max(Date.parse(a.starts_at), dayStart)))[0];
-      if (covering && counts[covering.kind] != null) counts[covering.kind] += 1;
-      else if (covering) counts.reserve += 1;
-      else idlePlates.push(vehicle.plate);
-    }
+    const movement=mileageReport(db,dayIso,todayIso);
+    const {breakdown,hours,onlineByDay,vehicles}=snap.utilization;
+    const count=kind=>breakdown.filter(r=>r.bucket===kind).length;
+    const idlePlates=breakdown.filter(r=>r.bucket==='idle').map(r=>r.plate);
+    const equivalent=kind=>(hours[kind]/24).toFixed(2);
     const rubShort = value => `${Math.round(Number(value || 0)).toLocaleString('ru-RU')} ₽`;
     const pctShort = value => `${Math.round((value || 0) * 100)}%`;
-    // Единый канон с «📊 Эксплуатацией» (решение руководителя 22.09
-    // «добьёмся точности»): те же формулы parkReportData/opsReportData,
-    // показатели в машинах и процентах, без внутренних противоречий.
-    const ops = opsReportData(db, dayIso, todayIso, parkReportData);
-    const T = ops.park.total;
-    const ktgCars = T.fleet - ops.downtime.repair.avg;
-    const kvlDay = ktgCars ? ops.avgOnline / ktgCars : 0;
     const dayLabel = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', timeZone: 'UTC' })
       .format(new Date(`${dayIso}T12:00:00Z`));
     // Смена продаж и план дня: внесено/назначено, средний чек, выполнение
     // дневного плана (остаток месячного 160 млн на остаток дней).
     const created = db.prepare(`SELECT COUNT(*) c, COALESCE(SUM(rate_vat),0) s FROM orders
-      WHERE status<>'cancelled' AND created_at>=? AND created_at<?`)
+      WHERE status<>'cancelled' AND datetime(created_at)>=datetime(?,'-3 hours') AND datetime(created_at)<datetime(?,'-3 hours')`)
       .get(`${dayIso} 00:00:00`, `${todayIso} 00:00:00`);
     const assignedCount = db.prepare(`SELECT COUNT(*) c FROM trips
       WHERE status<>'rejected' AND order_id IS NOT NULL AND source_system<>'1c'
-        AND created_at>=? AND created_at<?`)
+        AND datetime(created_at)>=datetime(?,'-3 hours') AND datetime(created_at)<datetime(?,'-3 hours')`)
       .get(`${dayIso} 00:00:00`, `${todayIso} 00:00:00`).c;
     const monthKey = `${dayIso.slice(0, 7)}-01`;
     const monthPlan = Number(db.prepare(`SELECT target_net FROM revenue_plans WHERE period_start=?`)
       .get(monthKey)?.target_net || 0) || 160_000_000;
-    const factBefore = reportSnapshot(db, monthKey, dayIso).netRevenue || 0;
+    const factBefore = monthKey === dayIso ? 0 : reportSnapshot(db, monthKey, dayIso).netRevenue;
     const dayDate = new Date(`${dayIso}T00:00:00Z`);
     const daysInMonth = new Date(Date.UTC(dayDate.getUTCFullYear(), dayDate.getUTCMonth() + 1, 0)).getUTCDate();
     const remainingFromDay = daysInMonth - dayDate.getUTCDate() + 1;
     const dayPlan = Math.max(0, (monthPlan - factBefore) / Math.max(1, remainingFromDay));
-    const avgCheck = 0; // считается ниже от канонических выгрузок дня
+    const avgCheck = snap.trips ? rubShort(snap.netRevenue / snap.trips) : '—';
     // Версия без денег (поле управления, 07.11) — ролям «ставки» и «без
     // денег»: только парк, каскад, простои и явка; выручка, план дня, чек,
     // суммы заявок и претензий — тем, кому деньги положены.
     let opsTail = { money: [], plain: [] };
     try { opsTail = dailyOpsTail(db, parkReportData); } catch (error) { console.error('хвост отчёта эксплуатации:', error.message); }
-    const dailyPlain = `📆 Отчёт дня за ${dayLabel}: парк ${T.fleet}` +
-      ` · работали за день ${inTrip.size} машин · на линии среднесуточно ${ops.avgOnline}` +
+    const dailyPlain = `📆 Отчёт дня за ${dayLabel}: парк ${vehicles}` +
+      ` · в рейсе ${count('trip')} машин · перегон ${count('transfer')} · выходило на линию ${onlineByDay[0]}` +
       ` · простой без причины ${idlePlates.length}` +
       `${idlePlates.length ? ` (${idlePlates.slice(0, 6).join(', ')}${idlePlates.length > 6 ? '…' : ''})` : ''}` +
-      ` · простой ср-сут: ремонт ${ops.downtime.repair.avg}, пересм. ${ops.downtime.shift.avg},` +
-      ` без вод. ${ops.downtime.no_driver.avg}, резерв ${ops.downtime.reserve.avg}` +
-      ` · пробег ${Math.round(snap.loadedKm || 0)} км + ${Math.round(snap.emptyKm || 0)} порожних (${pctShort(snap.emptyRatio)})` +
-      ` · КТГ ${ktgCars.toFixed(1)} маш (${pctShort(ktgCars / T.fleet)})` +
-      ` · КВЛ ${ops.avgOnline} маш (${pctShort(kvlDay)})` +
-      ` · КИП ${(ops.avgOnline * T.kip / 100).toFixed(1)} маш (${T.kip}% по закрытым)` +
+      ` · простой ср-сут: ремонт ${equivalent('repair')}, пересм. ${equivalent('shift')},` +
+      ` без вод. ${equivalent('noDriver')}, резерв ${equivalent('reserve')}` +
+      ` · движение ${movement.totalKm} км · по выгрузкам ${Math.round(snap.loadedKm || 0)} км + ${Math.round(snap.emptyKm || 0)} порожних (${pctShort(snap.emptyRatio)})` +
+      ` · КТГ ${pctShort(snap.utilization.ktg)} · КВЛ ${pctShort(snap.utilization.kvl)} · КИП ${pctShort(snap.utilization.kip)}` +
       ` · назначено за смену ${assignedCount}`;
-    notifyEveryone(`📆 Отчёт дня за ${dayLabel}: парк ${T.fleet}` +
-      ` · работали за день ${inTrip.size} машин · на линии среднесуточно ${ops.avgOnline}` +
+    notifyEveryone(`📆 Отчёт дня за ${dayLabel}: парк ${vehicles}` +
+      ` · в рейсе ${count('trip')} машин · перегон ${count('transfer')} · выходило на линию ${onlineByDay[0]}` +
       ` · простой без причины ${idlePlates.length}` +
       `${idlePlates.length ? ` (${idlePlates.slice(0, 6).join(', ')}${idlePlates.length > 6 ? '…' : ''})` : ''}` +
-      ` · простой ср-сут: ремонт ${ops.downtime.repair.avg}, пересм. ${ops.downtime.shift.avg},` +
-      ` без вод. ${ops.downtime.no_driver.avg}, резерв ${ops.downtime.reserve.avg}` +
-      ` · выручка бНДС ${rubShort(T.rev)} (${T.trips} выгрузок)` +
-      ` · пробег ${Math.round(snap.loadedKm || 0)} км` +
+      ` · простой ср-сут: ремонт ${equivalent('repair')}, пересм. ${equivalent('shift')},` +
+      ` без вод. ${equivalent('noDriver')}, резерв ${equivalent('reserve')}` +
+      ` · выручка бНДС ${rubShort(snap.netRevenue)} (${snap.trips} выгрузок)` +
+      ` · движение ${movement.totalKm} км · по выгрузкам ${Math.round(snap.loadedKm || 0)} км` +
       ` + ${Math.round(snap.emptyKm || 0)} порожних (${pctShort(snap.emptyRatio)})` +
-      ` · КТГ ${ktgCars.toFixed(1)} маш (${pctShort(ktgCars / T.fleet)})` +
-      ` · КВЛ ${ops.avgOnline} маш (${pctShort(kvlDay)})` +
-      ` · КИП ${(ops.avgOnline * T.kip / 100).toFixed(1)} маш (${T.kip}% по закрытым)` +
-      ` · план дня ${rubShort(dayPlan)} — выполнение ${Math.round((T.rev || 0) / (dayPlan || 1) * 100)}%` +
-      ` · ср. чек ${rubShort(T.trips ? T.rev / T.trips : 0)} · смена: внесено ${created.c} заявок на ${rubShort(created.s)}, назначено ${assignedCount}` +
+      ` · КТГ ${pctShort(snap.utilization.ktg)} · КВЛ ${pctShort(snap.utilization.kvl)} · КИП ${pctShort(snap.utilization.kip)}` +
+      ` · равномерный план ${rubShort(monthPlan / daysInMonth)} · необходимый темп ${dayPlan ? rubShort(dayPlan) : 'план выполнен'}` +
+      ` · ср. чек ${avgCheck} · смена: внесено ${created.c} заявок на ${rubShort(created.s)}, назначено ${assignedCount}` +
       (() => {
         // Явка водителей за вчера: вышло/невыход по причинам/не отмечено.
         const att = attendanceSummary(db, dayIso);
@@ -5178,7 +5148,8 @@ function rebuildDriverRunRates() {
     const MSK = 3 * 3_600_000;
     const dayOf = ms => new Date(ms + MSK).toISOString().slice(0, 10);
     const today = dayOf(Date.now());
-    const odoAt = db.prepare(`SELECT odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day=?`);
+    const month=mileageReport(db,dayOf(Date.now()-30*86400000),today);
+    const byPlate=new Map(month.perVehicle.map(r=>[r.plate,r.details]));
     const rates = {};
     for (const v of db.prepare(`SELECT id, plate FROM vehicles WHERE status='work'`).all()) {
       // Закрепления в Ресурсе — СУТОЧНЫЕ записи (явка выписывает каждый
@@ -5208,34 +5179,8 @@ function rebuildDriverRunRates() {
       const sinceDay = dayOf(sinceMs);
       const days = Math.max(1, Math.round(
         (Date.parse(today + 'T00:00:00Z') - Date.parse(sinceDay + 'T00:00:00Z')) / 86_400_000));
-      let km = null;
-      const a = odoAt.get(v.id, sinceDay)?.odo_km;
-      const b = odoAt.get(v.id, today)?.odo_km;
-      if (Number.isFinite(a) && Number.isFinite(b) && b - a >= 0 && b - a <= days * 2000) km = b - a;
-      if (km === null) {
-        const c = Number(db.prepare(`SELECT SUM(COALESCE(can_km, km)) s FROM vehicle_daily_runs
-          WHERE vehicle_id=? AND day >= ? AND day < ?`).get(v.id, sinceDay, today)?.s || 0);
-        if (c > 0) km = c;
-      }
-      // Координатная ветка (26.10): борта без CAN и кэша — км из рейсов
-      // (плечо + подгон) долей времени рейса в окне, как в отчёте «Пробеги».
-      if (km === null) {
-        const winFrom = Date.parse(sinceDay + 'T00:00:00Z') - MSK;
-        const winTo = Date.parse(today + 'T00:00:00Z') - MSK;
-        let coord = 0;
-        for (const t of db.prepare(`SELECT distance_km, empty_km, starts_at,
-            COALESCE(unloaded_at, ends_at) fin FROM trips
-          WHERE vehicle_id=? AND status IN ('unloaded','done','paid','run')
-            AND datetime(starts_at) < datetime(?) AND datetime(COALESCE(unloaded_at, ends_at)) > datetime(?)`)
-          .all(v.id, new Date(winTo).toISOString(), new Date(winFrom).toISOString())) {
-          const ta = Date.parse(String(t.starts_at).replace(' ', 'T'));
-          const tb = Date.parse(String(t.fin).replace(' ', 'T') + (String(t.fin).includes('Z') ? '' : 'Z'));
-          if (!Number.isFinite(ta) || !Number.isFinite(tb) || tb <= ta) continue;
-          const share = Math.max(0, Math.min(winTo, tb) - Math.max(winFrom, ta)) / (tb - ta);
-          if (share > 0) coord += (Number(t.distance_km || 0) + Number(t.empty_km || 0)) * share;
-        }
-        if (coord > 0) km = coord;
-      }
+      const covered=(byPlate.get(v.plate)||[]).filter(d=>d.day>=sinceDay && d.km!==null);
+      const km=covered.length?covered.reduce((sum,d)=>sum+d.km,0):null;
       // Заступил сегодня — суток ещё нет, честный бейдж «заступил сегодня».
       const fresh = assign && (Date.now() - sinceMs) < 86_400_000;
       if (fresh) rates[v.plate] = { fresh: true, days: 0, since: sinceDay, assigned: true };
@@ -16256,7 +16201,7 @@ async function api(request, response, url) {
     const dayOf = ms => new Date(ms + MSK).toISOString().slice(0, 10);
     const rawFrom = Date.parse(String(url.searchParams.get('from') || ''));
     const rawTo = Date.parse(String(url.searchParams.get('to') || ''));
-    if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo) || rawTo <= rawFrom) {
+    if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo) || rawTo < rawFrom) {
       return errorJson(response, 422, 'Нужен период from/to');
     }
     // Границы — сутки МСК; «по» включительно; конец не позже последней
@@ -16265,136 +16210,22 @@ async function api(request, response, url) {
     // сторож среднесуточного наката (бейджи подбора и Ганта, 24.10).
     const fromDay = dayOf(rawFrom);
     const todayDay = dayOf(Date.now());
-    let toDayExcl = dayOf(rawTo + 86_400_000 - 1);
+    let toDayExcl = addDayIso(dayOf(rawTo));
     if (toDayExcl > todayDay) toDayExcl = todayDay;
     const periodDaysCheck = (Date.parse(toDayExcl + 'T00:00:00Z') - Date.parse(fromDay + 'T00:00:00Z')) / 86_400_000;
     if (periodDaysCheck <= 0) return errorJson(response, 422, 'Период ещё не накоплен журналом (первый снимок — ближайшей ночью)');
     if (periodDaysCheck > 92) return errorJson(response, 422, 'Период до 92 суток');
     return json(response, 200, mileageData(fromDay, toDayExcl));
   }
-  // Тело отчёта «Пробеги» (лестница «одометр → кэш → координаты» с
-  // защитами от сбойных трекеров и залипших одометров): используется
-  // роутом выше и ежечасным сторожем среднесуточного наката.
+  function movementSummary(start,end) {
+    const today=new Date(Date.now()+10800000).toISOString().slice(0,10);
+    const stop=end<today?end:today;
+    if(start>=stop || (Date.parse(stop)-Date.parse(start))/86400000>366) return null;
+    const {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm}=mileageData(start,stop);
+    return {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm};
+  }
   function mileageData(fromDay, toDayExcl) {
-    const MSK = 3 * 3_600_000;
-    const fromMs = Date.parse(fromDay + 'T00:00:00Z') - MSK;
-    const toMs = Date.parse(toDayExcl + 'T00:00:00Z') - MSK;
-    const periodDays = (toMs - fromMs) / 86_400_000;
-    const target = Number(settingsObject(db).calculation?.dailyKmTarget ?? 500) || 500;
-    const fleet = db.prepare(`SELECT v.id, v.plate FROM vehicles v
-      WHERE v.status='work' ORDER BY v.plate`).all();
-    const odoAt = db.prepare(`SELECT odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day=?`);
-    // Нулевой кэш — не источник: у машины со сбойным трекером дневной
-    // кэш забит нулями при живых рейсах (21.10: 35 машин «0 км» при
-    // 7–13 рейсах). Пустая сумма проваливает лестницу дальше, к
-    // «координатам»; честная стоянка и там даст ноль → «стоянка/нет».
-    const cacheKm = vehicleId => {
-      let km = 0;
-      for (const r of db.prepare(`SELECT day, COALESCE(can_km, km) v FROM vehicle_daily_runs
-          WHERE vehicle_id=? AND day >= ? AND day < ?`).all(vehicleId, fromDay, toDayExcl)) {
-        km += Number(r.v || 0);
-      }
-      return km > 0 ? km : null;
-    };
-    // «По координатам»: плечи рейсов (плановые км выучены из фактических
-    // плеч) + порожние подгоны, доля — по времени рейса внутри периода.
-    const coordKm = new Map();
-    const loadedByVehicle = new Map();
-    for (const trip of db.prepare(`SELECT t.vehicle_id, t.gps_km, t.distance_km, t.empty_km,
-        t.starts_at, t.on_line_at, t.unloaded_at, t.ends_at,
-        (SELECT MIN(s.actual_departure) FROM trip_stops s WHERE s.trip_id=t.id
-          AND s.kind='P' AND s.actual_departure IS NOT NULL) dep,
-        (SELECT MAX(s.actual_arrival) FROM trip_stops s WHERE s.trip_id=t.id
-          AND s.kind='D' AND s.actual_arrival IS NOT NULL) arr
-      FROM trips t WHERE t.status IN ('unloaded','done','paid','run')
-        AND t.starts_at < ? AND COALESCE(t.unloaded_at, t.ends_at) > ?`).all(
-      new Date(toMs).toISOString(), new Date(fromMs).toISOString())) {
-      const ta = Date.parse(trip.starts_at);
-      const tb = Date.parse(trip.unloaded_at || trip.ends_at);
-      if (Number.isFinite(ta) && Number.isFinite(tb) && tb > ta) {
-        const share = Math.max(0, Math.min(toMs, tb) - Math.max(fromMs, ta)) / (tb - ta);
-        if (share > 0) {
-          coordKm.set(trip.vehicle_id, (coordKm.get(trip.vehicle_id) || 0)
-            + (Number(trip.distance_km || 0) + Number(trip.empty_km || 0)) * share);
-        }
-      }
-      const la = Date.parse(trip.dep || trip.on_line_at || '');
-      const lb = Date.parse(trip.arr || trip.unloaded_at || trip.ends_at || '');
-      if (Number.isFinite(la) && Number.isFinite(lb) && lb > la) {
-        const overlap = Math.max(0, Math.min(toMs, lb) - Math.max(fromMs, la));
-        if (overlap) {
-          const tripKm = Number(trip.gps_km) > 0 ? Number(trip.gps_km) : Number(trip.distance_km || 0);
-          loadedByVehicle.set(trip.vehicle_id,
-            (loadedByVehicle.get(trip.vehicle_id) || 0) + tripKm * overlap / (lb - la));
-        }
-      }
-    }
-    const perVehicle = [];
-    let totalKm = 0;
-    let loadedTotal = 0;
-    const sources = { 'одометр': 0, 'кэш': 0, 'координаты': 0, 'стоянка/нет': 0 };
-    // Залипший КРАЙ периода (кейс 30.10: т495ве58 — одометр застыл на
-    // 354 835 с 16.09 по 08.10, ожил 27.10 на 374 959; разность «01.10 →
-    // 30.10» вобрала ~8 000 км конца сентября, и порожняк машины раздулся
-    // до 51% при парковых 13%). Снимок на краю, равный снимку недельной
-    // давности при живом движении той недели (>300 км дневного трека), —
-    // не показание, а константа: разности через него веры нет, лестница
-    // идёт дальше (кэш → координаты). Стоянку (ремонт, межвахта) проверка
-    // не трогает: там движения нет и одометр честно неподвижен.
-    const weekRun = db.prepare(`SELECT SUM(km) s FROM vehicle_daily_runs
-      WHERE vehicle_id=? AND day>=? AND day<?`);
-    const stuckEdge = (vehicleId, day) => {
-      const cur = odoAt.get(vehicleId, day)?.odo_km;
-      const weekAgo = new Date(Date.parse(day + 'T00:00:00Z') - 7 * 86_400_000)
-        .toISOString().slice(0, 10);
-      const ago = odoAt.get(vehicleId, weekAgo)?.odo_km;
-      if (!Number.isFinite(cur) || !Number.isFinite(ago) || cur !== ago) return false;
-      return (weekRun.get(vehicleId, weekAgo, day)?.s || 0) > 300;
-    };
-    for (const v of fleet) {
-      let km = null;
-      let source = 'стоянка/нет';
-      const a = odoAt.get(v.id, fromDay)?.odo_km;
-      const b = odoAt.get(v.id, toDayExcl)?.odo_km;
-      if (Number.isFinite(a) && Number.isFinite(b)) {
-        const delta = b - a;
-        // Залипший CAN-одометр (кейс 21.10: т925ат58/т929ат58 — разность 0
-        // при 7 рейсах): показание-константа даёт ничтожную разность на
-        // фоне километров рейсов периода. Коридор здравого смысла: если
-        // рейсы насчитали >1000 км, а одометр — меньше их десятой доли,
-        // ему нет веры, лестница идёт дальше (кэш → координаты).
-        const planned = coordKm.get(v.id) || 0;
-        const stuck = planned > 1000 && delta < planned * 0.1;
-        if (delta >= 0 && delta <= periodDays * 2000 && !stuck
-            && !stuckEdge(v.id, fromDay) && !stuckEdge(v.id, toDayExcl)) {
-          km = delta; source = 'одометр';
-        }
-      }
-      if (km === null) {
-        const c = cacheKm(v.id);
-        if (c !== null) { km = c; source = 'кэш'; }
-      }
-      if (km === null) {
-        const c = coordKm.get(v.id);
-        if (c > 0) { km = c; source = 'координаты'; }
-      }
-      sources[source] += 1;
-      const loaded = Math.min(km || 0, loadedByVehicle.get(v.id) || 0);
-      totalKm += km || 0;
-      loadedTotal += loaded;
-      perVehicle.push({ plate: v.plate, km: Math.round(km || 0),
-        loaded: Math.round(loaded), empty: Math.round(Math.max(0, (km || 0) - loaded)),
-        perDay: Math.round((km || 0) / periodDays), source });
-    }
-    perVehicle.sort((a, b) => b.km - a.km);
-    return {
-      from: fromDay, to: new Date(toMs - 1 + MSK).toISOString().slice(0, 10),
-      days: periodDays, target,
-      totalKm: Math.round(totalKm), loadedKm: Math.round(loadedTotal),
-      emptyKm: Math.round(totalKm - loadedTotal),
-      perDayPerVehicle: fleet.length ? Math.round(totalKm / periodDays / fleet.length) : 0,
-      fleet: fleet.length, sources, perVehicle
-    };
+    return mileageReport(db, fromDay, toDayExcl);
   }
   // Расчёт «⚡ Сводки периода» — общий для JSON-роута и PDF-презентации
   // (кнопка «📑 Презентация», 03.11). from/to валидирует вызывающий.
@@ -16412,14 +16243,7 @@ async function api(request, response, url) {
         const today2 = new Date(Date.now() + MSK2).toISOString().slice(0, 10);
         const mMileTo = mToExcl < today2 ? mToExcl : today2;
         const mMile = mMileTo > mFrom ? mileageData(mFrom, mMileTo) : null;
-        const touch = db.prepare(`SELECT COUNT(DISTINCT vehicle_id) n FROM trips
-          WHERE status<>'rejected' AND datetime(starts_at) < datetime(?)
-            AND datetime(COALESCE(unloaded_at, ends_at)) > datetime(?)`);
-        let touchSum = 0;
-        for (let t = Date.parse(mFrom + 'T00:00:00Z'); t < Date.parse(mToExcl + 'T00:00:00Z'); t += 86_400_000) {
-          touchSum += touch.get(new Date(t + 86_400_000).toISOString().slice(0, 10),
-            new Date(t).toISOString().slice(0, 10)).n;
-        }
+        const touchSum=mSnap.utilization.onlineByDay.reduce((a,b)=>a+b,0);
         const mLate = db.prepare(`SELECT
             SUM(CASE WHEN julianday(s.actual_arrival) - julianday(s.planned_arrival) > 1.0/24
               THEN 1 ELSE 0 END) late, COUNT(*) facts
@@ -16427,20 +16251,16 @@ async function api(request, response, url) {
             AND s.seq=(SELECT MAX(seq) FROM trip_stops WHERE trip_id=t.id)
           WHERE t.status IN ('unloaded','done','paid') AND s.kind='D'
             AND s.actual_arrival IS NOT NULL AND s.planned_arrival IS NOT NULL
-            AND datetime(COALESCE(t.unloaded_at, t.ends_at)) >= datetime(?)
-            AND datetime(COALESCE(t.unloaded_at, t.ends_at)) < datetime(?)`).get(mFrom, mToExcl);
-        const mDowntime = {};
-        for (const row of db.prepare(`SELECT kind,
-            SUM(julianday(MIN(ends_at, :b)) - julianday(MAX(starts_at, :a))) d
-          FROM vehicle_dispositions WHERE starts_at < :b AND ends_at > :a
-            AND kind IN ('repair','no_driver') GROUP BY kind`).all({ a: mFrom, b: mToExcl })) {
-          mDowntime[row.kind] = Math.round(row.d || 0);
-        }
+            AND datetime(t.unloaded_at) >= datetime(?,'-3 hours')
+            AND datetime(t.unloaded_at) < datetime(?,'-3 hours')`).get(mFrom, mToExcl);
+        const h=mSnap.utilization.hours;
+        const mDowntime={repair:h.repair/24,no_driver:h.noDriver/24};
         const mFact = Math.round(mSnap.netRevenue || 0);
         return {
           orders: mSnap.trips, factNet: mFact,
           factPerDay: mDays ? Math.round(mFact / mDays) : 0,
-          avgCheck: mSnap.trips ? Math.round(mFact / mSnap.trips) : 0,
+          avgCheck: mSnap.trips ? Math.round(mSnap.rawNetRevenue / mSnap.trips) : null,
+          onlineByDay:mSnap.utilization.onlineByDay, hourBasis:mSnap.utilization.hourBasis,
           km: mMile ? mMile.totalKm : null,
           loadedPct: mMile && mMile.totalKm ? Math.round(mMile.loadedKm / mMile.totalKm * 100) : null,
           kmPerDayPerVehicle: mMile ? mMile.perDayPerVehicle : null,
@@ -16476,6 +16296,7 @@ async function api(request, response, url) {
         const curMonth = todayIso.slice(0, 7);
         if (from.slice(0, 7) !== curMonth && to.slice(0, 7) !== curMonth) return null;
         const fc = forecastMonth(db);
+        const confirmed=todayIso.endsWith('-01')?0:reportSnapshot(db,curMonth+'-01',todayIso).netRevenue;
         const monthPlan = Number(db.prepare(
           `SELECT target_net FROM revenue_plans WHERE substr(period_start,1,7)=?`)
           .get(curMonth)?.target_net || 0);
@@ -16484,10 +16305,10 @@ async function api(request, response, url) {
         const daysLeft = Math.max(1, Math.round(
           (Date.parse(monthEnd) - Date.parse(todayIso)) / 86_400_000));
         return { month: curMonth, monthPlan: Math.round(monthPlan),
-          forecast: fc.forecast, donePast: fc.plannedPast,
+          forecast: fc.forecast, plannedPast: fc.plannedPast, donePast: confirmed,
           gap: monthPlan ? Math.round(fc.forecast - monthPlan) : null,
           daysLeft,
-          needPerDay: monthPlan ? Math.max(0, Math.round((monthPlan - fc.plannedPast) / daysLeft)) : null };
+          needPerDay: monthPlan ? Math.max(0, Math.round((monthPlan - confirmed) / daysLeft)) : null };
       })();
       return {
         forecast: forecastBlock,
@@ -16499,10 +16320,7 @@ async function api(request, response, url) {
         // каноном, пробег из журнала одометров, на линии — касанием рейсов.
         series: (() => {
           const series = dailySeries(db, from, toExcl);
-          const touchDay = db.prepare(`SELECT COUNT(DISTINCT vehicle_id) n FROM trips
-            WHERE status<>'rejected' AND datetime(starts_at) < datetime(?)
-              AND datetime(COALESCE(unloaded_at, ends_at)) > datetime(?)`);
-          series.online = series.days.map(day => touchDay.get(addDayIso(day), day).n);
+          series.online = series.days.map((_,i)=>cur.onlineByDay[i]??0);
           // Без водителя/пересменка среднесуточно — для каскада КВЛ/КИП
           // по формулам «Рабочей среды СТ» (05.11) в PDF-колоде.
           const noDrvDay = db.prepare(`SELECT COALESCE(SUM(julianday(MIN(ends_at, :b)) -
@@ -16792,7 +16610,12 @@ async function api(request, response, url) {
     const defaultTo = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + 1, 1)).toISOString();
     const toParam = url.searchParams.get('to');
     const toValue = toParam ? addDayIso(String(toParam).slice(0, 10)) : defaultTo;
-    const snap = reportSnapshot(db, from, toValue);
+    const snap = reportSnapshot(db, from, toValue.slice(0,10));
+    snap.movement = movementSummary(from,toValue.slice(0,10));
+    if (snap.days === 1) {
+      const monthStart = from.slice(0, 7) + '-01';
+      snap.factBeforeDay = monthStart === from ? 0 : reportSnapshot(db, monthStart, from).netRevenue;
+    }
     // Канон для каскада «Показателей периода» (решение руководителя 22.09):
     // те же цифры, что в «Отчёте эксплуатации» и утренних сводках.
     try {
@@ -16800,18 +16623,6 @@ async function api(request, response, url) {
         ({ total: park.total, avgOnline, downtime }))(
         opsReportData(db, String(from).slice(0, 10), String(toValue).slice(0, 10), parkReportData));
     } catch { /* канон не собрался — экран покажет прежние цифры */ }
-    // Ревизия цифр 19.10: КТГ/КВЛ/КИП и «в работе» в Сводном — ТОЛЬКО по
-    // канону эксплуатации (машино-часы, фонд экипажа, калиброванный КИП).
-    // Прежняя методика по машино-дням с midpoint давала КТГ 68% при честных
-    // 86% и КИП 99% по старому определению «день в рейсе / день на линии».
-    try {
-      const canonTotal = parkReportData(String(from).slice(0, 10),
-        String(toValue).slice(0, 10)).total;
-      Object.assign(snap.utilization, {
-        ktg: canonTotal.ktg / 100, kvl: canonTotal.kvl / 100,
-        kip: canonTotal.kip / 100, overall: canonTotal.koef / 100
-      });
-    } catch { /* канон не собрался — прежние цифры */ }
     return json(response, 200, snap);
   }
   // Явка водителей (контур ОУВ): список на день и отметка с классификацией
@@ -17108,7 +16919,8 @@ async function api(request, response, url) {
   const cfoReportFor = (scope, from, to) => {
     const toExcl = addDayIso(to);
     let snap = null;
-    try { snap = reportSnapshot(db, `${from}T00:00:00.000Z`, `${toExcl}T00:00:00.000Z`); } catch { snap = null; }
+    try { snap = reportSnapshot(db, from, toExcl); } catch { snap = null; }
+    if (snap) snap.movement = movementSummary(from,toExcl);
     const structure = structureData(db);
     const owners = {};
     for (const position of structure.positions.filter(item => item.cfoView)) {

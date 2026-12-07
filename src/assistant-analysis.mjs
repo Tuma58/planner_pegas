@@ -48,6 +48,13 @@ const sources=[
     facts:d=>[fact('На '+d.today+' требуется пополнение по '+d.items.length+' позициям склада.',d.items.length>0,'Сверьте потребность в запчастях с открытыми заказами поставщикам.')]}
 ];
 
+// Для конкретной сводки выбираем только известные источники.
+// Их обработчики GET повторно проверяют сессию и область сотрудника.
+export function processSummaryIntent(question){
+  return /(?:текущая сводка|оперативная сводка|сводка (?:сейчас|на сегодня)|что сейчас происходит)/iu.test(question)
+    && sources.some(source=>source.match.test(question));
+}
+
 export async function processAnalysis(query,read,now=new Date()) {
   query=query.replace(/^Анализ процессов Планера\s*/iu,'');
   const selected=sources.filter(source=>source.match.test(query));

@@ -1,3 +1,5 @@
+import {vehicleHours,ratios} from './report-hours.mjs';
+import {mileageReport} from './mileage-report.mjs';
 import { randomUUID } from 'node:crypto';
 import { calcSettings, tripNet } from './money.mjs';
 import { scheduleAttendanceFor } from './schedule.mjs';
@@ -1015,9 +1017,13 @@ export function dayStateOf(trips, dispositions, dayStartMs, nowMs = Date.now()) 
   return tripMs >= DAY_STATE_MIN_MS ? 'work' : 'idle';
 }
 
+function reportBoundary(value,field) {
+  return isoDate(/^\d{4}-\d{2}-\d{2}$/.test(value)?value+'T00:00:00+03:00':value,field);
+}
+
 export function reportSnapshot(db, fromValue, toValue) {
-  const from = isoDate(fromValue, 'from');
-  const to = isoDate(toValue, 'to');
+  const from = reportBoundary(fromValue, 'from');
+  const to = reportBoundary(toValue, 'to');
   if (Date.parse(to) <= Date.parse(from)) throw Object.assign(new Error('Период задан неверно'), { status: 422 });
   const calculation = settingsObject(db).calculation;
   // КАНОН ОТЧЁТНОСТИ (ревизия цифр 19.10): рейс попадает в период по дате
@@ -1031,8 +1037,8 @@ export function reportSnapshot(db, fromValue, toValue) {
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
     LEFT JOIN vehicle_types vt ON vt.id=v.type_id
     WHERE t.status IN ('unloaded','done','paid')
-      AND datetime(COALESCE(t.unloaded_at, t.ends_at)) >= datetime(?)
-      AND datetime(COALESCE(t.unloaded_at, t.ends_at)) < datetime(?)
+      AND datetime(t.unloaded_at) >= datetime(?)
+      AND datetime(t.unloaded_at) < datetime(?)
     ORDER BY t.unloaded_at`).all(from, to);
   const vehicleCount = db.prepare(`SELECT COUNT(*) count FROM vehicles WHERE status<>'out'`).get().count;
   const days = Math.max(1, (Date.parse(to) - Date.parse(from)) / 86_400_000);
@@ -1084,7 +1090,7 @@ export function reportSnapshot(db, fromValue, toValue) {
         AND datetime(COALESCE(t.unloaded_at, t.ends_at)) < datetime(?)`).all(from, to)
     .reduce((sum, trip) => sum + tripNet(trip, calcCanon), 0);
   const bookedNet = netRevenue + bookedFuture;
-  const todayStartMs = Date.parse(new Date().toISOString().slice(0, 10) + 'T00:00:00Z');
+  const todayStartMs = Date.parse(new Date(Date.now()+10800000).toISOString().slice(0, 10) + 'T00:00:00+03:00');
   let netPast = 0;
   for (const trip of trips) {
     const doneMs = Date.parse(String(trip.unloaded_at || trip.ends_at).replace(' ', 'T')
@@ -1102,21 +1108,33 @@ export function reportSnapshot(db, fromValue, toValue) {
   // Утилизация парка по машино-дням (каскад КТГ×КВЛ×КИП из ТК 21):
   // КТГ — техническая готовность (без ремонта), КВЛ — выход на линию (есть водитель),
   // КИП — использование (в рейсе). День относится к состоянию по своей середине.
-  const fleet = db.prepare(`SELECT id FROM vehicles WHERE status<>'out'`).all();
+  const fleet = db.prepare(`SELECT id,plate FROM vehicles WHERE status<>'out'`).all();
   const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
-    FROM vehicle_dispositions WHERE starts_at<? AND ends_at>?`).all(to, from);
+    FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
   // Рейсы — с запасом по датам (вывод на линию раньше плана, опоздание позже).
   const tripRows = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
-    WHERE status<>'rejected' AND starts_at<datetime(?,'+3 days') AND ends_at>datetime(?,'-3 days')`).all(to, from);
+    WHERE status<>'rejected' AND datetime(coalesce(on_line_at,starts_at))<datetime(?) AND (status='run' OR datetime(coalesce(unloaded_at,ends_at))>datetime(?))`).all(to, from);
   const byVehicleDispositions = Map.groupBy(dispositionRows, row => row.vehicle_id);
   const byVehicleTrips = Map.groupBy(tripRows, row => row.vehicle_id);
   const dayCount = countedDays;
   const fromMs = Date.parse(from);
+  const hours=vehicleHours([],[],fromMs,fromMs).hours;
+  const breakdown=[];
+  const onlineByDay=Array(dayCount).fill(0);
   const machineDays = { work: 0, transfer: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
   for (const vehicle of fleet) {
     const vehicleDispositions = byVehicleDispositions.get(vehicle.id) || [];
     const vehicleTrips = byVehicleTrips.get(vehicle.id) || [];
+    const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs,fromMs+dayCount*86400000);
+    for(const key in hours) hours[key]+=balance.hours[key];
+    if(dayCount===1){
+      const h=balance.hours;
+      const kind=h.work?'trip':h.transfer?'transfer':Object.keys(h).filter(k=>h[k]>0 && k!=='idle').sort((a,b)=>h[b]-h[a])[0]||'idle';
+      breakdown.push({vehicleId:vehicle.id,plate:vehicle.plate,bucket:kind==='noDriver'?'no_driver':kind,...balance});
+    }
     for (let day = 0; day < dayCount; day += 1) {
+      const start=fromMs+day*86400000;
+      if(balance.intervals.some(r=>['work','transfer'].includes(r.kind) && Date.parse(r.from)<start+86400000 && Date.parse(r.to)>start)) onlineByDay[day]++;
       machineDays[dayStateOf(vehicleTrips, vehicleDispositions, fromMs + day * 86_400_000)] += 1;
     }
   }
@@ -1133,6 +1151,7 @@ export function reportSnapshot(db, fromValue, toValue) {
   const workAndTransfer = machineDays.work + machineDays.transfer;
   const lostProfit = Math.max(0, normDays - workAndTransfer) * marginPerTripDay;
   const utilization = {
+    hours,hourBasis:ratios(hours),breakdown,onlineByDay,
     vehicles: fleet.length, days: dayCount, periodDays: Math.round(days),
     futureDays: Math.max(0, Math.round(days) - dayCount), calendarDays, machineDays,
     techDays, lineDays, workDays: workAndTransfer, idleDays: machineDays.idle,
@@ -1145,6 +1164,10 @@ export function reportSnapshot(db, fromValue, toValue) {
     lostProfit: Math.round(lostProfit)
   };
 
+  if(dayCount) {
+    const {ktg,kvl,kip,overall}=utilization.hourBasis;
+    Object.assign(utilization,{ktg,kvl,kip,overall});
+  }
   // Доверие автоподбору за период: сколько рекомендаций принято, сколько
   // заменено и почему — причины замен обязательны и копятся здесь.
   const trustRow = db.prepare(`SELECT
@@ -1188,6 +1211,9 @@ export function reportSnapshot(db, fromValue, toValue) {
 
   return {
     utilization,
+    rawNetRevenue:netRevenue,
+    missingUnloadCount:db.prepare(`SELECT count(*) n FROM trips WHERE status IN ('unloaded','done','paid')
+      AND datetime(unloaded_at) IS NULL AND datetime(ends_at)>=datetime(?) AND datetime(ends_at)<datetime(?)`).get(from,to).n,
     assignTrust,
     controlFreshness,
     emptyKm: Math.round(emptyKmTotal),
@@ -1218,8 +1244,8 @@ export function reportSnapshot(db, fromValue, toValue) {
 // использование и выручка без НДС по дате выполнения. Используется
 // модалкой «Аналитика» в «Ресурсе» и отчётом руководителя «По сцепкам».
 export function vehicleUtilization(db, fromValue, toValue) {
-  const from = isoDate(fromValue, 'from');
-  const to = isoDate(toValue, 'to');
+  const from = reportBoundary(fromValue, 'from');
+  const to = reportBoundary(toValue, 'to');
   if (Date.parse(to) <= Date.parse(from)) {
     throw Object.assign(new Error('Период задан неверно'), { status: 422 });
   }
@@ -1231,11 +1257,11 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const fleet = db.prepare(`SELECT v.id,v.plate,v.driver_name,vt.name type_name FROM vehicles v
     JOIN vehicle_types vt ON vt.id=v.type_id WHERE v.status<>'out' ORDER BY v.plate`).all();
   const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
-    FROM vehicle_dispositions WHERE starts_at<? AND ends_at>?`).all(to, from);
+    FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
   const tripRows = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
-    WHERE status<>'rejected' AND starts_at<datetime(?,'+3 days') AND ends_at>datetime(?,'-3 days')`).all(to, from);
+    WHERE status<>'rejected' AND datetime(coalesce(on_line_at,starts_at))<datetime(?) AND (status='run' OR datetime(coalesce(unloaded_at,ends_at))>datetime(?))`).all(to, from);
   const revenueRows = db.prepare(`SELECT vehicle_id,customer_name,revenue_vat,cash,distance_km,empty_km
-    FROM trips WHERE status<>'rejected' AND ends_at>=? AND ends_at<?`).all(from, to);
+    FROM trips WHERE status IN ('unloaded','done','paid') AND datetime(unloaded_at)>=datetime(?) AND datetime(unloaded_at)<datetime(?)`).all(from, to);
   const repairKmByVehicle = new Map(db.prepare(`SELECT vehicle_id, SUM(repair_km) total
     FROM vehicle_dispositions WHERE kind='repair' AND repair_km IS NOT NULL
       AND starts_at>=? AND starts_at<? GROUP BY vehicle_id`).all(from, to)
@@ -1243,10 +1269,16 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const byVehicleDispositions = Map.groupBy(dispositionRows, row => row.vehicle_id);
   const byVehicleTrips = Map.groupBy(tripRows, row => row.vehicle_id);
   const byVehicleRevenue = Map.groupBy(revenueRows, row => row.vehicle_id);
+  const mskDay = ms=>new Date(ms+10800000).toISOString().slice(0,10);
+  const start=mskDay(Date.parse(from)),end=mskDay(Math.min(Date.parse(to),Date.now()));
+  const movement=start<end && dayCount<=366 ? mileageReport(db,start,end) : null;
+  const byPlate=new Map(movement?.perVehicle.map(r=>[r.plate,r])||[]);
   const items = fleet.map(vehicle => {
     const dispositions = byVehicleDispositions.get(vehicle.id) || [];
     const trips = byVehicleTrips.get(vehicle.id) || [];
-    const counts = { work: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
+    const balance=vehicleHours(trips,dispositions,fromMs,fromMs+dayCount*86400000);
+    const basis=ratios(balance.hours);
+    const counts = { work: 0, transfer: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
     for (let day = 0; day < dayCount; day += 1) {
       counts[dayStateOf(trips, dispositions, fromMs + day * 86_400_000)] += 1;
     }
@@ -1260,16 +1292,17 @@ export function vehicleUtilization(db, fromValue, toValue) {
       vehicleId: vehicle.id, plate: vehicle.plate,
       driver: vehicle.driver_name || '', type: vehicle.type_name,
       ...counts,
+      movementKm:byPlate.get(vehicle.plate)?.source==='нет данных'?null:byPlate.get(vehicle.plate)?.km??null,
+      movementSource:byPlate.get(vehicle.plate)?.source??null,
       loadedKm: Math.round(loadedKm),
       emptyKm: Math.round(emptyKm),
       emptyRatio: loadedKm + emptyKm ? emptyKm / (loadedKm + emptyKm) : 0,
       trips: vehicleTripRows.length,
-      ktg: (dayCount - counts.repair - counts.out) / dayCount,
-      utilization: counts.work / dayCount,
+      hours:balance.hours, ktg:basis.ktg, utilization:basis.overall,
       netRevenue: Math.round(netRevenue)
     };
   });
-  return { from, to, days: dayCount, items };
+  return { from, to, days: dayCount, items, movementTo:movement?.to, movementKm:movement?.totalKm };
 }
 
 // ── Простой под погрузкой и под выгрузкой (претензии клиентам) ──

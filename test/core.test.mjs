@@ -917,8 +917,8 @@ test('контракты 1С и телематики идемпотентны, �
     const calc = calcSettingsCanon(db);
     const canonSum = db.prepare(`SELECT * FROM trips
         WHERE status IN ('unloaded','done','paid')
-          AND datetime(COALESCE(unloaded_at, ends_at)) >= datetime('2026-07-01')
-          AND datetime(COALESCE(unloaded_at, ends_at)) < datetime('2026-08-01')`).all()
+          AND datetime(unloaded_at) >= datetime('2026-07-01','-3 hours')
+          AND datetime(unloaded_at) < datetime('2026-08-01','-3 hours')`).all()
       .reduce((sum, row) => sum + tn(row, calc), 0);
     assert.ok(Math.abs(report.netRevenue - canonSum) < 1,
       'выручка Сводного = сумма tripNet по дате выгрузки');

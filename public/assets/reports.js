@@ -621,7 +621,7 @@ export async function buildReport(kind, from, to, data) {
   } else if (kind === 'vehicles') {
     // Вклад каждой сцепки: тот же серверный расчёт, что и в модалке
     // «Аналитика» блока «Ресурс» — машино-дни, КТГ, использование, выручка.
-    const stats = await api(`/api/resource-stats?from=${from}T00:00:00.000Z&to=${to}T00:00:00.000Z`);
+    const stats = await api(`/api/resource-stats?from=${from}&to=${to}`);
     const rows = [...stats.items].sort((a, b) => a.utilization - b.utilization);
     const worst = rows.slice(0, 3).map(row => row.plate).join(', ');
     body = `<div class="rsums">
@@ -632,14 +632,15 @@ export async function buildReport(kind, from, to, data) {
       <table class="rtable bi-table"><thead><tr><th>Сцепка</th><th>Водитель</th><th>Тип</th>
         <th class="num">Работа</th><th class="num">Ремонт</th><th class="num">Без вод.</th>
         <th class="num">Простой</th><th class="num">КТГ</th><th class="num">Использование</th>
-        <th class="num">Рейсов</th><th class="num">Гружёные, км</th><th class="num">Порожние, км</th>
-        <th class="num">% порожн.</th><th class="num">Выручка б.НДС</th></tr></thead><tbody>
+        <th class="num">Движение, км</th><th class="num">Гружёные по выгрузке, км</th><th class="num">Порожние, км</th>
+        <th class="num">% порожн.</th><th class="num">Рейсов</th><th class="num">Выручка б.НДС</th></tr></thead><tbody>
       ${rows.map(row => `<tr><td class="mono">${escapeHtml(row.plate)}</td>
         <td>${escapeHtml(row.driver || '—')}</td><td>${escapeHtml(row.type)}</td>
-        <td class="num">${row.work}</td><td class="num">${row.repair}</td>
+        <td class="num">${row.work+row.transfer}</td><td class="num">${row.repair}</td>
         <td class="num">${row.noDriver}</td><td class="num">${row.idle}</td>
         <td class="num">${(row.ktg * 100).toFixed(0)}%</td>
         <td class="num ${row.utilization < 0.45 ? 'danger' : ''}">${(row.utilization * 100).toFixed(0)}%</td>
+        <td class="num">${row.movementKm??'—'}</td>
         <td class="num">${(row.loadedKm || 0).toLocaleString('ru-RU')}</td>
         <td class="num">${(row.emptyKm || 0).toLocaleString('ru-RU')}</td>
         <td class="num ${row.emptyRatio > 0.25 ? 'danger' : ''}">${((row.emptyRatio || 0) * 100).toFixed(0)}%</td>
