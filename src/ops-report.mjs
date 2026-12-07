@@ -1,3 +1,4 @@
+import {mileageReport} from './mileage-report.mjs';
 // Отчёт эксплуатации руководителя (заказ 21.09.2026): за произвольный
 // период, показатели КОЛИЧЕСТВЕННО в машинах рядом с процентами, простой
 // по причинам, опоздания на погрузку/выгрузку, живые графики.
@@ -7,7 +8,7 @@
 // сводка в Telegram и ленту руководителя.
 
 import { readFileSync } from 'node:fs';
-import { DONE_STATUSES, calcSettings, doneDayOf, tripNet } from './money.mjs';
+import { DONE_STATUSES, calcSettings, tripNet } from './money.mjs';
 import { incidentsSummary } from './incidents.mjs';
 
 // Знак «Пегас-Авто» для шапки страницы: одноцветный SVG (currentColor)
@@ -69,11 +70,11 @@ export function opsReportData(db, from, to, parkFn) {
   const calc = calcSettings(db);
   const byDay = new Map();
   for (const t of db.prepare(`SELECT status, cash, customer_name, revenue_vat,
-      unloaded_at, ends_at FROM trips t WHERE t.status<>'rejected'
-      AND substr(COALESCE(t.unloaded_at,t.ends_at),1,10) >= ?
-      AND substr(COALESCE(t.unloaded_at,t.ends_at),1,10) < ?`).all(from, to)) {
+      date(unloaded_at,'+3 hours') day FROM trips t WHERE t.status<>'rejected'
+      AND date(t.unloaded_at,'+3 hours') >= ?
+      AND date(t.unloaded_at,'+3 hours') < ?`).all(from, to)) {
     if (!DONE_STATUSES.has(t.status)) continue;
-    const d = doneDayOf(t);
+    const d = t.day;
     const row = byDay.get(d) || { n: 0, net: 0 };
     row.n += 1;
     row.net += tripNet(t, calc);
@@ -145,12 +146,12 @@ export function opsReportData(db, from, to, parkFn) {
   const late = { P: null, D: null };
   for (const kind of ['P', 'D']) {
     const rows = db.prepare(`SELECT s.planned_arrival p, s.actual_arrival f, t.customer_name c,
-        substr(COALESCE(t.unloaded_at,t.ends_at),1,10) day
+        date(t.unloaded_at,'+3 hours') day
       FROM trip_stops s JOIN trips t ON t.id=s.trip_id
       WHERE s.kind=? AND t.status<>'rejected'
         AND s.planned_arrival IS NOT NULL AND s.actual_arrival IS NOT NULL
-        AND substr(COALESCE(t.unloaded_at,t.ends_at),1,10) >= ?
-        AND substr(COALESCE(t.unloaded_at,t.ends_at),1,10) < ?`).all(kind, from, to);
+        AND date(t.unloaded_at,'+3 hours') >= ?
+        AND date(t.unloaded_at,'+3 hours') < ?`).all(kind, from, to);
     const c = { n: rows.length, late1: 0, late3: 0, median: 0, byDayPct: [], top: [] };
     const perDay = new Map(days.map(d => [d, { n: 0, late: 0 }]));
     const byCust = new Map();
@@ -256,16 +257,15 @@ export function dailySeries(db, fromIso, toExclIso) {
     days.push(new Date(t).toISOString().slice(0, 10));
   }
   const net = Object.fromEntries(days.map(day => [day, 0]));
-  for (const trip of db.prepare(`SELECT revenue_vat, cash, customer_name, unloaded_at, ends_at
+  for (const trip of db.prepare(`SELECT revenue_vat,cash,customer_name,date(unloaded_at,'+3 hours') day
       FROM trips WHERE status IN ('unloaded','done','paid')
-        AND datetime(COALESCE(unloaded_at, ends_at)) >= datetime(?)
-        AND datetime(COALESCE(unloaded_at, ends_at)) < datetime(?)`).all(fromIso, toExclIso)) {
-    const day = doneDayOf(trip);
+      AND datetime(unloaded_at)>=datetime(?,'-3 hours') AND datetime(unloaded_at)<datetime(?,'-3 hours')`).all(fromIso,toExclIso)) {
+    const day=trip.day;
     if (day in net) net[day] += tripNet(trip, calc);
   }
-  const kmByDay = Object.fromEntries(db.prepare(`SELECT day, SUM(COALESCE(can_km, km)) v
-      FROM vehicle_daily_runs WHERE day >= ? AND day < ? GROUP BY day`).all(fromIso, toExclIso)
-    .map(row => [row.day, Math.round(row.v || 0)]));
+  const today=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const end=toExclIso<today?toExclIso:today;
+  const kmByDay=Object.fromEntries(fromIso<end?mileageReport(db,fromIso,end).daily.map(d=>[d.day,d.displayKm]):[]);
   return {
     days,
     net: days.map(day => Math.round(net[day])),

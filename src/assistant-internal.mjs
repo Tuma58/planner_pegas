@@ -177,7 +177,7 @@ function vehicleMileage(db,vehicle,question,now){
   const row=report.perVehicle[0];
   const label=vehicle.plate+' · '+from+' — '+report.to+'. ';
   if(!row) return answer(label+'Машина отсутствует в отчёте по рабочему парку.',source);
-  if(row.source==='стоянка/нет') return answer(label+'Движение не подтверждено. По отчёту нельзя отличить стоянку от отсутствия данных.',source);
-  const basis={'одометр':'по одометру','кэш':'по доступным дневным данным CAN/GPS','координаты':'оценка по координатам рейсов'};
+  if(row.source==='нет данных') return answer(label+'Движение не подтверждено. Нет пригодных показаний.',source);
+  const basis={'смешанный':'по нескольким источникам, дней без данных: '+(row.coverage['нет данных']||0),'стоянка':'стоянка по одометру','одометр':'по одометру','кэш':'по доступным дневным данным CAN/GPS','координаты':'оценка по координатам рейсов'};
   return answer(label+'Пробег '+row.km.toLocaleString('ru-RU')+' км ('+basis[row.source]+').',source);
 }

@@ -50,6 +50,8 @@ const perMd = (sum, days) => days > 0 ? Math.round(sum / days) : null;
 export function cfoData(ctx, scope) {
   const summary = expensesSummary(ctx.items, ctx.vatRate, ctx.categories);
   const md = ctx.snap?.utilization || {};
+  const km = ctx.snap?.movement?.to===ctx.to ? ctx.snap?.movement?.rawKm : null;
+  const perKm=value=>km>0?+(value/km).toFixed(2):null;
   const mdOf = { toir: md.techDays || 0, drv: md.lineDays || 0, log: md.workDays || 0, staff: md.calendarDays || 0 };
   const byCategory = new Map(summary.byCategory.map(row => [row.key, row]));
   const active = [...ctx.categories.values()].filter(category => category.active);
@@ -58,7 +60,7 @@ export function cfoData(ctx, scope) {
       .map(category => {
         const row = byCategory.get(category.id);
         return { id: category.id, name: category.name, kind: category.kind,
-          net: row?.net || 0, count: row?.count || 0,
+          perKm:row?.count?perKm(row.net):null, net: row?.net || 0, count: row?.count || 0,
           detail: (summary.byDetail[category.id] || []).length > 1 || /штраф/i.test(category.name)
             ? summary.byDetail[category.id] || [] : [] };
       })
@@ -73,6 +75,8 @@ export function cfoData(ctx, scope) {
       center.result = {
         revenue, margin, workDays: md.workDays || 0,
         revenuePerMd: perMd(revenue, md.workDays), marginPerMd: perMd(margin, md.workDays),
+        movement: ctx.snap?.movement ?? null,
+        revenuePerTotalKm: ctx.snap?.movement?.rawKm && ctx.snap.movement.to===ctx.to ? +(revenue/ctx.snap.movement.rawKm).toFixed(2) : null,
         ratePerKm: ctx.snap?.loadedKm ? Math.round(revenue / ctx.snap.loadedKm) : null
       };
       center.losses = {
@@ -87,7 +91,7 @@ export function cfoData(ctx, scope) {
   if (scope.all) {
     const revenue = ctx.snap?.netRevenue || 0;
     result.total = {
-      revenue, costs: summary.totalNet, profit: revenue - summary.totalNet,
+      journalPerKm:perKm(summary.totalNet), revenue, costs: summary.totalNet, profit: revenue - summary.totalNet,
       byCfo: summary.byCfo,
       // Нормативная оценка рядом с фактом — видно, где журнал ещё пуст.
       normative: ctx.snap ? { contribution: ctx.snap.contribution, fixed: ctx.snap.fixed,

@@ -15,7 +15,7 @@ function articleRows(center) {
   return center.articles.map(item => `<tr class="${item.count ? '' : 'cfo-empty'}">
       <td>${escapeHtml(item.name)}${item.detail.length ? `<div class="cfo-detail">${item.detail.map(row =>
     `<span>${escapeHtml(row.key || 'без поставщика')} <b>${rub(row.net)}</b> · ${row.count}</span>`).join('')}</div>` : ''}</td>
-      <td class="num">${item.count ? rub(item.net) : '<span class="muted" title="Записей за период нет — статья не вносится">не вносится</span>'}</td>
+      <td class="num">${item.count ? rub(item.net) : '<span class="muted" title="Записей за период нет — статья не вносится">не вносится</span>'}</td><td class="num">${item.perKm??'—'}</td>
     </tr>`).join('');
 }
 
@@ -33,8 +33,8 @@ function costCenter(center) {
         <div><span class="l">Статьи наполнены</span><b>${center.filled}/${center.articles.length}</b></div>
       </div>
     </div>
-    <div class="sec-b flush"><table class="bi-table"><thead><tr><th>Статья</th><th class="r">Без НДС</th></tr></thead>
-      <tbody>${articleRows(center) || '<tr><td colspan=2 class="muted">статей нет</td></tr>'}</tbody></table></div>
+    <div class="sec-b flush"><table class="bi-table"><thead><tr><th>Статья</th><th class="r">Без НДС</th><th>₽/общий км</th></tr></thead>
+      <tbody>${articleRows(center) || '<tr><td colspan=3 class="muted">статей нет</td></tr>'}</tbody></table></div>
   </section>`;
 }
 
@@ -52,7 +52,8 @@ function logCenter(center) {
         <div><span class="l">Выручка без НДС</span><b>${mln(r.revenue)} млн</b></div>
         <div title="Второй KPI логистики"><span class="l">Выручка на МД под грузом</span><b>${rub(r.revenuePerMd)}</b><small>${r.workDays} МД</small></div>
         <div><span class="l">Маржа на МД под грузом</span><b>${rub(r.marginPerMd)}</b></div>
-        <div><span class="l">Ставка, ₽/км гружёный</span><b>${r.ratePerKm ?? '—'}</b></div>
+        <div><span class="l">Выручка, ₽/гружёный км выгруженных рейсов</span><b>${r.ratePerKm ?? '—'}</b></div>
+        <div><span class="l">Выручка, ₽/общий км движения</span><b>${r.revenuePerTotalKm ?? '—'}</b></div>
       </div>
     </div>
     <div class="sec-b flush"><table class="bi-table"><thead><tr><th>Управляемые потери</th><th class="r">Период</th></tr></thead><tbody>
@@ -84,7 +85,7 @@ export async function renderCfo(container, context) {
       <div class="bi-actions"><span class="cfo-period"><input type="date" id="cfoFrom" value="${from}"> — <input type="date" id="cfoTo" value="${to}"></span></div></div>
     ${t ? `<div class="bi-kpis">
       <div class="metric dept-staff hero"><span class="l">Прибыль по учтённому</span><span class="v">${mln(t.profit)}<small>млн</small></span>
-        <span class="d">выручка ${mln(t.revenue)} − затраты журнала ${mln(t.costs)}</span></div>
+        <span class="d">выручка ${mln(t.revenue)} − затраты журнала ${mln(t.costs)} · ${t.journalPerKm??"—"} ₽/общий км</span></div>
       ${t.byCfo.map(row => `<div class="metric dept-${row.key}"><span class="l">ЦФО · ${escapeHtml(data.centers.find(c => c.key === row.key)?.name || row.key)}</span>
         <span class="v">${mln(row.net)}<small>млн</small></span></div>`).join('')}
       <div class="metric ${t.coverage.filled < t.coverage.total ? 'warn' : ''}"><span class="l">Покрытие статей</span>

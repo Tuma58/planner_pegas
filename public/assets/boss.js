@@ -567,47 +567,33 @@ export async function renderBoss(container, context) {
     const renderDay = async dayIso => {
       const box = document.getElementById('bossDailyBody');
       box.innerHTML = '<p class="muted">Считаю…</p>';
-      const dayStart = Date.parse(`${dayIso}T00:00:00Z`);
+      const dayStart = Date.parse(`${dayIso}T00:00:00+03:00`);
       const dayEnd = dayStart + 86_400_000;
-      const nextIso = new Date(dayEnd).toISOString().slice(0, 10);
       let snap = null;
-      try { snap = await api(`/api/reports?from=${dayIso}&to=${nextIso}`); }
+      try { snap = await api(`/api/reports?from=${dayIso}&to=${dayIso}`); }
       catch { box.innerHTML = '<p class="muted">Отчёт за день недоступен.</p>'; return; }
       const data = state.data;
-      // Состояние каждой сцепки на день: рейс по пересечению → диспозиция
-      // по большему пересечению → простой (методика ячеек Ганта).
-      const buckets = { trip: [], repair: [], shift: [], no_driver: [], reserve: [], idle: [] };
-      data.vehicles.filter(vehicle => vehicle.status === 'work').forEach(vehicle => {
-        // Занятость по факту: с вывода на линию до фактической выгрузки
-        // (незавершённый рейс — до «сейчас»), а не по плановым датам.
-        const hasTrip = data.trips.some(trip => trip.vehicle_id === vehicle.id &&
-          trip.status !== 'rejected' &&
-          tripBusyFromMs(trip) < dayEnd && tripBusyUntilMs(trip) > dayStart);
-        if (hasTrip) { buckets.trip.push(vehicle); return; }
-        const covering = (data.dispositions || []).filter(item =>
-          item.vehicle_id === vehicle.id &&
-          Date.parse(item.starts_at) < dayEnd && Date.parse(item.ends_at) > dayStart)
-          .sort((a, b) =>
-            (Math.min(Date.parse(b.ends_at), dayEnd) - Math.max(Date.parse(b.starts_at), dayStart)) -
-            (Math.min(Date.parse(a.ends_at), dayEnd) - Math.max(Date.parse(a.starts_at), dayStart)))[0];
-        if (covering && buckets[covering.kind]) { buckets[covering.kind].push(vehicle); return; }
-        buckets.idle.push(vehicle);
-      });
-      const fleet = data.vehicles.filter(vehicle => vehicle.status === 'work').length;
+      const buckets = { trip: [], transfer: [], repair: [], shift: [], no_driver: [], reserve: [], idle: [], out: [] };
+      for(const row of snap.utilization.breakdown){
+        buckets[row.bucket].push(data.vehicles.find(v=>v.id===row.vehicleId)||{id:row.vehicleId,plate:row.plate});
+      }
+      const fleet=snap.utilization.vehicles;
       const u = snap.utilization || {};
-      const dayTrips = data.trips.filter(trip => trip.status !== 'rejected' &&
-        Date.parse(trip.ends_at) > dayStart && Date.parse(trip.ends_at) <= dayEnd);
+      const completed = snap.trips;
       const chipList = (list, extra) => list.length
         ? `<div class="task-chips">${list.map(vehicle => `<span class="tt-chip mono"
             title="${escapeHtml(vehicle.driver_name || '')}">${escapeHtml(vehicle.plate)}${extra
               ? escapeHtml(extra(vehicle)) : ''}</span>`).join('')}</div>`
         : '<p class="muted" style="margin:2px 0">нет</p>';
       const idleSince = vehicle => {
-        const last = data.trips.filter(trip => trip.vehicle_id === vehicle.id &&
-          trip.status !== 'rejected' && Date.parse(trip.ends_at) <= dayEnd)
-          .sort((a, b) => b.ends_at.localeCompare(a.ends_at))[0];
-        if (!last) return '';
-        const days = Math.floor((dayEnd - Date.parse(last.ends_at)) / 86_400_000);
+        const ends = data.trips.filter(t => t.vehicle_id === vehicle.id &&
+          ['unloaded','done','paid'].includes(t.status)).map(t => tsMs(t.unloaded_at));
+        for (const item of data.dispositions || []) {
+          if (item.vehicle_id === vehicle.id && item.kind === 'transfer') ends.push(tsMs(item.arrived_at));
+        }
+        const last = Math.max(...ends.filter(end => end <= dayEnd));
+        if (!Number.isFinite(last)) return '';
+        const days = Math.floor((dayEnd - last) / 86_400_000);
         return days > 0 ? ` · ${days} дн` : '';
       };
       const pctOf = value => `${Math.round((value || 0) * 100)}%`;
@@ -626,7 +612,7 @@ export async function renderBoss(container, context) {
         trip.order_id && trip.source_system !== '1c' &&
         tsMs(trip.created_at) >= dayStart && tsMs(trip.created_at) < dayEnd).length;
       // Дневной план: остаток месячного плана на остаток дней (на дату отчёта).
-      const dayDate = new Date(dayStart);
+      const dayDate = new Date(dayIso);
       const mStart = Date.UTC(dayDate.getUTCFullYear(), dayDate.getUTCMonth(), 1);
       const mEnd = Date.UTC(dayDate.getUTCFullYear(), dayDate.getUTCMonth() + 1, 1);
       const daysInMonth = Math.round((mEnd - mStart) / 86_400_000);
@@ -634,22 +620,22 @@ export async function renderBoss(container, context) {
       const monthPlanRow = (state.data.revenuePlans || [])
         .find(item => item.period_start === new Date(mStart).toISOString().slice(0, 10));
       const monthPlan = Number(monthPlanRow?.target_net || 0) || 160_000_000;
-      const factBefore = data.trips.filter(trip => trip.status !== 'rejected' &&
-        Date.parse(trip.ends_at) >= mStart && Date.parse(trip.ends_at) < dayStart)
-        .reduce((sum, trip) => sum + tripNet(trip, state.data.settings.calculation), 0);
-      const dayPlan = Math.max(0, (monthPlan - factBefore) / Math.max(1, remainingFromDay));
-      const avgCheckDay = dayTrips.length ? (snap.netRevenue || 0) / dayTrips.length : 0;
+      const factBefore = snap.factBeforeDay;
+      const dayPlan = Math.max(0, (monthPlan - factBefore) / remainingFromDay);
+      const avgCheckDay = completed ? rub(snap.netRevenue / completed) : '—';
+      const pace = dayPlan ? rub(dayPlan) : 'план выполнен';
       const lines = [`ОТЧЁТ ДНЯ ПО АВТОПАРКУ — ${fmtDayLong(dayIso)}`, '',
         `Парк в работе: ${fleet}`,
         `В рейсе: ${buckets.trip.length} (${pctOf(buckets.trip.length / (fleet || 1))})`,
+        `Перегон: ${buckets.transfer.length}`,
         `Простой без причины: ${buckets.idle.length} — ${buckets.idle.map(v => v.plate).join(', ') || '—'}`,
         `Ремонт: ${buckets.repair.length} · Пересменка: ${buckets.shift.length}` +
           ` · Без водителя: ${buckets.no_driver.length} · Резерв: ${buckets.reserve.length}`,
         `КТГ ${pctOf(u.ktg)} · КВЛ ${pctOf(u.kvl)} · КИП ${pctOf(u.kip)}`,
-        `Выручка без НДС (по выгрузкам дня): ${rub(snap.netRevenue || 0)} · рейсов завершено: ${dayTrips.length} · средний чек: ${rub(avgCheckDay)}`,
-        `План дня: ${rub(dayPlan)} (остаток плана ${rub(monthPlan - factBefore)} на ${remainingFromDay} дн) — выполнение ${Math.round((snap.netRevenue || 0) / (dayPlan || 1) * 100)}%`,
+        `Выручка без НДС (по выгрузкам дня): ${rub(snap.netRevenue || 0)} · рейсов завершено: ${completed} · средний чек: ${avgCheckDay}`,
+        `Равномерный план: ${rub(monthPlan / daysInMonth)} · необходимый темп: ${pace}`,
         `Смена планирования: внесено заявок ${createdDay.length} на ${rub(createdSum)} (ср. чек ${rub(createdDay.length ? createdSum / createdDay.length : 0)}) · назначено рейсов: ${assignedDay}`,
-        `Пробег: гружёный ${Math.round(snap.loadedKm || 0)} км · порожний ${Math.round(snap.emptyKm || 0)} км` +
+        `Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный ${Math.round(snap.loadedKm || 0)} км · порожний ${Math.round(snap.emptyKm || 0)} км` +
           ` (${pctOf(snap.emptyRatio)}) · ремонтный ${Math.round(snap.repairKm || 0)} км`];
       box.dataset.text = lines.join('\n');
       box.innerHTML = `
@@ -659,15 +645,15 @@ export async function renderBoss(container, context) {
           <div class="task-kpi ${buckets.idle.length ? 'warn' : ''}"><b>${buckets.idle.length}</b><span>простой без причины</span></div>
           <div class="task-kpi muted"><b>${buckets.repair.length + buckets.shift.length + buckets.no_driver.length + buckets.reserve.length}</b><span>недоступны</span></div>
           <div class="task-kpi ${((snap.netRevenue || 0) >= dayPlan) ? '' : 'warn'}"><b>${rub(snap.netRevenue || 0)}</b>
-            <span>без НДС · план дня ${rub(dayPlan)} (${Math.round((snap.netRevenue || 0) / (dayPlan || 1) * 100)}%)</span></div>
+            <span>без НДС · план ${rub(monthPlan / daysInMonth)} · темп ${pace}</span></div>
         </div>
         <div class="task-balance-line ${createdDay.length ? 'ok' : 'bad'}">
           Смена планирования: внесено <b>${createdDay.length}</b> заявок на <b>${rub(createdSum)}</b>
           (ср. чек ${rub(createdDay.length ? createdSum / createdDay.length : 0)})
           · назначено рейсов: <b>${assignedDay}</b>
-          · средний чек выгрузок: <b>${rub(avgCheckDay)}</b></div>
+          · средний чек выгрузок: <b>${avgCheckDay}</b></div>
         <div class="task-balance-line ${(snap.emptyRatio || 0) > 0.3 ? 'bad' : 'ok'}">
-          Пробег дня: гружёный <b>${Math.round(snap.loadedKm || 0)}</b> км · порожний
+          Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный <b>${Math.round(snap.loadedKm || 0)}</b> км · порожний
           <b>${Math.round(snap.emptyKm || 0)}</b> км (${pctOf(snap.emptyRatio)})
           · КТГ ${pctOf(u.ktg)} · КВЛ ${pctOf(u.kvl)} · КИП ${pctOf(u.kip)}</div>
         ${(snap.assignTrust?.accepted || snap.assignTrust?.overridden) ? (() => {
@@ -687,7 +673,14 @@ export async function renderBoss(container, context) {
           в моменте (до 30 мин) <b>${snap.controlFreshness.realtimePct}%</b> ·
           медиана запаздывания <b>${snap.controlFreshness.medianH} ч</b>
           · от водителей через бот <b>${snap.controlFreshness.driverMarks}</b></div>` : ''}
+        <details><summary>Баланс времени · ${u.hourBasis.fund} ч · работа ${u.hourBasis.work.toFixed(1)} ч · без отметки выгрузки ${snap.missingUnloadCount}</summary>
+        ${u.breakdown.map(row=>`<div>${escapeHtml(row.plate||'—')} · ${row.intervals.map(i=>{
+          const tm=t=>new Date(t).toLocaleTimeString('ru-RU',{timeZone:'Europe/Moscow',hour:'2-digit',minute:'2-digit'});
+          const name={work:'рейс',transfer:'перегон',repair:'ремонт',noDriver:'без водителя',reserve:'резерв',shift:'пересменка',out:'выведена',idle:'простой'};
+          return tm(i.from)+'–'+tm(i.to)+' '+name[i.kind]+(i.overlap.length?' (пересечение '+i.overlap.map(k=>name[k]).join(', ')+')':'');
+        }).join(' · ')}</div>`).join('')}</details>
         <div class="task-sec"><b>В рейсе (${buckets.trip.length})</b>${chipList(buckets.trip)}</div>
+        <div class="task-sec"><b>Перегон (${buckets.transfer.length})</b>${chipList(buckets.transfer)}</div>
         <div class="task-sec"><b>⚠ Простой без причины (${buckets.idle.length})</b>${chipList(buckets.idle, idleSince)}</div>
         <div class="task-sec"><b>Ремонт (${buckets.repair.length})</b>${chipList(buckets.repair)}</div>
         <div class="task-sec"><b>Пересменка (${buckets.shift.length}) · Без водителя (${buckets.no_driver.length}) · Резерв (${buckets.reserve.length})</b>
@@ -920,7 +913,7 @@ function briefDialog(context) {
         `осталось ${r.forecast.daysLeft} дн · нужно ${rub(r.forecast.needPerDay)}/день` : null,
       r.planPerDay ? `Темп на парк: план ${rub(r.planPerDay)}/сут · факт ${rub(r.factPerDay)}/сут${delta(r.factPerDay, p.factPerDay)}`
         : `Темп на парк: факт ${rub(r.factPerDay)}/сут${delta(r.factPerDay, p.factPerDay)}`,
-      `Средний чек: ${rub(r.avgCheck)}${delta(r.avgCheck, p.avgCheck)}`,
+      `Средний чек: ${r.orders?rub(r.avgCheck):'—'}${r.orders&&p.orders?delta(r.avgCheck,p.avgCheck):''}`,
       // Э4 затрат (03.11): блок приходит с сервера только обладателю
       // персонального доступа к затратам — у остальных строк просто нет.
       r.expenses?.count ? `Затраты (журнал, б/НДС): ${rub(r.expenses.totalNet)}` +
@@ -1087,7 +1080,11 @@ function renderMileage(context, d) {
       <td class="num">${v.loaded.toLocaleString('ru-RU')}</td>
       <td class="num">${v.empty.toLocaleString('ru-RU')}</td>
       <td class="num"><b>${v.perDay.toLocaleString('ru-RU')}</b></td>
-      <td>${escapeHtml(v.source)}</td>
+      <td><details><summary>${escapeHtml(v.source)}</summary>
+        ${v.details.map(r=>`<div>${r.day} · ${r.km===null?'—':km(r.km)} · ${escapeHtml(r.source)}
+        ${escapeHtml(r.reason||'')} ${r.distribution?km(r.distribution.delta)+' за '+r.distribution.from+' — до '+r.distribution.toExclusive:''}
+        ${escapeHtml(r.trips.join(', '))} ${escapeHtml(r.warnings.join(', '))}</div>`).join('')}
+      </details></td>
     </tr>`).join('');
   context.showModal(`<h2>🛣 Пробеги · ${fmtDT(d.from)} — ${fmtDT(d.to)}
       <small class="muted">(${d.days.toFixed(2)} сут · парк ${d.fleet})</small></h2>
@@ -1095,18 +1092,17 @@ function renderMileage(context, d) {
       <div class="metric"><span class="l">Общий</span><span class="v">${km(d.totalKm)}</span></div>
       <div class="metric"><span class="l">Гружёный</span><span class="v">${km(d.loadedKm)}</span>
         <span class="d">${d.totalKm ? Math.round(d.loadedKm / d.totalKm * 100) : 0}%</span></div>
-      <div class="metric"><span class="l">Порожний</span><span class="v">${km(d.emptyKm)}</span>
+      <div class="metric"><span class="l">Остаток</span><span class="v">${km(d.emptyKm)}</span>
         <span class="d">${d.totalKm ? Math.round(d.emptyKm / d.totalKm * 100) : 0}%</span></div>
       <div class="metric ${okTarget ? 'pos' : 'neg'}"><span class="l">Среднесуточный на машину</span>
         <span class="v">${d.perDayPerVehicle}<small>км/сут</small></span>
         <span class="d">цель ${d.target}</span></div>
     </div>
-    <p class="muted">Источники данных по маш.: ${srcLine}. «Гружёный» — честные км рейсов
-      (убытие с погрузки → выгрузка, CAN), частично попавшие рейсы — долей времени;
-      порожний = общий − гружёный.</p>
+    <p class="muted">Источники данных по маш.: ${srcLine}. Сутки МСК · ${escapeHtml(d.version)}. Гружёный пробег распределён по времени рейса.
+      Остаток включает нераспределённое движение. Координаты — оценка по маршруту. Раскройте источник для сверки.</p>
     <div class="bi-scroll" style="max-height:55vh"><table class="bi-table rtable">
       <thead><tr><th>Борт</th><th class="num">Общий, км</th><th class="num">Гружёный</th>
-        <th class="num">Порожний</th><th class="num">км/сут</th><th>Источник</th></tr></thead>
+        <th class="num">Остаток</th><th class="num">км/сут</th><th>Источник</th></tr></thead>
       <tbody>${rows || '<tr><td colspan=6>нет данных</td></tr>'}</tbody></table></div>
     <div class="modal-actions">
       <button type="button" class="button ghost" data-close>Закрыть</button>
