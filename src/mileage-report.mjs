@@ -1,127 +1,120 @@
 import {settingsObject} from './db.mjs';
 
-// Тело отчёта «Пробеги» (лестница «одометр → кэш → координаты» с
-// защитами от сбойных трекеров и залипших одометров): используется
-// роутом выше и ежечасным сторожем среднесуточного наката.
-export function mileageReport(db, fromDay, toDayExcl, vehicleId = null) {
-  const MSK = 3 * 3_600_000;
-  const fromMs = Date.parse(fromDay + 'T00:00:00Z') - MSK;
-  const toMs = Date.parse(toDayExcl + 'T00:00:00Z') - MSK;
-  const periodDays = (toMs - fromMs) / 86_400_000;
-  const target = Number(settingsObject(db).calculation?.dailyKmTarget ?? 500) || 500;
-  const fleet = db.prepare(`SELECT v.id, v.plate FROM vehicles v
-    WHERE v.status='work' ${vehicleId === null ? '' : 'AND v.id=?'} ORDER BY v.plate`).all(...(vehicleId === null ? [] : [vehicleId]));
-  const odoAt = db.prepare(`SELECT odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day=?`);
-  // Нулевой кэш — не источник: у машины со сбойным трекером дневной
-  // кэш забит нулями при живых рейсах (21.10: 35 машин «0 км» при
-  // 7–13 рейсах). Пустая сумма проваливает лестницу дальше, к
-  // «координатам»; честная стоянка и там даст ноль → «стоянка/нет».
-  const cacheKm = vehicleId => {
-    let km = 0;
-    for (const r of db.prepare(`SELECT day, COALESCE(can_km, km) v FROM vehicle_daily_runs
-        WHERE vehicle_id=? AND day >= ? AND day < ?`).all(vehicleId, fromDay, toDayExcl)) {
-      km += Number(r.v || 0);
-    }
-    return km > 0 ? km : null;
-  };
-  // «По координатам»: плечи рейсов (плановые км выучены из фактических
-  // плеч) + порожние подгоны, доля — по времени рейса внутри периода.
-  const coordKm = new Map();
-  const loadedByVehicle = new Map();
-  for (const trip of db.prepare(`SELECT t.vehicle_id, t.gps_km, t.distance_km, t.empty_km,
-      t.starts_at, t.on_line_at, t.unloaded_at, t.ends_at,
-      (SELECT MIN(s.actual_departure) FROM trip_stops s WHERE s.trip_id=t.id
-        AND s.kind='P' AND s.actual_departure IS NOT NULL) dep,
-      (SELECT MAX(s.actual_arrival) FROM trip_stops s WHERE s.trip_id=t.id
-        AND s.kind='D' AND s.actual_arrival IS NOT NULL) arr
+const DAY = 86400000, MSK = 10800000;
+const date = ms => new Date(ms).toISOString().slice(0,10);
+const midnight = day => Date.parse(day+'T00:00:00+03:00');
+const shift = (day,n) => date(Date.parse(day)+n*DAY);
+const valid = n => Number.isFinite(n) && n>0 && n<=2000;
+const sum = (rows,key) => rows.reduce((n,r)=>n+r[key],0);
+
+// Доли маршрутов вычисляются относительно всего плеча, независимо от окна отчёта.
+function routes(db,from,to,id) {
+  const result = new Map();
+  const trips = db.prepare(`SELECT t.id,t.vehicle_id,t.distance_km,t.empty_km,t.gps_km,
+      unixepoch(t.starts_at) a, unixepoch(coalesce(t.unloaded_at,t.ends_at)) b,
+      coalesce((SELECT min(unixepoch(actual_departure)) FROM trip_stops WHERE trip_id=t.id AND kind='P'),
+        unixepoch(t.on_line_at)) dep,
+      coalesce((SELECT max(unixepoch(actual_arrival)) FROM trip_stops WHERE trip_id=t.id AND kind='D'),
+        unixepoch(coalesce(t.unloaded_at,t.ends_at))) arr
     FROM trips t WHERE t.status IN ('unloaded','done','paid','run')
-      ${vehicleId === null ? '' : 'AND t.vehicle_id=?'}
-      AND t.starts_at < ? AND COALESCE(t.unloaded_at, t.ends_at) > ?`).all(
-    ...(vehicleId === null ? [] : [vehicleId]), new Date(toMs).toISOString(), new Date(fromMs).toISOString())) {
-    const ta = Date.parse(trip.starts_at);
-    const tb = Date.parse(trip.unloaded_at || trip.ends_at);
-    if (Number.isFinite(ta) && Number.isFinite(tb) && tb > ta) {
-      const share = Math.max(0, Math.min(toMs, tb) - Math.max(fromMs, ta)) / (tb - ta);
-      if (share > 0) {
-        coordKm.set(trip.vehicle_id, (coordKm.get(trip.vehicle_id) || 0)
-          + (Number(trip.distance_km || 0) + Number(trip.empty_km || 0)) * share);
+      ${id===null?'':'AND t.vehicle_id=?'}
+      AND (a<? OR dep<?) AND (b>? OR arr>?) ORDER BY t.id`).all(
+        ...(id===null?[]:[id]),to/1000,to/1000,from/1000,from/1000);
+  for (const t of trips) {
+    if (!result.has(t.vehicle_id)) result.set(t.vehicle_id,new Map());
+    const days=result.get(t.vehicle_id);
+    function spread(start,end,km,key) {
+      if(start==null || end==null || end<=start || !(km>0)) return;
+      const a=start*1000,b=end*1000;
+      for(let s=Math.max(from,Math.floor((a+MSK)/DAY)*DAY-MSK);s<Math.min(to,b);s+=DAY){
+        const day=date(s+MSK);
+        if(!days.has(day)) days.set(day,{route:0,loaded:0,trips:[],warnings:[]});
+        const row=days.get(day);
+        row[key]+=km*(Math.min(b,s+DAY)-Math.max(a,s))/(b-a);
+        if(!row.trips.includes(t.id)) row.trips.push(t.id);
+        if(key==='route' && t.empty_km>2000) row.warnings.push('Проверить подачу '+t.empty_km+' км');
       }
     }
-    const la = Date.parse(trip.dep || trip.on_line_at || '');
-    const lb = Date.parse(trip.arr || trip.unloaded_at || trip.ends_at || '');
-    if (Number.isFinite(la) && Number.isFinite(lb) && lb > la) {
-      const overlap = Math.max(0, Math.min(toMs, lb) - Math.max(fromMs, la));
-      if (overlap) {
-        const tripKm = Number(trip.gps_km) > 0 ? Number(trip.gps_km) : Number(trip.distance_km || 0);
-        loadedByVehicle.set(trip.vehicle_id,
-          (loadedByVehicle.get(trip.vehicle_id) || 0) + tripKm * overlap / (lb - la));
-      }
-    }
+    spread(t.a,t.b,Math.max(0,t.distance_km)+Math.max(0,t.empty_km),'route');
+    spread(t.dep,t.arr,t.gps_km>0?t.gps_km:t.distance_km,'loaded');
   }
-  const perVehicle = [];
-  let totalKm = 0;
-  let loadedTotal = 0;
-  const sources = { 'одометр': 0, 'кэш': 0, 'координаты': 0, 'стоянка/нет': 0 };
-  // Залипший КРАЙ периода (кейс 30.10: т495ве58 — одометр застыл на
-  // 354 835 с 16.09 по 08.10, ожил 27.10 на 374 959; разность «01.10 →
-  // 30.10» вобрала ~8 000 км конца сентября, и порожняк машины раздулся
-  // до 51% при парковых 13%). Снимок на краю, равный снимку недельной
-  // давности при живом движении той недели (>300 км дневного трека), —
-  // не показание, а константа: разности через него веры нет, лестница
-  // идёт дальше (кэш → координаты). Стоянку (ремонт, межвахта) проверка
-  // не трогает: там движения нет и одометр честно неподвижен.
-  const weekRun = db.prepare(`SELECT SUM(km) s FROM vehicle_daily_runs
-    WHERE vehicle_id=? AND day>=? AND day<?`);
-  const stuckEdge = (vehicleId, day) => {
-    const cur = odoAt.get(vehicleId, day)?.odo_km;
-    const weekAgo = new Date(Date.parse(day + 'T00:00:00Z') - 7 * 86_400_000)
-      .toISOString().slice(0, 10);
-    const ago = odoAt.get(vehicleId, weekAgo)?.odo_km;
-    if (!Number.isFinite(cur) || !Number.isFinite(ago) || cur !== ago) return false;
-    return (weekRun.get(vehicleId, weekAgo, day)?.s || 0) > 300;
-  };
-  for (const v of fleet) {
-    let km = null;
-    let source = 'стоянка/нет';
-    const a = odoAt.get(v.id, fromDay)?.odo_km;
-    const b = odoAt.get(v.id, toDayExcl)?.odo_km;
-    if (Number.isFinite(a) && Number.isFinite(b)) {
-      const delta = b - a;
-      // Залипший CAN-одометр (кейс 21.10: т925ат58/т929ат58 — разность 0
-      // при 7 рейсах): показание-константа даёт ничтожную разность на
-      // фоне километров рейсов периода. Коридор здравого смысла: если
-      // рейсы насчитали >1000 км, а одометр — меньше их десятой доли,
-      // ему нет веры, лестница идёт дальше (кэш → координаты).
-      const planned = coordKm.get(v.id) || 0;
-      const stuck = planned > 1000 && delta < planned * 0.1;
-      if (delta >= 0 && delta <= periodDays * 2000 && !stuck
-          && !stuckEdge(v.id, fromDay) && !stuckEdge(v.id, toDayExcl)) {
-        km = delta; source = 'одометр';
+  return result;
+}
+
+// Для каждого дня читаем соседние снимки даже за границами запроса.
+// Распределение многодневной разности не является суточным измерением.
+export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
+  const from=midnight(fromDay),to=midnight(toDayExcl),days=(to-from)/DAY;
+  if(!Number.isInteger(days)||days<=0) throw new RangeError('Неверный период пробега');
+  const target=Number(settingsObject(db).calculation?.dailyKmTarget)||500;
+  const fleet=db.prepare(`SELECT id,plate,status FROM vehicles ${vehicleId===null?'':'WHERE id=?'} ORDER BY plate`)
+    .all(...(vehicleId===null?[]:[vehicleId]));
+  const odo=db.prepare('SELECT day,odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day BETWEEN ? AND ? ORDER BY day');
+  const runs=db.prepare('SELECT day,km,can_km FROM vehicle_daily_runs WHERE vehicle_id=? AND day>=? AND day<?');
+  const left=shift(fromDay,-184),right=shift(toDayExcl,92);
+  const byCar=routes(db,midnight(left),midnight(right),vehicleId);
+  const daily=Array.from({length:days},(_,i)=>({day:shift(fromDay,i),km:0,loaded:0,coverage:{}}));
+  const perVehicle=[],sources={};
+  for(const v of fleet){
+    const track=new Map(runs.all(v.id,left,right).map(r=>[r.day,r]));
+    const route=byCar.get(v.id) || new Map();
+    const readings=odo.all(v.id,left,right);
+    const intervals=new Map();
+    let stale=false;
+    for(let i=1;i<readings.length;i++){
+      const a=readings[i-1],b=readings[i],delta=b.odo_km-a.odo_km;
+      const n=(Date.parse(b.day)-Date.parse(a.day))/DAY;
+      if(n>92 || n<1){stale=false;continue;}
+      let movement=0;
+      for(let j=0;j<n;j++){
+        const d=shift(a.day,j),r=track.get(d);
+        movement+=Math.max(valid(r?.km)?r.km:0,valid(r?.can_km)?r.can_km:0,route.get(d)?.route||0);
+      }
+      const stuck=delta===0 && movement>0 || movement>1000 && delta<movement/10;
+      const reason=delta<0 || a.odo_km<0?'Сброс':delta>2000*n?'Скачок':
+        stuck?'Зависание':stale?'После зависания':null;
+      stale=stuck;
+      for(let j=0;j<n;j++){
+        const day=shift(a.day,j);
+        if(day>=fromDay && day<toDayExcl) intervals.set(day,{
+          km:delta*(j+1)/n-delta*j/n,reason,
+          distribution:n>1&&!reason?{from:a.day,toExclusive:b.day,delta}:undefined});
       }
     }
-    if (km === null) {
-      const c = cacheKm(v.id);
-      if (c !== null) { km = c; source = 'кэш'; }
-    }
-    if (km === null) {
-      const c = coordKm.get(v.id);
-      if (c > 0) { km = c; source = 'координаты'; }
-    }
-    sources[source] += 1;
-    const loaded = Math.min(km || 0, loadedByVehicle.get(v.id) || 0);
-    totalKm += km || 0;
-    loadedTotal += loaded;
-    perVehicle.push({ plate: v.plate, km: Math.round(km || 0),
-      loaded: Math.round(loaded), empty: Math.round(Math.max(0, (km || 0) - loaded)),
-      perDay: Math.round((km || 0) / periodDays), source });
+    const details=daily.map(({day})=>{
+      const r=track.get(day),o=intervals.get(day),t=route.get(day);
+      let km=null,source='нет данных',reason=o?.reason || 'Нет пригодной пары показаний';
+      if(o && !o.reason){km=o.km;source=km?'одометр':'стоянка';reason=o.distribution?'Распределено по дням':null;}
+      else if(valid(r?.can_km)||valid(r?.km)){km=valid(r.can_km)?r.can_km:r.km;source='кэш';}
+      else if(t?.route>0){km=t.route;source='координаты';reason+=' · нет достоверного суточного трека';}
+      const loaded=Math.min(km??0,t?.loaded||0);
+      return {day,km,source,reason,distribution:o?.distribution,loaded,
+        residual:km===null?null:km-loaded,trips:t?.trips||[],warnings:t?.warnings||[],
+        clippedLoaded:Math.max(0,(t?.loaded||0)-loaded)};
+    });
+    if(v.status==='out' && !details.some(d=>d.km!==null || d.trips.length)) continue;
+    const coverage={};
+    details.forEach((d,i)=>{
+      const row=daily[i];
+      row.km+=d.km??0;row.loaded+=d.loaded;
+      row.coverage[d.source]=(row.coverage[d.source]||0)+1;
+      coverage[d.source]=(coverage[d.source]||0)+1;
+    });
+    const names=Object.keys(coverage);
+    const source=names.length===1?names[0]:'смешанный';
+    sources[source]=(sources[source]||0)+1;
+    const rawKm=sum(details,'km'),rawLoaded=sum(details,'loaded');
+    perVehicle.push({plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
+      empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/days),source,coverage,details});
   }
-  perVehicle.sort((a, b) => b.km - a.km);
-  return {
-    from: fromDay, to: new Date(toMs - 1 + MSK).toISOString().slice(0, 10),
-    days: periodDays, target,
-    totalKm: Math.round(totalKm), loadedKm: Math.round(loadedTotal),
-    emptyKm: Math.round(totalKm - loadedTotal),
-    perDayPerVehicle: fleet.length ? Math.round(totalKm / periodDays / fleet.length) : 0,
-    fleet: fleet.length, sources, perVehicle
-  };
+  const rawKm=sum(daily,'km'),rawLoaded=sum(daily,'loaded');
+  let cumulative=0;
+  for(const d of daily){
+    d.displayKm=Math.round(cumulative+d.km)-Math.round(cumulative);
+    cumulative+=d.km;
+  }
+  return {version:'daily-msk-1',from:fromDay,to:shift(toDayExcl,-1),days,target,daily,rawKm,rawLoaded,
+    totalKm:Math.round(rawKm),loadedKm:Math.round(rawLoaded),emptyKm:Math.round(rawKm-rawLoaded),
+    perDayPerVehicle:perVehicle.length?Math.round(rawKm/days/perVehicle.length):0,
+    fleet:perVehicle.length,sources,perVehicle:perVehicle.sort((a,b)=>b.rawKm-a.rawKm)};
 }

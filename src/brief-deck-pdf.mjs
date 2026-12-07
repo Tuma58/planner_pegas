@@ -126,7 +126,7 @@ export function renderBriefDeckPdf(deck) {
     ['Выручка б/НДС', `${comma((B.factNet / 1e6).toFixed(1))} млн`,
       B.planNet ? `план ${(B.planNet / 1e6).toFixed(0)} · выполнение ${B.planPct}%` : 'план на период не задан'],
     ['Рейсов выполнено', String(B.orders), deltaStr(B.orders, P.orders)],
-    ['Средний чек рейса', `${comma((B.avgCheck / 1000).toFixed(1))} т.руб`, deltaStr(B.avgCheck, P.avgCheck), C.green],
+    ['Средний чек рейса', B.orders?`${comma((B.avgCheck / 1000).toFixed(1))} т.руб`:'—', B.orders&&P.orders?deltaStr(B.avgCheck, P.avgCheck):'', C.green],
     ['На линии, ср./сут', `${B.onLineAvg} ТС`, deltaStr(B.onLineAvg, P.onLineAvg)]
   ]);
   cardRow(242, [
@@ -344,11 +344,11 @@ export function renderBriefDeckPdf(deck) {
         : ['Темп на парк', `${Math.round(B.factPerDay / 1000)} т₽/сут`, '', C.ink],
       ['Лучший день', `${comma((S.net[best] / 1e6).toFixed(2))} млн`,
         `${dm(S.days[best])} · худший ${dm(S.days[worst])} — ${comma((S.net[worst] / 1e6).toFixed(1))} млн`, C.green],
-      ['Средний чек', `${comma((B.avgCheck / 1000).toFixed(1))} т.руб`, deltaStr(B.avgCheck, P.avgCheck), C.blue]
+      ['Средний чек', B.orders?`${comma((B.avgCheck / 1000).toFixed(1))} т.руб`:'—', B.orders&&P.orders?deltaStr(B.avgCheck, P.avgCheck):'', C.blue]
     ]);
     pdf.text(ML, 268, 'Что говорит период:', { size: 11, font: 'B', color: C.ink });
     const facts = [
-      `· Рейсов ${B.orders} (${deltaStr(B.orders, P.orders) || 'база без изменений'}), чек ${comma((B.avgCheck / 1000).toFixed(1))} т.руб (${deltaStr(B.avgCheck, P.avgCheck) || '='}).`,
+      `· Рейсов ${B.orders} (${deltaStr(B.orders, P.orders) || 'база без изменений'}), чек ${B.orders?comma((B.avgCheck / 1000).toFixed(1))+' т.руб':'—'}.`,
       `· Опозданий на выгрузку ${B.lateUnload} против ${P.lateUnload ?? '—'} в базе; ремонт ${B.repairMd} м-дн против ${P.repairMd ?? '—'}.`,
       `· Пробег ${Math.round(B.km / 1000)} т.км, ${B.kmPerDayPerVehicle} км/сут на машину при цели ${B.kmTarget}.`,
       B.incidents && (B.incidents.counts.act || B.incidents.counts.return)
