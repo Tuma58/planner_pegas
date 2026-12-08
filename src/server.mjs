@@ -16221,8 +16221,8 @@ async function api(request, response, url) {
     const today=new Date(Date.now()+10800000).toISOString().slice(0,10);
     const stop=end<today?end:today;
     if(start>=stop || (Date.parse(stop)-Date.parse(start))/86400000>366) return null;
-    const {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm}=mileageData(start,stop);
-    return {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm};
+    const {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm,balance}=mileageData(start,stop);
+    return {rawKm,rawLoaded,version,from,to,sources,totalKm,loadedKm,balance};
   }
   function mileageData(fromDay, toDayExcl) {
     return mileageReport(db, fromDay, toDayExcl);
@@ -16261,7 +16261,7 @@ async function api(request, response, url) {
           factPerDay: mDays ? Math.round(mFact / mDays) : 0,
           avgCheck: mSnap.trips ? Math.round(mSnap.rawNetRevenue / mSnap.trips) : null,
           onlineByDay:mSnap.utilization.onlineByDay, hourBasis:mSnap.utilization.hourBasis,
-          km: mMile ? mMile.totalKm : null,
+          km: mMile ? mMile.totalKm : null, movementBalance:mMile?.balance,
           loadedPct: mMile && mMile.totalKm ? Math.round(mMile.loadedKm / mMile.totalKm * 100) : null,
           kmPerDayPerVehicle: mMile ? mMile.perDayPerVehicle : null,
           lateUnload: mLate.late || 0, lateFacts: mLate.facts || 0,

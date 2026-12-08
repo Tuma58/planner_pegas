@@ -53,7 +53,7 @@ function logCenter(center) {
         <div title="Второй KPI логистики"><span class="l">Выручка на МД под грузом</span><b>${rub(r.revenuePerMd)}</b><small>${r.workDays} МД</small></div>
         <div><span class="l">Маржа на МД под грузом</span><b>${rub(r.marginPerMd)}</b></div>
         <div><span class="l">Выручка, ₽/гружёный км выгруженных рейсов</span><b>${r.ratePerKm ?? '—'}</b></div>
-        <div><span class="l">Выручка, ₽/общий км движения</span><b>${r.revenuePerTotalKm ?? '—'}</b></div>
+        <div><span class="l">Выручка, ₽/общий км движения</span><b>${r.revenuePerTotalKm ?? '—'}</b>${r.movement?.balance?`<small>Без привязки ${Math.round(r.movement.balance.unassigned)} км · гружёных сверх движения ${Math.round(r.movement.balance.clippedLoaded)} км</small>`:''}</div>
       </div>
     </div>
     <div class="sec-b flush"><table class="bi-table"><thead><tr><th>Управляемые потери</th><th class="r">Период</th></tr></thead><tbody>

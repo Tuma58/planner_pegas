@@ -1293,6 +1293,7 @@ export function vehicleUtilization(db, fromValue, toValue) {
       driver: vehicle.driver_name || '', type: vehicle.type_name,
       ...counts,
       movementKm:byPlate.get(vehicle.plate)?.source==='нет данных'?null:byPlate.get(vehicle.plate)?.km??null,
+      movementBalance:byPlate.get(vehicle.plate)?.balance,
       movementSource:byPlate.get(vehicle.plate)?.source??null,
       loadedKm: Math.round(loadedKm),
       emptyKm: Math.round(emptyKm),

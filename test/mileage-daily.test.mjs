@@ -9,6 +9,7 @@ function fixture(){
     CREATE TABLE vehicles(id PRIMARY KEY,plate,status);
     CREATE TABLE vehicle_daily_runs(vehicle_id,day,km,can_km,PRIMARY KEY(vehicle_id,day));
     CREATE TABLE vehicle_odometers(vehicle_id,day,odo_km,PRIMARY KEY(vehicle_id,day));
+    CREATE TABLE vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at,arrived_at,empty_km,repair_km);
     CREATE TABLE trips(id,vehicle_id,distance_km,empty_km,gps_km,starts_at,unloaded_at,ends_at,on_line_at,status);
     CREATE TABLE trip_stops(trip_id,kind,actual_departure,actual_arrival);`);
   return db;
@@ -69,4 +70,41 @@ test('ранний выход, перенос выгрузки через пол
   assert.equal(hours.work,4);assert.equal(hours.transfer,3);assert.equal(hours.repair,6);
   assert.equal(hours.idle,11);assert.equal(ratios(hours).fund,24);
   assert.equal(intervals.filter(i=>i.overlap.length).length,1);
+});
+
+test('плечо через месяц: 100 + 900 вместо отсечения до 100 + 500, другие дни недоступны',()=>{
+  const db=fixture();
+  db.exec(`INSERT INTO vehicles VALUES(1,'A','work');
+    INSERT INTO vehicle_daily_runs VALUES(1,'2026-10-31',100,null),(1,'2026-11-01',900,null),(1,'2026-11-02',700,null);
+    INSERT INTO trips VALUES('T',1,1000,0,1000,'2026-10-30 21:00:00','2026-11-01 21:00:00',null,null,'done');
+    INSERT INTO trip_stops VALUES('T','P','2026-10-30 21:00:00',null),('T','D',null,'2026-11-01 21:00:00');
+    INSERT INTO vehicle_dispositions VALUES('X',1,'transfer','2026-11-02 01:00','2026-11-02 03:00',null,200,0),
+      ('R',1,'repair','2026-11-02 04:00','2026-11-02 06:00',null,0,120);`);
+  const whole=mileageReport(db,'2026-10-31','2026-11-03');
+  assert.deepEqual(whole.daily.map(d=>d.loaded),[100,900,0]);
+  assert.equal(whole.balance.unassigned,380);
+  assert.equal(whole.balance.transfer,200);
+  assert.equal(whole.balance.repair,120);
+  assert.equal(mileageReport(db,'2026-11-01','2026-11-02').rawLoaded,900);
+  db.exec("UPDATE trips SET gps_km=1300,empty_km=50");
+  const b=mileageReport(db,'2026-10-31','2026-11-03').balance;
+  assert.equal(b.clippedLoaded,300);
+  assert.equal(b.unconfirmedEmpty,50);
+  assert.equal(b.unassigned,380);
+  db.close();
+});
+
+test('конкурирующие рейсы, подача и ремонт не удваивают суточный пробег',()=>{
+  const db=fixture();
+  db.exec(`INSERT INTO vehicles VALUES(1,'A','work');
+    INSERT INTO vehicle_daily_runs VALUES(1,'2026-10-31',120,null),(1,'2026-11-01',600,null);
+    INSERT INTO trips VALUES('T',1,500,80,500,'2026-10-31 18:00','2026-11-01 19:00',null,'2026-10-31 18:00','done'),
+      ('U',1,300,0,300,'2026-11-01 01:00','2026-11-01 19:00',null,null,'done');
+    INSERT INTO trip_stops VALUES('T','P','2026-10-31 21:00',null),('T','D',null,'2026-11-01 18:00');
+    INSERT INTO vehicle_dispositions VALUES('R',1,'repair','2026-10-31 01:00','2026-10-31 06:00',null,0,70);`);
+  const whole=mileageReport(db,'2026-10-31','2026-11-02');
+  assert.deepEqual(whole.balance,{loaded:600,feed:80,transfer:0,repair:40,unassigned:0,clippedLoaded:200,unconfirmedEmpty:30});
+  assert.equal(whole.daily[0].feed,80);
+  assert.equal(whole.daily[1].loaded,600);
+  db.close();
 });

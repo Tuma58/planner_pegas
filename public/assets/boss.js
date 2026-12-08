@@ -637,6 +637,7 @@ export async function renderBoss(container, context) {
         `Смена планирования: внесено заявок ${createdDay.length} на ${rub(createdSum)} (ср. чек ${rub(createdDay.length ? createdSum / createdDay.length : 0)}) · назначено рейсов: ${assignedDay}`,
         `Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный ${Math.round(snap.loadedKm || 0)} км · порожний ${Math.round(snap.emptyKm || 0)} км` +
           ` (${pctOf(snap.emptyRatio)}) · ремонтный ${Math.round(snap.repairKm || 0)} км`];
+      if(snap.movement?.balance) lines.push(mileageBreakdown(snap.movement.balance));
       box.dataset.text = lines.join('\n');
       box.innerHTML = `
         <div class="task-kpis five">
@@ -653,7 +654,7 @@ export async function renderBoss(container, context) {
           · назначено рейсов: <b>${assignedDay}</b>
           · средний чек выгрузок: <b>${avgCheckDay}</b></div>
         <div class="task-balance-line ${(snap.emptyRatio || 0) > 0.3 ? 'bad' : 'ok'}">
-          Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный <b>${Math.round(snap.loadedKm || 0)}</b> км · порожний
+          ${mileageBreakdown(snap.movement?.balance)}<br>Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный <b>${Math.round(snap.loadedKm || 0)}</b> км · порожний
           <b>${Math.round(snap.emptyKm || 0)}</b> км (${pctOf(snap.emptyRatio)})
           · КТГ ${pctOf(u.ktg)} · КВЛ ${pctOf(u.kvl)} · КИП ${pctOf(u.kip)}</div>
         ${(snap.assignTrust?.accepted || snap.assignTrust?.overridden) ? (() => {
@@ -901,6 +902,7 @@ function briefDialog(context) {
       `На линии: ${r.onLineAvg} ТС/сут в среднем (парк ${r.fleet})${delta(r.onLineAvg, p.onLineAvg)}`,
       `Выполнено заказов: ${r.orders}${delta(r.orders, p.orders)}`,
       r.km != null ? `Пройдено: ${r.km.toLocaleString('ru-RU')} км (гружёный ${r.loadedPct}%)${delta(r.km, p.km)}` : null,
+      mileageBreakdown(r.movementBalance),
       r.kmPerDayPerVehicle != null ? `Темп пробега: ${r.kmPerDayPerVehicle} км/сут на ТС (цель ${r.kmTarget})${delta(r.kmPerDayPerVehicle, p.kmPerDayPerVehicle)}` : null,
       `Опозданий на выгрузку: ${r.lateUnload} из ${r.lateFacts}${latePct != null ? ` (${latePct}%)` : ''}${delta(latePct, prevLatePct, false)}`,
       r.planNet ? `Выручка б/НДС: план ${rub(r.planNet)} · факт ${rub(r.factNet)} · ${r.planPct}%${delta(r.factNet, p.factNet)}`
@@ -1067,6 +1069,12 @@ export async function mileageDialog(context) {
   };
 }
 
+function mileageBreakdown(b) {
+  if(!b) return '';
+  const n=k=>Math.round(b[k]).toLocaleString('ru-RU');
+  return `Гружёный ${n('loaded')} · подача ${n('feed')} · перегон ${n('transfer')} · ремонт ${n('repair')} · без привязки ${n('unassigned')} км. Сверх движения, исключено из итога: гружёный ${n('clippedLoaded')}, прочее ${n('unconfirmedEmpty')} км`;
+}
+
 function renderMileage(context, d) {
   const fmtDT = iso => new Date(iso + (String(iso).length === 10 ? 'T00:00:00' : '')).toLocaleDateString('ru-RU',
     { day: '2-digit', month: '2-digit' });
@@ -1083,6 +1091,8 @@ function renderMileage(context, d) {
       <td><details><summary>${escapeHtml(v.source)}</summary>
         ${v.details.map(r=>`<div>${r.day} · ${r.km===null?'—':km(r.km)} · ${escapeHtml(r.source)}
         ${escapeHtml(r.reason||'')} ${r.distribution?km(r.distribution.delta)+' за '+r.distribution.from+' — до '+r.distribution.toExclusive:''}
+        ${r.km===null?'':mileageBreakdown(r)}
+        ${escapeHtml(r.allocations?.map(a=>a.id+' '+(a.estimated?'≈':'')+km(a.km)).join(', ')||'')}
         ${escapeHtml(r.trips.join(', '))} ${escapeHtml(r.warnings.join(', '))}</div>`).join('')}
       </details></td>
     </tr>`).join('');
@@ -1098,8 +1108,8 @@ function renderMileage(context, d) {
         <span class="v">${d.perDayPerVehicle}<small>км/сут</small></span>
         <span class="d">цель ${d.target}</span></div>
     </div>
-    <p class="muted">Источники данных по маш.: ${srcLine}. Сутки МСК · ${escapeHtml(d.version)}. Гружёный пробег распределён по времени рейса.
-      Остаток включает нераспределённое движение. Координаты — оценка по маршруту. Раскройте источник для сверки.</p>
+    <p class="muted">Источники данных по маш.: ${srcLine}. Сутки МСК · ${escapeHtml(d.version)}. Распределение по интервалам рейса и доступному пробегу — оценка.
+      ${mileageBreakdown(d.balance)}. Координаты — оценка по маршруту. Раскройте источник для сверки.</p>
     <div class="bi-scroll" style="max-height:55vh"><table class="bi-table rtable">
       <thead><tr><th>Борт</th><th class="num">Общий, км</th><th class="num">Гружёный</th>
         <th class="num">Остаток</th><th class="num">км/сут</th><th>Источник</th></tr></thead>
