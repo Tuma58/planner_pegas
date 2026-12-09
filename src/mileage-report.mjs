@@ -1,3 +1,4 @@
+import {allocateLegs,balance} from './mileage-legs.mjs';
 import {settingsObject} from './db.mjs';
 
 const DAY = 86400000, MSK = 10800000;
@@ -8,17 +9,16 @@ const valid = n => Number.isFinite(n) && n>0 && n<=2000;
 const sum = (rows,key) => rows.reduce((n,r)=>n+r[key],0);
 
 // Доли маршрутов вычисляются относительно всего плеча, независимо от окна отчёта.
-function routes(db,from,to,id) {
-  const result = new Map();
+export function mileageRoutes(db,from,to,id=null) {
+  const result = new Map(), legs=new Map();
+  function add(vehicle,leg){ if(!legs.has(vehicle)) legs.set(vehicle,[]); legs.get(vehicle).push(leg); }
   const trips = db.prepare(`SELECT t.id,t.vehicle_id,t.distance_km,t.empty_km,t.gps_km,
-      unixepoch(t.starts_at) a, unixepoch(coalesce(t.unloaded_at,t.ends_at)) b,
-      coalesce((SELECT min(unixepoch(actual_departure)) FROM trip_stops WHERE trip_id=t.id AND kind='P'),
-        unixepoch(t.on_line_at)) dep,
-      coalesce((SELECT max(unixepoch(actual_arrival)) FROM trip_stops WHERE trip_id=t.id AND kind='D'),
-        unixepoch(coalesce(t.unloaded_at,t.ends_at))) arr
+      unixepoch(t.on_line_at) online, unixepoch(t.starts_at) a, unixepoch(coalesce(t.unloaded_at,t.ends_at)) b,
+      (SELECT min(unixepoch(actual_departure)) FROM trip_stops WHERE trip_id=t.id AND kind='P') dep,
+      (SELECT max(unixepoch(actual_arrival)) FROM trip_stops WHERE trip_id=t.id AND kind='D') arr
     FROM trips t WHERE t.status IN ('unloaded','done','paid','run')
       ${id===null?'':'AND t.vehicle_id=?'}
-      AND (a<? OR dep<?) AND (b>? OR arr>?) ORDER BY t.id`).all(
+      AND (a<? OR coalesce(dep,online)<?) AND (b>? OR arr>?) ORDER BY t.id`).all(
         ...(id===null?[]:[id]),to/1000,to/1000,from/1000,from/1000);
   for (const t of trips) {
     if (!result.has(t.vehicle_id)) result.set(t.vehicle_id,new Map());
@@ -36,9 +36,24 @@ function routes(db,from,to,id) {
       }
     }
     spread(t.a,t.b,Math.max(0,t.distance_km)+Math.max(0,t.empty_km),'route');
-    spread(t.dep,t.arr,t.gps_km>0?t.gps_km:t.distance_km,'loaded');
+    const start=t.dep??t.online??t.a;
+    const end=t.arr??t.b;
+    if(start!=null && end>start) add(t.vehicle_id,{id:t.id,kind:'loaded',start:start*1000,end:end*1000,
+      km:t.gps_km>0?t.gps_km:t.distance_km,estimated:!(t.gps_km>0) || t.dep==null || t.arr==null});
+    if(t.empty_km>0 && start!=null){
+      const known=t.online!=null && t.online<start;
+      add(t.vehicle_id,{id:t.id,kind:'feed',start:known?t.online*1000:Math.floor((start*1000+MSK)/DAY)*DAY-MSK,
+        end:known?start*1000:Math.floor((start*1000+MSK)/DAY)*DAY-MSK+DAY,km:t.empty_km,estimated:true});
+    }
   }
-  return result;
+  for(const r of db.prepare(`SELECT id,vehicle_id,kind,unixepoch(starts_at) a,
+    unixepoch(coalesce(arrived_at,ends_at)) b,arrived_at,empty_km,repair_km FROM vehicle_dispositions
+    WHERE kind IN ('transfer','repair') AND a<? AND b>? ${id===null?'':'AND vehicle_id=?'} ORDER BY id`)
+    .all(to/1000,from/1000,...(id===null?[]:[id]))){
+    add(r.vehicle_id,{id:r.id,kind:r.kind,start:r.a*1000,end:r.b*1000,
+      km:r.kind==='repair'?r.repair_km:r.empty_km,estimated:!r.arrived_at});
+  }
+  return {result,legs};
 }
 
 // Для каждого дня читаем соседние снимки даже за границами запроса.
@@ -51,8 +66,9 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     .all(...(vehicleId===null?[]:[vehicleId]));
   const odo=db.prepare('SELECT day,odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day BETWEEN ? AND ? ORDER BY day');
   const runs=db.prepare('SELECT day,km,can_km FROM vehicle_daily_runs WHERE vehicle_id=? AND day>=? AND day<?');
-  const left=shift(fromDay,-184),right=shift(toDayExcl,92);
-  const byCar=routes(db,midnight(left),midnight(right),vehicleId);
+  const begin=shift(fromDay,-92),finish=shift(toDayExcl,92);
+  const left=shift(begin,-184),right=shift(finish,92);
+  const {result:byCar,legs}=mileageRoutes(db,midnight(left),midnight(right),vehicleId);
   const daily=Array.from({length:days},(_,i)=>({day:shift(fromDay,i),km:0,loaded:0,coverage:{}}));
   const perVehicle=[],sources={};
   for(const v of fleet){
@@ -76,27 +92,32 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
       stale=stuck;
       for(let j=0;j<n;j++){
         const day=shift(a.day,j);
-        if(day>=fromDay && day<toDayExcl) intervals.set(day,{
+        if(day>=begin && day<finish) intervals.set(day,{
           km:delta*(j+1)/n-delta*j/n,reason,
           distribution:n>1&&!reason?{from:a.day,toExclusive:b.day,delta}:undefined});
       }
     }
-    const details=daily.map(({day})=>{
+    const needed=new Set(daily.map(d=>d.day));
+    const active=(legs.get(v.id)||[]).filter(l=>l.start<to && l.end>from && l.km>0);
+    for(const l of active) if(l.end>l.start && l.end-l.start<=92*DAY){
+      for(let ms=Math.floor((l.start+MSK)/DAY)*DAY-MSK;ms<l.end;ms+=DAY) needed.add(date(ms+MSK));
+    }
+    const expanded=[...needed].sort().map(day=>{
       const r=track.get(day),o=intervals.get(day),t=route.get(day);
       let km=null,source='нет данных',reason=o?.reason || 'Нет пригодной пары показаний';
       if(o && !o.reason){km=o.km;source=km?'одометр':'стоянка';reason=o.distribution?'Распределено по дням':null;}
       else if(valid(r?.can_km)||valid(r?.km)){km=valid(r.can_km)?r.can_km:r.km;source='кэш';}
       else if(t?.route>0){km=t.route;source='координаты';reason+=' · нет достоверного суточного трека';}
-      const loaded=Math.min(km??0,t?.loaded||0);
-      return {day,km,source,reason,distribution:o?.distribution,loaded,
-        residual:km===null?null:km-loaded,trips:t?.trips||[],warnings:t?.warnings||[],
-        clippedLoaded:Math.max(0,(t?.loaded||0)-loaded)};
+      return {day,km,source,reason,distribution:o?.distribution,trips:t?.trips||[],warnings:t?.warnings||[]};
     });
+    allocateLegs(expanded,active);
+    const details=expanded.filter(d=>d.day>=fromDay && d.day<toDayExcl);
     if(v.status==='out' && !details.some(d=>d.km!==null || d.trips.length)) continue;
     const coverage={};
     details.forEach((d,i)=>{
       const row=daily[i];
       row.km+=d.km??0;row.loaded+=d.loaded;
+      for(const k of ['feed','transfer','repair','unassigned','clippedLoaded','unconfirmedEmpty']) row[k]=(row[k]||0)+(d[k]??0);
       row.coverage[d.source]=(row.coverage[d.source]||0)+1;
       coverage[d.source]=(coverage[d.source]||0)+1;
     });
@@ -104,7 +125,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     const source=names.length===1?names[0]:'смешанный';
     sources[source]=(sources[source]||0)+1;
     const rawKm=sum(details,'km'),rawLoaded=sum(details,'loaded');
-    perVehicle.push({plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
+    perVehicle.push({balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
       empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/days),source,coverage,details});
   }
   const rawKm=sum(daily,'km'),rawLoaded=sum(daily,'loaded');
@@ -113,7 +134,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     d.displayKm=Math.round(cumulative+d.km)-Math.round(cumulative);
     cumulative+=d.km;
   }
-  return {version:'daily-msk-1',from:fromDay,to:shift(toDayExcl,-1),days,target,daily,rawKm,rawLoaded,
+  return {version:'daily-msk-2',balance:balance(perVehicle.map(v=>v.balance)),from:fromDay,to:shift(toDayExcl,-1),days,target,daily,rawKm,rawLoaded,
     totalKm:Math.round(rawKm),loadedKm:Math.round(rawLoaded),emptyKm:Math.round(rawKm-rawLoaded),
     perDayPerVehicle:perVehicle.length?Math.round(rawKm/days/perVehicle.length):0,
     fleet:perVehicle.length,sources,perVehicle:perVehicle.sort((a,b)=>b.rawKm-a.rawKm)};

@@ -640,7 +640,7 @@ export async function buildReport(kind, from, to, data) {
         <td class="num">${row.noDriver}</td><td class="num">${row.idle}</td>
         <td class="num">${(row.ktg * 100).toFixed(0)}%</td>
         <td class="num ${row.utilization < 0.45 ? 'danger' : ''}">${(row.utilization * 100).toFixed(0)}%</td>
-        <td class="num">${row.movementKm??'—'}</td>
+        <td class="num">${row.movementKm??'—'}${row.movementBalance && row.movementKm!=null?`<small style="display:block">Подача ${Math.round(row.movementBalance.feed)} · перегон ${Math.round(row.movementBalance.transfer)} · ремонт ${Math.round(row.movementBalance.repair)} · без привязки ${Math.round(row.movementBalance.unassigned)}</small>`:''}</td>
         <td class="num">${(row.loadedKm || 0).toLocaleString('ru-RU')}</td>
         <td class="num">${(row.emptyKm || 0).toLocaleString('ru-RU')}</td>
         <td class="num ${row.emptyRatio > 0.25 ? 'danger' : ''}">${((row.emptyRatio || 0) * 100).toFixed(0)}%</td>

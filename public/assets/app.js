@@ -2009,7 +2009,7 @@ async function openResourceStats() {
       <td class="num ${row.idle > 7 ? 'bad' : row.idle > 3 ? 'warn' : ''}">${row.idle}</td>
       <td class="num">${(row.ktg * 100).toFixed(0)}%</td>
       <td class="num"><span class="badge ${light(row.utilization)}">${(row.utilization * 100).toFixed(0)}%</span></td>
-      <td class="num">${row.movementKm??'—'}</td><td class="num">${row.emptyKm}</td>
+      <td class="num">${row.movementKm??'—'}${row.movementBalance && row.movementKm!=null?`<small style="display:block">Подача ${Math.round(row.movementBalance.feed)} · перегон ${Math.round(row.movementBalance.transfer)} · ремонт ${Math.round(row.movementBalance.repair)} · без привязки ${Math.round(row.movementBalance.unassigned)}</small>`:''}</td><td class="num">${row.emptyKm}</td>
       <td class="num">${row.trips}</td>
       <td class="num">${money(row.netRevenue)}</td></tr>`).join('')}
     </tbody></table></div>

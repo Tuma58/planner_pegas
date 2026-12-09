@@ -274,7 +274,7 @@ export function renderBriefDeckPdf(deck) {
 
   // ── 6. Пробег по неделям ──
   header('Пробег по неделям',
-    'итог периода — штатный отчёт «Пробеги»; недели — по форме дневного журнала; числа — км/сутки на машину');
+    B.movementBalance?`Км/сутки на машину · подача ${Math.round(B.movementBalance.feed)} км · перегон ${Math.round(B.movementBalance.transfer)} км · ремонт ${Math.round(B.movementBalance.repair)} км · без привязки ${Math.round(B.movementBalance.unassigned)} км`:'Км/сутки на машину');
   {
     const segs = [];
     for (let a = 0; a < n; a += 7) segs.push([a, Math.min(a + 6, n - 1)]);
