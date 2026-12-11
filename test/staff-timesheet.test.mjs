@@ -20,6 +20,10 @@ test('Явная выдача прав и изоляция отделов',()=>{
   assert.equal(sheetActor({id:'1',role:'admin'},'{}'),null);
   assert.equal(sheetActor({id:'1',guest:1},'{"1":"director"}'),null);
   assert.deepEqual(sheetActor({id:'1'},'{"1":"ТОиР"}'),lead);
+  assert.deepEqual(sheetActor({id:'2'},'{}','2'),director);
+  assert.equal(sheetActor({id:'1',role:'admin'},'{}','2'),null);
+  assert.equal(sheetActor({id:'2',guest:1},'{}','2'),null);
+  assert.equal(sheetActor({id:'2',must_change_password:1},'{}','2'),null);
   const r=sheets(db,lead);
   assert.equal(r.records.length,1);
   assert.doesNotMatch(JSON.stringify(r),/secret|cents|name0/);

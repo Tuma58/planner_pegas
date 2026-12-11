@@ -27,6 +27,7 @@ services:
       # SMSC.ru apikey и пароль SMTP (reg.ru) — только файлы, не в Git.
       SMSC_APIKEY_FILE: "/run/secrets/smsc_apikey"
       SMTP_PASSWORD_FILE: "/run/secrets/smtp_password"
+      STAFF_TIMESHEET_DIRECTOR_ID: "${STAFF_TIMESHEET_DIRECTOR_ID-13f0b89b-4f00-4c27-9ebd-4ca1ace82f00}"
       STAFF_TIMESHEET_ACCESS: "${STAFF_TIMESHEET_ACCESS:-}"
       ASSISTANT_INBOX_ENABLED: "${ASSISTANT_INBOX_ENABLED:-false}"
       ASSISTANT_POSITION_OWNER: "${ASSISTANT_POSITION_OWNER:-}"

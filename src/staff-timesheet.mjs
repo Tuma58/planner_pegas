@@ -49,8 +49,10 @@ export function transitionTimesheet(record, next, actor, reason='') {
 
 export const departments = ['Штаб','Логистика','Отдел эксплуатации','ТОиР'];
 // Explicit user IDs only. A general staff or admin role does not grant payroll access.
-export function sheetActor(user, config = process.env.STAFF_TIMESHEET_ACCESS) {
-  if (!user?.id || Number(user.guest) || Number(user.must_change_password) || !config) return null;
+export function sheetActor(user, config = process.env.STAFF_TIMESHEET_ACCESS, directorId = process.env.STAFF_TIMESHEET_DIRECTOR_ID) {
+  if (!user?.id || Number(user.guest) || Number(user.must_change_password)) return null;
+  if (user.id === directorId) return {id:user.id, capability:'director'};
+  if (!config) return null;
   let grants;
   try { grants = JSON.parse(config); } catch { return null; }
   const grant = grants?.[user.id];
