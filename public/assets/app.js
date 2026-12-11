@@ -941,7 +941,7 @@ const NAV_GROUPS = [
   // блоков. Ниже — рабочие экраны Штаба.
   { dept: 'staff', title: 'Штаб', coef: 'КЭИП', sub: [
     { title: 'Панели', views: ['field', 'bridge', 'structure', 'goals', 'cfo', 'kpi', 'reports'] },
-    { title: 'Работа Штаба', views: ['boss', 'staff', 'payroll', 'payments', 'expenses', 'safety', 'gate'] }] },
+    { title: 'Работа Штаба', views: ['boss', 'staff', 'office-timesheet', 'payroll', 'payments', 'expenses', 'safety', 'gate'] }] },
   { dept: 'log', title: 'Логистика', coef: 'КИП', sub: [
     { title: 'Планирование и анализ', views: ['reports', 'logreports', 'crm', 'sales', 'routes', 'delivery', 'flows'] },
     { title: 'Назначение', views: ['logist'] },
@@ -1105,6 +1105,10 @@ function navToggleBlock(key, nowClosed) {
 function renderViewTabs() {
   const views = MAIN_VIEWS.filter(view => view.show() && viewAllowed(view.id));
   const byIdView = new Map(views.map(view => [view.id, view]));
+  if (state.data?.user?.officeTimesheet) {
+    const profileLink = byId('officeTimesheet');
+    byIdView.set('office-timesheet', {id: 'office-timesheet', title: profileLink.textContent, href: profileLink.getAttribute('href')});
+  }
   const query = (byId('navSearch')?.value || '').trim().toLowerCase();
   const navSaved = navClosedSaved();
   const navClosed = navSaved || new Set(['staff', 'log', 'drv', 'toir', 'refs']);
@@ -1115,6 +1119,7 @@ function renderViewTabs() {
   const link = view => {
     const [icon] = VIEW_META[view.id] || ['•'];
     const title = viewTitle(view);
+    if (view.href) return `<a href="${view.href}" class="navlink" title="${title}"><span class="nav-ico">▦</span><span class="nav-t">${title}</span></a>`;
     // Количественный бейдж (идея руководителя 12.11, образец — Битрикс24):
     // мессенджер — непрочитанные, АРМ — мои открытые задачи.
     const count = Number(state.navBadges?.[view.id] || 0);
@@ -1170,7 +1175,7 @@ function renderViewTabs() {
     // Сохранённый выбор главнее автораскрытия: вручную свёрнутый блок
     // (даже с активным экраном) остаётся свёрнутым (заказ 14.11: Штаб).
     const closedNow = Boolean(!query && navClosed.has(key) && (navSaved || !active));
-    const hidden = (subs.match(/data-view=/g) || []).length + (exceptionsItem ? 1 : 0);
+    const hidden = (subs.match(/class="navlink/g) || []).length + (exceptionsItem ? 1 : 0);
     return `<div class="nav-block${group.dept ? ` dept-${group.dept}` : ' nav-common'}${closedNow ? ' nav-closed' : ''}">`
       + blockTitle(key, group.title, group.coef ? `<span class="owner-chip chip-${group.dept}">${group.coef}</span>` : '', closedNow, hidden)
       + `${subs}${exceptionsItem}</div>`;
