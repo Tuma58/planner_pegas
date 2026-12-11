@@ -92,6 +92,7 @@ function setupUser() {
   setTimeZone(state.data.settings.general.timezone);
   const user = state.data.user;
   state.permissions = new Set(user.permissions);
+  byId('officeTimesheet').hidden = !user.officeTimesheet;
   byId('profileName').textContent = user.fullName;
   // Роль-набор (07.11) — подписью набора, а не перечнем кодов прав.
   const roleTitle = user.access?.setTitles?.length ? user.access.setTitles.join(' + ') : user.roleLabel;

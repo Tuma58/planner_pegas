@@ -99,6 +99,7 @@ import { RELEASE_ITEMS, releaseBoard, techFail, techPass } from './release.mjs';
 import { DOC_KINDS, docsBoard, markDocs } from './trip-docs.mjs';
 import { CLAIM_LABELS, SAFETY_KINDS, addSafetyEvent, closeSafetyEvent, importDtpRows, safetyBoard } from './safety.mjs';
 import { docsDueAll, toStatusAll, vehicleCardApi } from './vehicle-card.mjs';
+import { sheetActor, sheets as officeSheets } from './staff-timesheet.mjs';
 import { payrollApi } from './payroll.mjs';
 import { bitrixCall, bitrixConnector, linkedChats, migrateBitrix, mirrorToBitrix, pollBitrixRooms } from './bitrix24.mjs';
 import { crmApi, markTripPaid, syncContractDays } from './crm.mjs';
@@ -286,6 +287,7 @@ function publicUser(user) {
     permissions: effectivePermissions(user),
     // Вкладка «Сотрудники»: право staff:write или логин из настройки
     // «полный доступ» (решение руководителя 07.10).
+    officeTimesheet: Boolean(sheetActor(user)),
     staffAccess: staffAccess(user, settingsObject(db)),
     expensesAccess: expensesAccess(user, settingsObject(db)),
     // Руководитель диспетчерской службы: вне автораспределения, но с
@@ -10690,6 +10692,16 @@ async function api(request, response, url) {
   }
 
   // ── График смен сотрудников: план-факт по людям в отчёте смены ──
+  if (pathname === '/api/office-timesheets' && ['GET','POST'].includes(request.method)) {
+    const user = requireUser(request, response);
+    if (!user) return;
+    const actor = sheetActor(user);
+    if (!actor) return errorJson(response, 403, 'Нет доступа к табелю');
+    const input = request.method === 'POST' ? await readJson(request) : null;
+    response.setHeader('Cache-Control', 'no-store');
+    try { return json(response, 200, officeSheets(db, actor, input)); }
+    catch (err) { return errorJson(response, 422, err.message); }
+  }
   if (request.method === 'GET' && pathname === '/api/staff-shifts') {
     const user = requirePermission(request, response, 'reports:read');
     if (!user) return;

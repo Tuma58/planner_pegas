@@ -1,0 +1,20 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Табель аппарата · Пегас</title>
+<style>
+*{box-sizing:border-box}body{font:15px system-ui;margin:0;color:#15334a;background:#f3f6f9}main{padding:3vw;max-width:1920px;margin:auto}
+header,nav,section{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+a{color:#116664}h1{margin:0 auto 0 0;font-size:26px}
+select,input,button{padding:9px;border:1px solid #b9cdd7;border-radius:6px;font:inherit;background:white;color:inherit}
+button{background:#086960;color:white;cursor:pointer}button:disabled{opacity:.5}
+#grid{max-height:62vh;overflow:auto;border:1px solid #d4e0e8;background:white;border-radius:10px}
+table{border-collapse:separate;border-spacing:0;white-space:nowrap;font-size:14px;min-width:100%}
+th,td{text-align:left;padding:8px;border-bottom:1px solid #e1e9ef}th{position:sticky;top:0;background:#193f57;color:white;z-index:2}
+td:first-child,th:first-child{position:sticky;left:0;z-index:1}td:first-child{background:#fff}th:first-child{z-index:3}
+tr:nth-child(even) td{background:#eef5f7}td input{width:100%;min-width:170px}td .mark{min-width:70px;width:70px;padding:6px}td .adj{width:68px;min-width:68px}
+small{color:#567080;display:block}#error{color:#932c1b}#summary{font-weight:600;line-height:1.7}details{margin-top:18px}summary{cursor:pointer}
+td.ok{background:#c7eed4!important}td.diff{background:#ffceca!important}td.extra{background:#ffe599!important}td.rest{background:#c9e6fa!important}td.leave{background:#e6d5fc!important}td.empty{background:#e7eaee!important}
+</style></head><body><main><header><h1>Табель аппарата</h1><a href="/planner">В Планер</a></header>
+<nav><select id="month" aria-label="Месяц"></select><select id="dept" aria-label="Отдел"></select><select id="mode" aria-label="Режим"><option value="days">Факт</option><option value="plan">План</option><option value="compare">План / факт</option><option value="leave">Отпуска</option></select><strong id="status"></strong></nav>
+<p id="summary"></p><section id="actions"></section><p id="error" role="alert"></p><div id="grid"></div>
+<p id="help"></p><details><summary>История изменений</summary><div id="log"></div></details><datalist id="marks"></datalist>
+<script type="module" src="/assets/office-timesheet.js"></script></main></body></html>
