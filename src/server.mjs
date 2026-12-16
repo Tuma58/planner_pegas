@@ -165,11 +165,13 @@ try {
   }
 } catch { /* нет прав/файла — появится при первой неудаче */ }
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
-import { correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
+import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
 });
 if (config.isProduction) {
+  try { reconcileTrailers(db,audit); }
+  catch (error) { console.error('Сверка прицепов остановлена:', error.message); }
   try { correct6248(db,audit); }
   catch (error) { console.error('Аннулирование 6248 остановлено:', error.message); }
 }

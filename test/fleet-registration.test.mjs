@@ -2,7 +2,7 @@ import {fleetInventory,fleetJournal} from '../src/fleet-inventory.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {openDatabase,audit} from '../src/db.mjs';
-import {checkTruck,resolveTrailer,inspectVehicle,correct6248,mergeTrailers} from '../src/fleet-registration.mjs';
+import {checkTruck,resolveTrailer,inspectVehicle,reconcileTrailers,correct6248,mergeTrailers} from '../src/fleet-registration.mjs';
 import {upsertGibddFines} from '../src/gibdd.mjs';
 import {mileageReport} from '../src/mileage-report.mjs';
 import {saveVehicleCard} from '../src/vehicle-card.mjs';
@@ -65,4 +65,46 @@ test('Ошибочный ввод: зависимости, откат, архи�
   assert.equal(db.prepare('SELECT SUM(amount) amount FROM gibdd_fines WHERE trailer_plate=? AND vehicle_id IS NULL').get(target).amount,9750);
   upsertGibddFines(db,[{...fines[0],bill_id:'new'}]);
   assert.equal(db.prepare("SELECT trailer_plate FROM gibdd_fines WHERE bill_id='new'").get().trailer_plate,target);
+});
+
+test('Инвентаризация: откат пяти пар, архив, перецепка, повторный запуск и конфликтные номера', t=>{
+  const db=openDatabase(':memory:',{username:'operator',fullName:'Operator',password:'Test-credentials-2026'});
+  t.after(()=>db.close());
+  db.exec("UPDATE vehicles SET plate='fixture-'||id,trailer_plate=NULL; DELETE FROM trailers");
+  const type=db.prepare("SELECT id FROM vehicle_types WHERE name='Тушевоз'").get().id;
+  for (const [source,target,truck,model] of [
+    ['АН747958','АН7479 58','т934ав58','KRONE SD'],
+    ['АО3245 58','АО324558','т903ат58','KRONE SD'],
+    ['АО621558','АО6215 58','с249ор58','SCHMITZ SPR 24/L'],
+    ['АО041739','АО0417 39','с569ко58','SKO24'],
+    ['АО2910 58','АО291058','т945ат58','КРОНЕ'],
+    ['АН0152 58','АН015258','т021ав58','SKO 24'],
+    ['АН8356 58','АН 8356 58','с775рн58','SKO 24']
+  ]) {
+    db.prepare('INSERT INTO vehicles(id,plate,trailer_plate,type_id) VALUES(?,?,?,?)').run(truck,truck,target,type);
+    for(const plate of [source,target])
+      db.prepare('INSERT INTO trailers(plate,type_id,model) VALUES(?,?,?)').run(plate,type,
+        (target==='АН7479 58'?plate===source:plate===target)?model:null);
+  }
+  db.exec("INSERT INTO trailer_moves(id,trailer_plate,from_vehicle_id,moved_at,applied_at) VALUES('m','АО2910 58','т945ат58','2026-10-03 12:58:28',CURRENT_TIMESTAMP)");
+  const all=()=>db.prepare('SELECT * FROM trailers ORDER BY plate').all();
+  const move=()=>db.prepare("SELECT * FROM trailer_moves WHERE id='m'").get();
+  const before=all(), original=move();
+  assert.throws(()=>reconcileTrailers(db,(...args)=>{
+    audit(...args);
+    if(args[4]==='АО291058') throw Error('ошибка журнала');
+  }),/ошибка журнала/);
+  assert.deepEqual(all(),before);
+  assert.deepEqual(move(),original);
+  reconcileTrailers(db,audit);
+  reconcileTrailers(db,audit);
+  assert.equal(all().length,9);
+  const conflict=x=>/0152|8356/.test(x.plate);
+  assert.deepEqual(all().filter(conflict),before.filter(conflict));
+  assert.equal(all().find(x=>x.plate==='АН7479 58').model,'KRONE SD');
+  assert.equal(resolveTrailer(db,'ao 3245 58').plate,'АО324558');
+  assert.deepEqual({...move()},{...original,trailer_plate:'АО291058'});
+  const archive=JSON.parse(db.prepare("SELECT value FROM app_meta WHERE key='trailer_reconciliation_20261216'").get().value);
+  assert.deepEqual(archive.flatMap(x=>x.moves),[{...original}]);
+  assert.equal(fleetJournal(db).filter(e=>e.action==='Объединение').length,5);
 });

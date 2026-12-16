@@ -87,7 +87,7 @@ export function fleetJournal(db) {
     const trailer=event.entity==='trailer';
     const plate=trailer?event.entity_id:info.plate || names.get(event.entity_id) || event.current_plate;
     if (plate) names.set(event.entity_id,info.previousPlate || plate);
-    const system=event.ip==='migration-6248'?'Система · исправление 6248':info.source==='1C'?'1С':'Нет сведений';
+    const system=event.ip==='inventory-20261216'?'Система · инвентаризация':event.ip==='migration-6248'?'Система · исправление 6248':info.source==='1C'?'1С':'Нет сведений';
     return {at:event.created_at,plate:plate||'Нет сведений',kind:trailer?'Прицеп':'Тягач',
       action:actions[event.action],author:event.full_name || system,
       date:info.inSince || info.outSince || (event.action==='create'?event.in_since:null),
