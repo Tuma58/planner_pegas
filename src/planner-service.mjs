@@ -1,3 +1,4 @@
+import { checkTruck, plateKey } from './fleet-registration.mjs';
 import {vehicleHours,ratios} from './report-hours.mjs';
 import {mileageReport} from './mileage-report.mjs';
 import { randomUUID } from 'node:crypto';
@@ -164,8 +165,11 @@ export function importTripsFrom1C(db, rows, user) {
         if (!from || !to) throw new Error('не распознана геозона/город');
         const plate = String(row.truck || '').trim();
         if (!plate) throw new Error('truck обязателен');
-        let vehicle = findVehicle.get(plate);
+        let vehicle = findVehicle.get(plate) || db.prepare('SELECT id,plate FROM vehicles').all()
+          .find(item => plateKey(item.plate) === plateKey(plate));
         if (!vehicle) {
+          const invalid = checkTruck(db,plate);
+          if (invalid) throw Error(invalid);
           const requestedType = db.prepare('SELECT id FROM vehicle_types WHERE name=?').get(row.type || '')?.id;
           const id = randomUUID();
           insertVehicle.run(
@@ -1040,8 +1044,10 @@ export function reportSnapshot(db, fromValue, toValue) {
       AND datetime(t.unloaded_at) >= datetime(?)
       AND datetime(t.unloaded_at) < datetime(?)
     ORDER BY t.unloaded_at`).all(from, to);
-  const vehicleCount = db.prepare(`SELECT COUNT(*) count FROM vehicles WHERE status<>'out'`).get().count;
   const days = Math.max(1, (Date.parse(to) - Date.parse(from)) / 86_400_000);
+  const fleet = db.prepare("SELECT id,plate,in_since FROM vehicles WHERE status<>'out'").all()
+    .filter(v => firstFleetDay(v,Date.parse(from)) < days);
+  const vehicleCount = fleet.length;
   // Будущие дни периода (открытый месяц до его конца) в машино-дни не входят:
   // по ним ещё нет ни рейсов, ни фактов — они считались бы простоем всего
   // парка и занижали КИП (за 1–31 августа 21-го числа КИП был 66% вместо 94%).
@@ -1102,13 +1108,13 @@ export function reportSnapshot(db, fromValue, toValue) {
 
   const fixedPerVehicleDay =
     Number(calculation.leasePerVehicleDay || 0) + Number(calculation.overheadPerVehicleDay || 0);
-  const fixed = fixedPerVehicleDay * vehicleCount * days;
+  const fixed = fixedPerVehicleDay * fleet.reduce((total,v) => total + days - firstFleetDay(v,Date.parse(from)),0);
   const operationalProfit = contribution - fixed;
 
   // Утилизация парка по машино-дням (каскад КТГ×КВЛ×КИП из ТК 21):
   // КТГ — техническая готовность (без ремонта), КВЛ — выход на линию (есть водитель),
   // КИП — использование (в рейсе). День относится к состоянию по своей середине.
-  const fleet = db.prepare(`SELECT id,plate FROM vehicles WHERE status<>'out'`).all();
+
   const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
     FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
   // Рейсы — с запасом по датам (вывод на линию раньше плана, опоздание позже).
@@ -1125,20 +1131,21 @@ export function reportSnapshot(db, fromValue, toValue) {
   for (const vehicle of fleet) {
     const vehicleDispositions = byVehicleDispositions.get(vehicle.id) || [];
     const vehicleTrips = byVehicleTrips.get(vehicle.id) || [];
-    const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs,fromMs+dayCount*86400000);
+    const firstDay = firstFleetDay(vehicle,fromMs);
+    const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
     for(const key in hours) hours[key]+=balance.hours[key];
-    if(dayCount===1){
+    if(dayCount===1 && firstDay===0){
       const h=balance.hours;
       const kind=h.work?'trip':h.transfer?'transfer':Object.keys(h).filter(k=>h[k]>0 && k!=='idle').sort((a,b)=>h[b]-h[a])[0]||'idle';
       breakdown.push({vehicleId:vehicle.id,plate:vehicle.plate,bucket:kind==='noDriver'?'no_driver':kind,...balance});
     }
-    for (let day = 0; day < dayCount; day += 1) {
+    for (let day = firstDay; day < dayCount; day += 1) {
       const start=fromMs+day*86400000;
       if(balance.intervals.some(r=>['work','transfer'].includes(r.kind) && Date.parse(r.from)<start+86400000 && Date.parse(r.to)>start)) onlineByDay[day]++;
       machineDays[dayStateOf(vehicleTrips, vehicleDispositions, fromMs + day * 86_400_000)] += 1;
     }
   }
-  const calendarDays = fleet.length * dayCount;
+  const calendarDays = Object.values(machineDays).reduce((a,b)=>a+b,0);
   const techDays = calendarDays - machineDays.repair - machineDays.out;
   const lineDays = techDays - machineDays.noDriver - machineDays.shift;
   // Цель — производная КТГ×КВЛ×КИП из реестра целей направления (07.11).
@@ -1254,7 +1261,7 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const tomorrowMs = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1);
   const dayCount = Math.max(0, Math.round((Math.min(Date.parse(to), tomorrowMs) - Date.parse(from)) / 86_400_000));
   const fromMs = Date.parse(from);
-  const fleet = db.prepare(`SELECT v.id,v.plate,v.driver_name,vt.name type_name FROM vehicles v
+  const fleet = db.prepare(`SELECT v.id,v.plate,v.in_since,v.driver_name,vt.name type_name FROM vehicles v
     JOIN vehicle_types vt ON vt.id=v.type_id WHERE v.status<>'out' ORDER BY v.plate`).all();
   const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
     FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
@@ -1273,13 +1280,14 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const start=mskDay(Date.parse(from)),end=mskDay(Math.min(Date.parse(to),Date.now()));
   const movement=start<end && dayCount<=366 ? mileageReport(db,start,end) : null;
   const byPlate=new Map(movement?.perVehicle.map(r=>[r.plate,r])||[]);
-  const items = fleet.map(vehicle => {
+  const items = fleet.filter(v=>firstFleetDay(v,fromMs)<dayCount).map(vehicle => {
     const dispositions = byVehicleDispositions.get(vehicle.id) || [];
     const trips = byVehicleTrips.get(vehicle.id) || [];
-    const balance=vehicleHours(trips,dispositions,fromMs,fromMs+dayCount*86400000);
+    const firstDay = firstFleetDay(vehicle,fromMs);
+    const balance=vehicleHours(trips,dispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
     const basis=ratios(balance.hours);
     const counts = { work: 0, transfer: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
-    for (let day = 0; day < dayCount; day += 1) {
+    for (let day = firstDay; day < dayCount; day += 1) {
       counts[dayStateOf(trips, dispositions, fromMs + day * 86_400_000)] += 1;
     }
     const netRevenue = (byVehicleRevenue.get(vehicle.id) || [])
@@ -2497,4 +2505,10 @@ export function myShiftStats(db, user, nowMs = Date.now()) {
     sharePct: current.length ? Math.round(mine.length / current.length * 100) : 0,
     roleKey
   };
+}
+
+function firstFleetDay(vehicle,fromMs) {
+  if (!vehicle.in_since) return 0;
+  const startDay = new Date(fromMs + 10800000).toISOString().slice(0,10);
+  return Math.max(0,(Date.parse(vehicle.in_since)-Date.parse(startDay))/86400000);
 }

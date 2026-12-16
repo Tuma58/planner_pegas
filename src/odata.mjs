@@ -1,3 +1,4 @@
+import { checkTruck, plateKey, resolveTrailer } from './fleet-registration.mjs';
 import { randomUUID } from 'node:crypto';
 import { decryptSecret } from './security.mjs';
 
@@ -88,16 +89,22 @@ export function upsertPulled(db, entity, record) {
     const defaultZone = db.prepare('SELECT id FROM zones ORDER BY sort_order LIMIT 1').get();
     const existing = db.prepare('SELECT id FROM vehicles WHERE external_id=? OR plate=? COLLATE NOCASE LIMIT 1')
       .get(record.externalId, record.plate);
+    const invalid = checkTruck(db,record.plate,existing?.id);
+    const trailer = resolveTrailer(db,record.trailerPlate);
+    if (trailer.plate && db.prepare('SELECT trailer_plate FROM vehicles WHERE id<>?').all(existing?.id || '')
+      .some(v => plateKey(v.trailer_plate) === plateKey(trailer.plate))) throw Error('Прицеп занят другой сцепкой');
+    if (invalid || trailer.error) throw Error(invalid || trailer.error);
+    if (plateKey(record.plate) === plateKey(trailer.plate)) throw Error('Совпадают номера в сцепке');
     if (existing) {
       db.prepare(`UPDATE vehicles SET plate=?,driver_name=?,trailer_plate=?,external_id=?,
         updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
-        record.plate, record.driverName || '', record.trailerPlate || '', record.externalId, existing.id);
+        record.plate, record.driverName || '', trailer.plate, record.externalId, existing.id);
     } else {
       db.prepare(`INSERT INTO vehicles(
         id,plate,type_id,driver_name,trailer_plate,zone_id,external_id,updated_at)
         VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`).run(
         randomUUID(), record.plate, defaultType.id, record.driverName || '',
-        record.trailerPlate || '', defaultZone.id, record.externalId);
+        trailer.plate, defaultZone.id, record.externalId);
     }
     return 1;
   }

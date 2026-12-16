@@ -1,3 +1,4 @@
+import { annulVehicle } from './fleet-registration.js';
 import { api, escapeHtml, formatDate, logout, setupTheme, toast } from './api.js';
 import { directionGoals } from './goals-core.js';
 setupTheme();
@@ -323,11 +324,25 @@ async function renderTrailerRegistry() {
         <td>${item.out_since
           ? `<span class="badge bad">Выведен</span> <span class="hint">с ${item.out_since.slice(8, 10)}.${item.out_since.slice(5, 7)}.${item.out_since.slice(0, 4)}</span>`
           : '<span class="badge ok">В работе</span>'}</td>
-        <td>${item.out_since
+        <td>${state.admin.canAnnulVehicle && !item.holder_plate && !item.out_since
+          ? `<button class="button ghost small" data-merge="${escapeHtml(item.plate)}">Объединить дубликаты</button>` : ''}
+          ${item.out_since
           ? `<button class="button ghost small" data-trailer-return="${escapeHtml(item.plate)}">Вернуть в работу</button>`
           : `<button class="button ghost small" data-trailer-out="${escapeHtml(item.plate)}"
                ${item.holder_plate ? `title="прицеп висит на ${escapeHtml(item.holder_plate)} — сначала отцепите перецепкой" disabled` : 'title="продажа или списание — с датой, можно задним числом"'}>Вывести</button>`}</td>
       </tr>`).join('')}</tbody></table>`;
+    box.querySelectorAll('[data-merge]').forEach(button => button.onclick = async () => {
+      const source = button.dataset.merge;
+      const target = prompt('Введите точный номер основной карточки из реестра. Дубликат «' + source + '» будет удалён, недостающая модель перенесена.');
+      if (!target) return;
+      const reason = prompt('Укажите основание после сверки документов и истории обеих карточек');
+      if (!reason?.trim() || !confirm('Объединить «' + source + '» с «' + target + '»?')) return;
+      try {
+        await api('/api/trailers/merge',{method:'POST',body:JSON.stringify({source,target,reason})});
+        await loadAdmin();
+        renderFleet();
+      } catch (error) { toast(error.message,'error'); }
+    });
     box.querySelectorAll('[data-trailer-model]').forEach(input => input.onchange = async () => {
       try {
         await api(`/api/trailers/${encodeURIComponent(input.dataset.trailerModel)}`, {
@@ -377,6 +392,7 @@ function editVehicle(vehicle = null) {
   const statuses = [['work', 'В работе'], ['no_driver', 'Без водителя'], ['repair', 'В ремонте'], ['out', 'Выведен']];
   showModal(`<form id="vehicleForm"><h2>${vehicle ? 'Редактирование ТС' : 'Новое ТС'}</h2>
     <div class="fields">
+      ${vehicle ? '' : '<label class="field">Ввод в эксплуатацию<input type="date" name="inSince" required></label>'}
       <label class="field">Госномер<input name="plate" value="${escapeHtml(vehicle?.plate || '')}" required></label>
       <label class="field">Модель тягача<input name="model" value="${escapeHtml(vehicle?.model || '')}" placeholder="DAF FT XF 105 460"></label>
       <label class="field">Прицеп<input name="trailerPlate" value="${escapeHtml(vehicle?.trailer_plate || '')}"></label>
@@ -394,7 +410,25 @@ function editVehicle(vehicle = null) {
         Выведен с<input name="outSince" type="date" value="${vehicle?.out_since || ''}"></label>
     </div>
     <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+      ${vehicle ? '<button type="button" class="button ghost" id="annulVehicle">' +
+        (state.admin.canAnnulVehicle ? 'Аннулировать ошибочный ввод' : 'Запросить исправление') + '</button>' : ''}
       <button class="button">Сохранить</button></div></form>`);
+  if (vehicle) byId('annulVehicle').onclick = async () => {
+    try {
+      if (!state.admin.canAnnulVehicle) {
+        const note = prompt('Опишите ошибку для Хелпдеска по ТС ' + vehicle.plate);
+        if (!note?.trim()) return;
+        await api('/api/helpdesk',{method:'POST',body:JSON.stringify({
+          place:'Состав ТС',problem:'Проверьте ввод ТС ' + vehicle.plate + ' — ' + note
+        })});
+        toast('Запрос зарегистрирован');
+      } else if (await annulVehicle(vehicle.id)) {
+        closeModal();
+        await loadAdmin(); renderFleet();
+        toast('Ошибочный ввод аннулирован');
+      }
+    } catch (error) { toast(error.message,'error'); }
+  };
   byId('vehicleForm').onsubmit = async event => {
     event.preventDefault();
     const payload = Object.fromEntries(new FormData(event.currentTarget));
