@@ -1,0 +1,45 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {openDatabase,audit} from '../src/db.mjs';
+import {checkTruck,resolveTrailer,inspectVehicle,correct6248,mergeTrailers} from '../src/fleet-registration.mjs';
+import {mileageReport} from '../src/mileage-report.mjs';
+import {saveVehicleCard} from '../src/vehicle-card.mjs';
+
+test('Ошибочный ввод: зависимости, откат, архив СТС и сохранение действующей сцепки', t => {
+  const db = openDatabase(':memory:',{username:'operator',fullName:'Operator',password:'Test-credentials-2026'});
+  t.after(()=>db.close());
+  const id = '2cdd5b6f-87bc-4a1d-be75-5ec22746f01e';
+  const holder = '8c6d780f-889b-46af-bcb9-d8e07e5dc36f';
+  const add = db.prepare(`INSERT INTO vehicles(id,plate,trailer_plate,type_id,updated_at,in_since)
+    VALUES(?,?,?,(SELECT id FROM vehicle_types LIMIT 1),'2026-12-16 06:24:47','2026-12-16')`);
+  db.exec("UPDATE vehicles SET plate='fixture-'||id, trailer_plate='' WHERE plate='р664кр58' OR trailer_plate LIKE '%6248%'");
+  db.exec("DELETE FROM trailers WHERE plate LIKE '%6248%'");
+  add.run(id,'ак6248 58','');
+  add.run(holder,'р664кр58','АК 6248 58');
+  db.exec("INSERT INTO trailers(plate) VALUES('АК 6248 58'),('АК6248 58')");
+  db.prepare("INSERT INTO vehicle_cards(vehicle_id,sts_number,updated_by_name) VALUES(?,'12345','OnlineГИБДД')").run(id);
+  db.prepare("INSERT INTO audit_log(id,action,entity,entity_id,created_at) VALUES('log','create','vehicle',?,'2026-12-16 06:24:47')").run(id);
+  assert.equal(saveVehicleCard(db,holder,{sts_number:'123 45'},'test').status,409);
+  assert.ok(checkTruck(db,'P664KP 58'));
+  assert.ok(checkTruck(db,'AK 6248 58'));
+  assert.ok(resolveTrailer(db,'Р664КР58').error);
+  assert.equal(mileageReport(db,'2026-11-01','2026-12-01',id).perVehicle.length,0);
+  assert.equal(mileageReport(db,'2026-12-01','2026-12-17',id).perVehicle[0].details.length,1);
+  db.prepare("INSERT INTO vehicle_trackers(vehicle_id,imei) VALUES(?,'test')").run(id);
+  assert.throws(()=>correct6248(db,audit),/vehicle_trackers/);
+  db.exec("DELETE FROM app_meta WHERE key='correct_6248_20261216'");
+  db.prepare('DELETE FROM vehicle_trackers WHERE vehicle_id=?').run(id);
+  assert.deepEqual(inspectVehicle(db,id).blockers,[]);
+  assert.throws(()=>correct6248(db,()=>{throw Error('audit failed')}),/audit failed/);
+  assert.equal(inspectVehicle(db,id).card.sts_number,'12345');
+  db.exec("DELETE FROM app_meta WHERE key='correct_6248_20261216'");
+  correct6248(db,audit);
+  correct6248(db,audit);
+  assert.equal(db.prepare('SELECT count(*) n FROM annulled_vehicles').get().n,1);
+  assert.equal(JSON.parse(db.prepare('SELECT snapshot FROM annulled_vehicles').get().snapshot).card.sts_number,'12345');
+  assert.equal(inspectVehicle(db,holder).vehicle.trailer_plate,'АК 6248 58');
+  const source='АК6248 58',target='АК 6248 58',reason='Сверены документы';
+  assert.throws(()=>mergeTrailers(db,{source:target,target:source,reason},null,'',audit),/vehicles/);
+  mergeTrailers(db,{source,target,reason},null,'',audit);
+  assert.equal(resolveTrailer(db,'AK624858').plate,target);
+});

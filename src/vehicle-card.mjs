@@ -347,11 +347,19 @@ export function normalizeCardPatch(body = {}) {
   return { patch };
 }
 
+import { plateKey } from './fleet-registration.mjs';
 export function saveVehicleCard(db, vehicleId, body, userName, at = new Date().toISOString()) {
   if (!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(vehicleId)) return { ok: false, status: 404, error: 'Машина не найдена' };
   const { patch, error } = normalizeCardPatch(body);
   if (error) return { ok: false, status: 422, error };
   const before = db.prepare('SELECT * FROM vehicle_cards WHERE vehicle_id=?').get(vehicleId) || {};
+  for (const field of ['vin','sts_number']) {
+    const key = plateKey(patch[field]);
+    if (key && key !== plateKey(before[field]) &&
+        db.prepare('SELECT vin,sts_number FROM vehicle_cards WHERE vehicle_id<>?').all(vehicleId)
+          .some(row => plateKey(row[field]) === key))
+      return {ok:false,status:409,error:CARD_FIELDS[field][1]+' уже зарегистрирован у другого ТС'};
+  }
   db.prepare(`INSERT INTO vehicle_cards(vehicle_id) VALUES(?) ON CONFLICT(vehicle_id) DO NOTHING`).run(vehicleId);
   const keys = Object.keys(patch);
   db.prepare(`UPDATE vehicle_cards SET ${keys.map(key => `${key}=?`).join(',')}, updated_at=?, updated_by_name=?

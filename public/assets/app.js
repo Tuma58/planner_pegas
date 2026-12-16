@@ -1,3 +1,4 @@
+import { annulVehicle } from './fleet-registration.js';
 import { api, attachSearch, escapeHtml, formatDate, formatDateTime, formValues, logout, money, routeLabel, setTimeZone, setupTheme, timeZone, toLocalInput, toast, transitHours, wireSelectSearch, tripBusyUntilMs, tripBusyFromMs, captureViewScroll, restoreViewScroll, windowWarningModal, setMoneyHidden } from './api.js';
 import { renderGeoMap } from './map.js';
 import { renderMonitoring } from './monitoring.js';
@@ -1937,6 +1938,7 @@ function openVehicle(vehicle = null, after = null) {
   const statuses = [['work', 'В работе'], ['no_driver', 'Без водителя'], ['repair', 'В ремонте'], ['out', 'Выведен']];
   showModal(`<form id="vehicleForm"><h2>${vehicle ? 'Карточка ТС' : 'Новая сцепка'}</h2>
     <div class="fields">
+      ${vehicle ? '' : '<label class="field">Ввод в эксплуатацию<input type="date" name="inSince" required></label>'}
       <label class="field">Госномер<input name="plate" value="${escapeHtml(vehicle?.plate || '')}" required></label>
       <label class="field">Модель тягача<input name="model" value="${escapeHtml(vehicle?.model || '')}" placeholder="DAF FT XF 105 460"></label>
       <label class="field">Прицеп<input name="trailerPlate" value="${escapeHtml(vehicle?.trailer_plate || '')}"></label>
@@ -1948,7 +1950,25 @@ function openVehicle(vehicle = null, after = null) {
         `<option value="${id}" ${(vehicle?.status || 'work') === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
     </div>
     <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+      ${vehicle ? '<button type="button" class="button ghost" id="annulVehicle">' +
+        (state.data.user.canAnnulVehicle ? 'Аннулировать ошибочный ввод' : 'Запросить исправление') + '</button>' : ''}
       <button class="button">Сохранить</button></div></form>`);
+  if (vehicle) byId('annulVehicle').onclick = async () => {
+    try {
+      if (!state.data.user.canAnnulVehicle) {
+        const note = prompt('Опишите ошибку для Хелпдеска по ТС ' + vehicle.plate);
+        if (!note?.trim()) return;
+        await api('/api/helpdesk',{method:'POST',body:JSON.stringify({
+          place:'Состав ТС',problem:'Проверьте ввод ТС ' + vehicle.plate + ' — ' + note
+        })});
+        toast('Запрос зарегистрирован');
+      } else if (await annulVehicle(vehicle.id)) {
+        closeModal();
+        await reload();
+        toast('Ошибочный ввод аннулирован');
+      }
+    } catch (error) { toast(error.message,'error'); }
+  };
   byId('vehicleForm').onsubmit = async event => {
     event.preventDefault();
     try {

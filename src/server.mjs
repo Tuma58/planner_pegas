@@ -164,9 +164,14 @@ try {
   }
 } catch { /* нет прав/файла — появится при первой неудаче */ }
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
+import { correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
 });
+if (config.isProduction) {
+  try { correct6248(db,audit); }
+  catch (error) { console.error('Аннулирование 6248 остановлено:', error.message); }
+}
 if(process.env.ASSISTANT_INBOX_ENABLED==='true') openInternalReader(db,config.databasePath);
 if (config.embeddedSyncWorker) startIntegrationScheduler(db, config.appSecret);
 const loginAttempts = new Map();
@@ -266,6 +271,11 @@ async function readRaw(request, limit) {
   return Buffer.concat(chunks);
 }
 
+function canAnnulVehicle(user) {
+  return !Number(user.guest) && hasPermission(user,'fleet:write') &&
+    (rolesOf(user).includes('admin') || accessOf(db,user).sets.includes('drv_head'));
+}
+
 function publicUser(user) {
   const roles = rolesOf(user);
   return { telegramLinked: Boolean(user.telegram_chat_id), telegramMode: user.telegram_mode || 'critical',
@@ -287,6 +297,7 @@ function publicUser(user) {
     permissions: effectivePermissions(user),
     // Вкладка «Сотрудники»: право staff:write или логин из настройки
     // «полный доступ» (решение руководителя 07.10).
+    canAnnulVehicle: canAnnulVehicle(user),
     officeTimesheet: Boolean(sheetActor(user)),
     staffAccess: staffAccess(user, settingsObject(db)),
     expensesAccess: expensesAccess(user, settingsObject(db)),
@@ -1518,6 +1529,12 @@ function runPlannedTrailerMoves() {
       const plate = canonTrailerPlate(plan.trailer_plate);
       const holder = db.prepare(`SELECT id, plate FROM vehicles
           WHERE TRIM(COALESCE(trailer_plate,''))=?`).get(plate);
+      const collision = db.prepare('SELECT id,trailer_plate FROM vehicles WHERE id<>?').all(holder?.id || '')
+        .some(v => plateKey(v.trailer_plate) === plateKey(plate));
+      if (collision) {
+        db.prepare("UPDATE trailer_moves SET applied_at=CURRENT_TIMESTAMP,note=note||' [не применена: дубликат прицепа]' WHERE id=?").run(plan.id);
+        continue;
+      }
       const target = db.prepare('SELECT id, plate, trailer_plate FROM vehicles WHERE id=?')
         .get(plan.to_vehicle_id);
       if (!target) {
@@ -12930,8 +12947,8 @@ async function api(request, response, url) {
   function trailerConflict(trailerPlate, exceptVehicleId) {
     const plate = String(trailerPlate || '').trim();
     if (!plate || plate.toLowerCase() === 'без прицепа') return null;
-    return db.prepare(`SELECT plate FROM vehicles
-      WHERE TRIM(COALESCE(trailer_plate,''))=? AND id<>?`).get(plate, exceptVehicleId || '');
+    return db.prepare('SELECT plate,trailer_plate FROM vehicles WHERE id<>?').all(exceptVehicleId || '')
+      .find(row => plateKey(row.trailer_plate) === plateKey(plate));
   }
   // Выведенный из эксплуатации прицеп нельзя вписать в сцепку или
   // прицепить перецепкой — сначала «вернуть в работу» в справочнике.
@@ -12942,11 +12959,52 @@ async function api(request, response, url) {
       WHERE plate=? AND out_since IS NOT NULL`).get(plate)?.out_since || null;
   }
 
+  const annul = route(/^\/api\/vehicles\/([^/]+)\/annul$/, pathname);
+  if ((annul && ['GET','POST'].includes(request.method)) ||
+      (pathname === '/api/trailers/merge' && request.method === 'POST')) {
+    const user = requireUser(request,response);
+    if (!user) return;
+    if (!canAnnulVehicle(user) || (request.method === 'POST' && request.plannerAuth.kind !== 'session'))
+      return errorJson(response,403,'Требуется вход администратора или руководителя эксплуатации');
+    response.setHeader('Cache-Control','no-store');
+    try {
+      if (request.method === 'GET') {
+        if (!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(annul[0])) {
+          const archived = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='annulled_vehicles'").get()
+            && db.prepare(`SELECT reason,archived_at,json_extract(snapshot,'$.vehicle.plate') plate,
+              json_extract(snapshot,'$.created.full_name') author,json_extract(snapshot,'$.created.created_at') createdAt,
+              json_extract(snapshot,'$.card.sts_number') IS NOT NULL hasSts FROM annulled_vehicles WHERE id=?`).get(annul[0]);
+          if (archived) return json(response,200,{archived});
+          return errorJson(response,404,'ТС не найдено');
+        }
+        const {vehicle,blockers,created,fingerprint,card} = inspectVehicle(db,annul[0]);
+        return json(response,200,{plate:vehicle.plate,blockers,created,fingerprint,hasCard:Boolean(card)});
+      }
+      const body = await readJson(request);
+      if (annul) archiveVehicle(db,annul[0],body.reason,user,requestIp(request),audit,
+        snapshot => snapshot.fingerprint === body.fingerprint);
+      else mergeTrailers(db,body,user,requestIp(request),audit);
+      bootstrapCache.at = heavyCache.at = 0;
+      return json(response,200,{ok:true});
+    } catch (error) { return errorJson(response,409,error.message); }
+  }
+
   if (request.method === 'POST' && pathname === '/api/vehicles') {
     const user = requirePermission(request, response, 'fleet:write');
     if (!user) return;
     const body = await readJson(request);
     if (!body.plate || !body.typeId) return errorJson(response, 422, 'Номер и тип обязательны');
+    const date = body.inSince;
+    const today = new Date(Date.now()+10800000).toISOString().slice(0,10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+        new Date(date).toISOString().slice(0,10) !== date || date > today || (body.outSince && body.outSince < date))
+      return errorJson(response,422,'Укажите корректную дату ввода в эксплуатацию');
+    const invalid = checkTruck(db,body.plate);
+    if (invalid) return errorJson(response,409,invalid);
+    const resolved = resolveTrailer(db,body.trailerPlate);
+    if (resolved.error || plateKey(body.plate) === plateKey(resolved.plate))
+      return errorJson(response,409,resolved.error || 'Номера тягача и прицепа совпадают');
+    body.trailerPlate = resolved.plate;
     const conflict = trailerConflict(body.trailerPlate, null);
     if (conflict) return errorJson(response, 409,
       `Прицеп ${String(body.trailerPlate).trim()} уже закреплён за ${conflict.plate} — перецепите через «Ресурс → 🔗 Перецепка»`);
@@ -12959,11 +13017,11 @@ async function api(request, response, url) {
     const createTypeId = trailerDrivenTypeId(createTrailer, body.typeId);
     const createStatus = body.status || 'work';
     db.prepare(`INSERT INTO vehicles(id,plate,trailer_plate,type_id,driver_name,zone_id,status,out_since,
-      model) VALUES(?,?,?,?,?,?,?,?,?)`).run(
+      model,in_since) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
       id, body.plate.trim(), createTrailer, createTypeId, body.driverName || '',
       body.zoneId || null, createStatus,
       createStatus === 'out' ? String(body.outSince || new Date().toISOString()).slice(0, 10) : null,
-      String(body.model || '').trim() || null);
+      String(body.model || '').trim() || null,date);
     // Модель прицепа живёт на прицепе (как тип): запись в справочнике уже
     // создана trailerDrivenTypeId — дописываем модель.
     if (createTrailer && String(body.trailerModel || '').trim()) {
@@ -12981,7 +13039,15 @@ async function api(request, response, url) {
     const body = await readJson(request);
     const current = db.prepare('SELECT * FROM vehicles WHERE id=?').get(match[0]);
     if (!current) return errorJson(response, 404, 'ТС не найдено');
-    if (body.trailerPlate !== undefined) {
+    if (body.plate !== undefined && body.plate !== current.plate) {
+      const invalid = checkTruck(db,body.plate,current.id);
+      if (invalid) return errorJson(response,409,invalid);
+    }
+    if (body.trailerPlate !== undefined && body.trailerPlate !== current.trailer_plate) {
+      const resolved = resolveTrailer(db,body.trailerPlate);
+      if (resolved.error || plateKey(body.plate ?? current.plate) === plateKey(resolved.plate))
+        return errorJson(response,409,resolved.error || 'Номера тягача и прицепа совпадают');
+      body.trailerPlate = resolved.plate;
       const conflict = trailerConflict(body.trailerPlate, match[0]);
       if (conflict) return errorJson(response, 409,
         `Прицеп ${String(body.trailerPlate).trim()} уже закреплён за ${conflict.plate} — перецепите через «Ресурс → 🔗 Перецепка»`);
@@ -13760,10 +13826,14 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, 'fleet:write');
     if (!user) return;
     const body = await readJson(request);
-    const trailerPlate = String(body.trailerPlate || '').trim();
+    const {plate:trailerPlate,error:plateError} = resolveTrailer(db,body.trailerPlate);
+    if (plateError) return errorJson(response,409,plateError);
     if (!trailerPlate) return errorJson(response, 422, 'Укажите прицеп');
+
     const holder = db.prepare(`SELECT id, plate, trailer_plate FROM vehicles
       WHERE TRIM(COALESCE(trailer_plate,''))=?`).get(trailerPlate);
+    if (trailerConflict(trailerPlate,holder?.id))
+      return errorJson(response,409,'Проверьте дубликаты номера прицепа');
     const target = body.toVehicleId
       ? db.prepare('SELECT id, plate, trailer_plate FROM vehicles WHERE id=?').get(String(body.toVehicleId))
       : body.toVehiclePlate
@@ -17797,6 +17867,7 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, 'settings:write');
     if (!user) return;
     return json(response, 200, {
+      canAnnulVehicle: canAnnulVehicle(user),
       settings: settingsObject(db), reference: allReferenceData(),
       vehicles: listVehicles(), dispositions: listDispositions(),
       customers: db.prepare(`SELECT c.*,f.name from_name,t.name to_name FROM customers c

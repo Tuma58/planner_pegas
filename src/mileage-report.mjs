@@ -62,7 +62,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
   const from=midnight(fromDay),to=midnight(toDayExcl),days=(to-from)/DAY;
   if(!Number.isInteger(days)||days<=0) throw new RangeError('Неверный период пробега');
   const target=Number(settingsObject(db).calculation?.dailyKmTarget)||500;
-  const fleet=db.prepare(`SELECT id,plate,status FROM vehicles ${vehicleId===null?'':'WHERE id=?'} ORDER BY plate`)
+  const fleet=db.prepare(`SELECT * FROM vehicles ${vehicleId===null?'':'WHERE id=?'} ORDER BY plate`)
     .all(...(vehicleId===null?[]:[vehicleId]));
   const odo=db.prepare('SELECT day,odo_km FROM vehicle_odometers WHERE vehicle_id=? AND day BETWEEN ? AND ? ORDER BY day');
   const runs=db.prepare('SELECT day,km,can_km FROM vehicle_daily_runs WHERE vehicle_id=? AND day>=? AND day<?');
@@ -72,6 +72,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
   const daily=Array.from({length:days},(_,i)=>({day:shift(fromDay,i),km:0,loaded:0,coverage:{}}));
   const perVehicle=[],sources={};
   for(const v of fleet){
+    if (v.in_since >= toDayExcl) continue;
     const track=new Map(runs.all(v.id,left,right).map(r=>[r.day,r]));
     const route=byCar.get(v.id) || new Map();
     const readings=odo.all(v.id,left,right);
@@ -111,11 +112,11 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
       return {day,km,source,reason,distribution:o?.distribution,trips:t?.trips||[],warnings:t?.warnings||[]};
     });
     allocateLegs(expanded,active);
-    const details=expanded.filter(d=>d.day>=fromDay && d.day<toDayExcl);
+    const details=expanded.filter(d=>d.day>=fromDay && d.day<toDayExcl && (!v.in_since || d.day>=v.in_since));
     if(v.status==='out' && !details.some(d=>d.km!==null || d.trips.length)) continue;
     const coverage={};
-    details.forEach((d,i)=>{
-      const row=daily[i];
+    details.forEach(d=>{
+      const row=daily[(midnight(d.day)-from)/DAY];
       row.km+=d.km??0;row.loaded+=d.loaded;
       for(const k of ['feed','transfer','repair','unassigned','clippedLoaded','unconfirmedEmpty']) row[k]=(row[k]||0)+(d[k]??0);
       row.coverage[d.source]=(row.coverage[d.source]||0)+1;
@@ -126,7 +127,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     sources[source]=(sources[source]||0)+1;
     const rawKm=sum(details,'km'),rawLoaded=sum(details,'loaded');
     perVehicle.push({balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
-      empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/days),source,coverage,details});
+      empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/details.length),source,coverage,details});
   }
   const rawKm=sum(daily,'km'),rawLoaded=sum(daily,'loaded');
   let cumulative=0;
