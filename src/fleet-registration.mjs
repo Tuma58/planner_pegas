@@ -160,3 +160,49 @@ export function mergeTrailers(db,{source,target,reason},user,ip,audit) {
     throw error;
   }
 }
+
+// Разовая сверка 16.12.2026. Только утверждённые пары, без поиска других кандидатов.
+const approvedPairs = [
+  ['АН747958','АН7479 58','т934ав58','KRONE SD'],
+  ['АО3245 58','АО324558','т903ат58','KRONE SD'],
+  ['АО621558','АО6215 58','с249ор58','SCHMITZ SPR 24/L'],
+  ['АО041739','АО0417 39','с569ко58','SKO24'],
+  ['АО2910 58','АО291058','т945ат58','КРОНЕ']
+];
+
+export function reconcileTrailers(db,audit) {
+  const key = 'trailer_reconciliation_20261216';
+  const done = db.prepare('SELECT 1 FROM app_meta WHERE key=?');
+  if (done.get(key)) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (done.get(key)) return db.exec('COMMIT');
+    const cards = db.prepare('SELECT * FROM trailers').all();
+    const trucks = db.prepare('SELECT id,plate,trailer_plate FROM vehicles').all();
+    const history = db.prepare('SELECT * FROM trailer_moves').all();
+    const archive = [];
+    for (const [source,target,truck,model] of approvedPairs) {
+      const matches = plate => plateKey(plate) === plateKey(target);
+      const pair = cards.filter(c=>matches(c.plate));
+      const holders = trucks.filter(v=>matches(v.trailer_plate));
+      const moves = history.filter(m=>matches(m.trailer_plate));
+      const expected = target === 'АО291058' ? 1 : 0;
+      if (pair.length !== 2 || !pair.some(c=>c.model===model) ||
+          pair.some(c=>c.vin || c.sts_number || ![source,target].includes(c.plate)) ||
+          holders.length !== 1 || holders[0].plate !== truck || holders[0].trailer_plate !== target ||
+          moves.length !== expected || moves.some(m=>m.trailer_plate!==source || !m.applied_at ||
+            m.from_vehicle_id!==holders[0].id || !m.moved_at.startsWith('2026-10-03')))
+        throw Error('Изменились карточки, сцепка или история ' + target);
+      archive.push({source,target,pair,moves,holder:holders[0]});
+      if (db.prepare('UPDATE trailer_moves SET trailer_plate=? WHERE trailer_plate=?').run(target,source).changes !== expected)
+        throw Error('Неверное количество перецепок');
+      const reason = 'Инвентаризация: ' + source + ' → ' + target + '. Перенесено перецепок: ' + expected;
+      mergeTrailers(db,{source,target,reason},null,'inventory-20261216',audit);
+    }
+    db.prepare('INSERT INTO app_meta(key,value) VALUES(?,?)').run(key,JSON.stringify(archive));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
