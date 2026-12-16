@@ -165,6 +165,7 @@ try {
   }
 } catch { /* нет прав/файла — появится при первой неудаче */ }
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
+import { agentClient, loginWarning } from './login-policy.mjs';
 import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
@@ -8676,6 +8677,12 @@ async function api(request, response, url) {
   }
 
   if (request.method === 'POST' && pathname === '/api/auth/login') {
+    const family = agentClient(request.headers);
+    if (family) {
+      response.setHeader('Cache-Control','no-store');
+      audit(db,null,'agent_login_blocked','session',null,{family},requestIp(request));
+      return json(response,403,{code:'agent_login_blocked',error:loginWarning});
+    }
     const body = await readJson(request);
     const clientIp = requestIp(request);
     const attemptKey = `${clientIp}:${String(body.username || '').toLowerCase()}`;
@@ -18358,6 +18365,18 @@ function staticFile(request, response, url) {
   if (!fs.existsSync(resolved)) return errorJson(response, 404, 'Страница не найдена');
   const stat = fs.statSync(resolved);
   if (!stat.isFile()) return errorJson(response, 404, 'Страница не найдена');
+  if (resolved === path.join(config.publicPath,'login.html')) {
+    response.setHeader('Vary','User-Agent, Sec-CH-UA, Signature-Agent, X-Requested-With');
+    if (agentClient(request.headers)) {
+      response.writeHead(403, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});
+      return response.end(`<!doctype html><html lang="ru"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Вход ограничен · Планер</title><link rel="stylesheet" href="/assets/styles.css">
+        <main class="login-panel"><section class="login-card" role="alert">
+        <h2>Вход ограничен</h2><p>${loginWarning}</p>
+        <p>Откройте Планер в обычном браузере на вашем устройстве.</p></section></main></html>`);
+    }
+  }
   const html = path.extname(resolved) === '.html';
   // Версионированные URL уникальны для каждого деплоя — их можно кешировать намертво.
   // HTML и неверсионированные пути ревалидируются каждый раз (no-cache + ETag → 304).

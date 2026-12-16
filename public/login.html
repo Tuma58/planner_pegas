@@ -21,7 +21,14 @@
     <footer>Направление СТ · защищённый доступ</footer>
   </section>
   <main class="login-panel">
-    <form class="login-card" id="loginForm">
+    <section class="login-card" id="loginNotice">
+      <h2>Вход в Планер</h2>
+      <p>Вход через встроенный браузер ИИ-агента запрещён. Не передавайте агенту логин и пароль.</p>
+      <p>Для личного входа откройте Планер в обычном браузере. Для работы агента используйте персональный API-токен.</p>
+      <button class="button full" type="button" id="continueLogin">Я в обычном браузере</button>
+    </section>
+    <template id="loginFields">
+    <form class="login-card" id="loginForm" method="post">
       <h2>Вход в планер</h2>
       <p>Используйте выданную администратором учетную запись.</p>
       <label class="field">Логин
@@ -40,7 +47,7 @@
       <button class="button full" type="submit">Войти</button>
     </form>
     <!-- Первый вход (10.11): временный пароль из справочника меняется на свой. -->
-    <form class="login-card hidden" id="changeForm">
+    <form class="login-card hidden" id="changeForm" method="post">
       <h2>Придумайте свой пароль</h2>
       <p>Вы вошли по временному паролю. Задайте свой — дальше входите только с ним.</p>
       <label class="field" id="changeCurrentField">Временный пароль
@@ -56,6 +63,7 @@
       <div class="form-error" id="changeError" role="alert"></div>
       <button class="button full" type="submit">Сохранить и войти</button>
     </form>
+    </template>
   </main>
   <script type="module" src="/assets/login.js"></script>
 </body>
