@@ -4,7 +4,7 @@ import {mileageReport} from './mileage-report.mjs';
 import { randomUUID } from 'node:crypto';
 import { calcSettings, tripNet } from './money.mjs';
 import { scheduleAttendanceFor } from './schedule.mjs';
-import { settingsObject } from './db.mjs';
+import { audit, settingsObject } from './db.mjs';
 import { crewNorms, effectiveArrival, effectiveFinish, markOverlapCuts, tripFundBreakdown } from './crew-fund.mjs';
 import { directionGoals } from '../public/assets/goals-core.js';
 
@@ -175,6 +175,7 @@ export function importTripsFrom1C(db, rows, user) {
           insertVehicle.run(
             id, plate, requestedType || defaultType, String(row.driver || ''), '',
             from.id, `1c:vehicle:${plate.toLocaleLowerCase('ru-RU')}`);
+          audit(db,user,'create','vehicle',id,{plate,source:'1C'});
           vehicle = findVehicle.get(plate);
         }
         const startsAt = isoDate(row.depDate, 'depDate');

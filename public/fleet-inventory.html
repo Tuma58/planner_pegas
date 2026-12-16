@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Инвентаризация ТС · Планер</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <style>
+    body {height:auto;overflow:auto}
+    main {padding:clamp(12px,3vw,40px);max-width:1640px;margin:auto}
+    header,nav {display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+    h1 {margin:0 auto 0 0;font-size:24px}
+    input,select {padding:9px;min-width:170px}
+    #list {overflow:auto;max-height:68vh}
+    table {width:100%;border-collapse:collapse;font-size:14px}
+    th,td {padding:11px;text-align:left;vertical-align:top;border-bottom:1px solid #8794a544}
+    th {position:sticky;top:0;background:#23354b;color:white;white-space:nowrap}
+    td:first-child {white-space:nowrap;font-weight:600}
+    tr:hover {background:#8094b015}
+    td small {display:block;margin-top:5px}
+    #message {color:#b25632}
+    [hidden] {display:none!important}
+  </style>
+</head>
+<body>
+<main>
+<header><h1>Инвентаризация ТС</h1><a class="button ghost" href="/planner">В Планер</a></header>
+<nav>
+  <button class="button" id="inventory">Состав парка</button>
+  <button class="button ghost" id="journal">Журнал ввода и изменений</button>
+  <input type="search" id="search" placeholder="Номер, сотрудник, событие" aria-label="Поиск">
+  <select id="filter" aria-label="Проверка">
+    <option value="">Весь парк</option><option>Дубль</option><option>СТС</option><option>VIN</option>
+    <option>формат</option><option>1С</option><option>Pilot</option><option>ГИБДД</option>
+    <option>Нет водителя</option><option>Нет рейсов</option><option>Нет данных о движении</option>
+  </select>
+  <button id="refresh" class="button ghost">Обновить</button>
+</nav>
+<p id="summary" aria-live="polite"></p>
+<p id="message" role="alert"></p>
+<div id="list"><table><thead></thead><tbody></tbody></table></div>
+</main>
+<script type="module" src="/assets/fleet-inventory.js"></script>
+</body></html>

@@ -1,3 +1,4 @@
+import { normCdi } from './gibdd.mjs';
 import { createHash } from 'node:crypto';
 
 const letters = Object.fromEntries([...'ABEKMHOPCTYX'].map((c,i) => [c,'АВЕКМНОРСТУХ'[i]]));
@@ -58,11 +59,15 @@ export function inspectVehicle(db,id) {
   return {vehicle,card,blockers,created,fingerprint};
 }
 
-export function archiveVehicle(db,id,reason,user,ip,audit,check) {
+export function archiveVehicle(db,id,reason,user,ip,audit,check,history=null) {
   if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw Error('Укажите причину до 500 символов');
-  db.exec('BEGIN IMMEDIATE');
+  db.exec('SAVEPOINT fleet_action');
   try {
     const snapshot = inspectVehicle(db,id);
+    if (history) {
+      snapshot.history = history;
+      snapshot.blockers = snapshot.blockers.filter(item=>item !== 'joint_signals ('+history.signals.length+')');
+    }
     if (snapshot.blockers.length) throw Error('Есть связи: '+snapshot.blockers.join(', '));
     if (!check(snapshot)) throw Error('Карточка изменилась. Повторите проверку');
     db.exec(`CREATE TABLE IF NOT EXISTS annulled_vehicles (
@@ -72,9 +77,9 @@ export function archiveVehicle(db,id,reason,user,ip,audit,check) {
     db.prepare('DELETE FROM vehicle_cards WHERE vehicle_id=?').run(id);
     if (db.prepare('DELETE FROM vehicles WHERE id=?').run(id).changes !== 1) throw Error('Ошибка аннулирования');
     audit(db,user,'annul','vehicle',id,{reason,plate:snapshot.vehicle.plate},ip);
-    db.exec('COMMIT');
+    db.exec('RELEASE fleet_action');
   } catch (error) {
-    db.exec('ROLLBACK');
+    db.exec('ROLLBACK TO fleet_action; RELEASE fleet_action');
     throw error;
   }
 }
@@ -82,29 +87,61 @@ export function archiveVehicle(db,id,reason,user,ip,audit,check) {
 // Согласованное исправление ошибочной регистрации 16.12.2026.
 export function correct6248(db,audit) {
   const id = '2cdd5b6f-87bc-4a1d-be75-5ec22746f01e';
-  const key = 'correct_6248_20261216';
-  if (!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(id) ||
-      db.prepare('SELECT 1 FROM app_meta WHERE key=?').get(key)) return;
-  db.prepare('INSERT INTO app_meta(key,value) VALUES(?,CURRENT_TIMESTAMP)').run(key);
-  archiveVehicle(db,id,'Прицеп АК 6248 58 ошибочно зарегистрирован тягачом',null,'migration-6248',audit,
-    ({vehicle,card,created}) => vehicle.plate === 'ак6248 58' && vehicle.status === 'work' &&
-      vehicle.updated_at === '2026-12-16 06:24:47' && created?.created_at.startsWith('2026-12-16') &&
-      card?.updated_by_name === 'OnlineГИБДД' && card.sts_number && !card.vin &&
-      !db.prepare('SELECT 1 FROM vehicle_cards WHERE vehicle_id<>? AND sts_number=?').get(id,card.sts_number) &&
-      db.prepare("SELECT 1 FROM vehicles WHERE id=? AND plate=? AND trailer_plate=?")
-        .get('8c6d780f-889b-46af-bcb9-d8e07e5dc36f','р664кр58','АК 6248 58'));
+  if (!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(id)) return;
+  const source = 'АК6248 58';
+  const target = 'АК 6248 58';
+  const reason = 'Прицеп АК 6248 58 ошибочно зарегистрирован тягачом';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const {vehicle,card,created} = inspectVehicle(db,id);
+    const holder = db.prepare('SELECT * FROM vehicles WHERE id=?').get('8c6d780f-889b-46af-bcb9-d8e07e5dc36f');
+    if (vehicle.plate !== 'ак6248 58' || vehicle.status !== 'work' ||
+        vehicle.updated_at !== '2026-12-16 06:24:47' || !created?.created_at.startsWith('2026-12-16') ||
+        card?.updated_by_name !== 'OnlineГИБДД' || !card.sts_number || card.vin ||
+        holder?.plate !== 'р664кр58' || holder.trailer_plate !== target)
+      throw Error('Изменилась карточка или сцепка 6248');
+    const sts = normCdi(card.sts_number);
+    const other = db.prepare(`SELECT sts_number FROM vehicle_cards WHERE vehicle_id<>?
+      UNION ALL SELECT sts_number FROM trailers WHERE plate<>?`).all(id,target);
+    if (!sts || other.some(row=>normCdi(row.sts_number)===sts)) throw Error('Конфликт СТС');
+    const fines = db.prepare('SELECT * FROM gibdd_fines WHERE vehicle_id=?').all(id);
+    const total = fines.reduce((sum,row)=>sum+Math.round(row.amount*100),0);
+    if (fines.length !== 13 || total !== 975000 ||
+        fines.some(f=>f.status!=='payed' || normCdi(f.auto_cdi)!==sts || plateKey(f.plate)!==plateKey(target)))
+      throw Error('Проверьте состав постановлений 6248');
+    const signals = db.prepare('SELECT * FROM joint_signals WHERE vehicle_id=?').all(id);
+    if (signals.some(row=>row.joint_key!=='drv_log')) throw Error('Другие сигналы по 6248');
+    const main = db.prepare('SELECT * FROM trailers WHERE plate=?').get(target);
+    if (!main || main.out_since || (main.sts_number && normCdi(main.sts_number)!==sts))
+      throw Error('Проверьте оригинал прицепа');
+    const moves = db.prepare('SELECT * FROM trailer_moves WHERE trailer_plate=?').all(source);
+    if (moves.some(move=>!move.applied_at)) throw Error('Есть запланированная перецепка 6248');
+    db.prepare('UPDATE trailer_moves SET trailer_plate=? WHERE trailer_plate=?').run(target,source);
+    mergeTrailers(db,{source,target,reason},null,'migration-6248',audit);
+    db.prepare('UPDATE trailers SET sts_number=? WHERE plate=?').run(card.sts_number,target);
+    db.prepare('UPDATE gibdd_fines SET vehicle_id=NULL,trailer_plate=?,plate=? WHERE vehicle_id=?').run(target,target,id);
+    db.prepare(`UPDATE joint_signals SET closed_at=CURRENT_TIMESTAMP,close_reason=?
+      WHERE vehicle_id=? AND closed_at IS NULL`).run(reason,id);
+    // Сохраняем исходную связь закрытых сигналов в архиве вместе с карточкой.
+    archiveVehicle(db,id,reason,null,'migration-6248',audit,()=>true,{fines,signals,moves});
+    audit(db,null,'transfer_fines','trailer',target,{reason,count:fines.length,from:id},'migration-6248');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 // Объединяем только свободную копию без истории. Основной номер сохраняет все связи.
 export function mergeTrailers(db,{source,target,reason},user,ip,audit) {
   if (!source || source === target || plateKey(source) !== plateKey(target) ||
       typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw Error('Проверьте номера и основание');
-  db.exec('BEGIN IMMEDIATE');
+  db.exec('SAVEPOINT fleet_action');
   try {
     const find = db.prepare('SELECT * FROM trailers WHERE plate=?');
     const copy = find.get(source);
     const main = find.get(target);
-    if (!copy || !main || copy.note || copy.out_since || main.out_since ||
+    if (!copy || !main || copy.vin || copy.sts_number || copy.note || copy.out_since || main.out_since ||
         (copy.model && main.model && copy.model !== main.model) || copy.type_id !== main.type_id)
       throw Error('Проверьте модели, типы и статус прицепов');
     const tables = db.prepare(`SELECT DISTINCT m.name FROM sqlite_master m,pragma_table_info(m.name) c
@@ -117,9 +154,9 @@ export function mergeTrailers(db,{source,target,reason},user,ip,audit) {
       db.prepare('UPDATE trailers SET model=?,updated_at=CURRENT_TIMESTAMP WHERE plate=?').run(copy.model,target);
     db.prepare('DELETE FROM trailers WHERE plate=?').run(source);
     audit(db,user,'merge','trailer',target,{copy,main,reason},ip);
-    db.exec('COMMIT');
+    db.exec('RELEASE fleet_action');
   } catch (error) {
-    db.exec('ROLLBACK');
+    db.exec('ROLLBACK TO fleet_action; RELEASE fleet_action');
     throw error;
   }
 }

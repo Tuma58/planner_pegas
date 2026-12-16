@@ -1,3 +1,4 @@
+import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
 import {mileageReport} from './mileage-report.mjs';
 import {searchVisibleMessages} from './messenger.mjs';
 import {openInternalReader} from './assistant-internal.mjs';
@@ -6473,7 +6474,7 @@ function canOdometerKm(vehicleId) {
 // Тип сцепки при смене прицепа: известный прицеп диктует тип; новый или
 // бестиповый — учится от типа этой сцепки (первая сцепка заполняет
 // справочник, дальше прицеп главный). Возвращает итоговый type_id.
-function trailerDrivenTypeId(rawTrailerPlate, chosenTypeId, { explicit = false } = {}) {
+function trailerDrivenTypeId(rawTrailerPlate, chosenTypeId, { explicit = false, actor } = {}) {
   const canon = canonTrailerPlate(rawTrailerPlate);
   if (!canon) return chosenTypeId;
   const known = db.prepare('SELECT type_id FROM trailers WHERE plate=?').get(canon);
@@ -6493,6 +6494,7 @@ function trailerDrivenTypeId(rawTrailerPlate, chosenTypeId, { explicit = false }
     ON CONFLICT(plate) DO UPDATE SET
       type_id=COALESCE(trailers.type_id, excluded.type_id),
       updated_at=CURRENT_TIMESTAMP`).run(canon, chosenTypeId || null);
+  if (!known) audit(db,actor,'create','trailer',canon,{});
   return chosenTypeId;
 }
 
@@ -12959,6 +12961,15 @@ async function api(request, response, url) {
       WHERE plate=? AND out_since IS NOT NULL`).get(plate)?.out_since || null;
   }
 
+  if (request.method === 'GET' && ['/api/fleet-inventory','/api/fleet-journal'].includes(pathname)) {
+    const user = requireUser(request,response);
+    if (!user) return;
+    if (!canAnnulVehicle(user)) return errorJson(response,403,'Только для руководителя эксплуатации и администратора');
+    response.setHeader('Cache-Control','no-store');
+    const items = pathname === '/api/fleet-journal' ? fleetJournal(db) : fleetInventory(db,accessOf(db,user).money==='full');
+    return json(response,200,{items});
+  }
+
   const annul = route(/^\/api\/vehicles\/([^/]+)\/annul$/, pathname);
   if ((annul && ['GET','POST'].includes(request.method)) ||
       (pathname === '/api/trailers/merge' && request.method === 'POST')) {
@@ -13014,7 +13025,7 @@ async function api(request, response, url) {
     const id = randomUUID();
     // Тип кузова живёт на прицепе: известный прицеп диктует тип сцепки.
     const createTrailer = canonTrailerPlate(body.trailerPlate || '');
-    const createTypeId = trailerDrivenTypeId(createTrailer, body.typeId);
+    const createTypeId = trailerDrivenTypeId(createTrailer, body.typeId,{actor:user});
     const createStatus = body.status || 'work';
     db.prepare(`INSERT INTO vehicles(id,plate,trailer_plate,type_id,driver_name,zone_id,status,out_since,
       model,in_since) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
@@ -13029,6 +13040,7 @@ async function api(request, response, url) {
         .run(String(body.trailerModel).trim(), createTrailer);
     }
     audit(db, user, 'create', 'vehicle', id, body, requestIp(request));
+    audit(db,user,'commission','vehicle',id,{plate:body.plate,inSince:date},requestIp(request));
     return json(response, 201, { id });
   }
 
@@ -13062,7 +13074,7 @@ async function api(request, response, url) {
     // тип уважается только для нового/бестипового прицепа (и учит его).
     const patchTrailer = canonTrailerPlate(body.trailerPlate ?? current.trailer_plate);
     const patchTypeId = trailerDrivenTypeId(patchTrailer, body.typeId ?? current.type_id,
-      { explicit: body.typeId !== undefined && body.typeId !== current.type_id });
+      { actor:user, explicit: body.typeId !== undefined && body.typeId !== current.type_id });
     // Жизненный цикл: статус «Выведен» несёт дату вывода (можно задним
     // числом, по умолчанию сегодня); возврат в работу дату очищает.
     const patchStatus = body.status ?? current.status;
@@ -13107,7 +13119,10 @@ async function api(request, response, url) {
         }
       }
     }
-    audit(db, user, 'update', 'vehicle', match[0], body, requestIp(request));
+    const event = patchStatus===current.status ? 'update' : patchStatus==='out' ? 'withdraw'
+      : current.status==='out' ? 'restore' : 'update';
+    audit(db,user,event,'vehicle',match[0],{...body,previousPlate:current.plate,plate:body.plate ?? current.plate,
+      outSince:patchOutSince},requestIp(request));
     return json(response, 200, { ok: true });
   }
   // Запрос загрузки от ресурсника: адресное авто-сообщение продажам
@@ -13817,7 +13832,7 @@ async function api(request, response, url) {
         db.prepare(`UPDATE trailers SET out_since=NULL, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
           .run(plate);
       }
-      audit(db, user, 'update', 'trailer', plate, body, requestIp(request));
+      audit(db,user,body.outSince?'withdraw':'restore','trailer',plate,body,requestIp(request));
     }
     return json(response, 200, { ok: true });
   }

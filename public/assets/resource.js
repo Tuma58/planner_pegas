@@ -1397,6 +1397,7 @@ function renderScheduleNative(container, context) {
         <button class="button small ghost" id="resViewGantt"
           title="Классический гант ресурса: рейсы, диспозиции, сервисные инструменты (перегон, перецепка, явка, табель)">Гант</button>
       </span>
+      ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
       ${context.openDrivers ? `<button class="button ghost small" id="schedDrivers"
         title="Справочник водителей: добавить и уволить, отпуска и больничные, закрепление за сцепками">Водители</button>` : ''}
       <span class="hint schedhint">экипажи · план/факт · пересменки · сверхвахта к доплате — главный инструмент планирования людей</span>
@@ -1644,7 +1645,8 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
             title="Периодные закрепления водителей за ТС: подмены на межвахту, командировки">📌 На период</button>
           <button class="button small" id="resourceSchedulePage"
             title="График работы и закрепления — главный инструмент планирования людей: экипажи, план/факт, вахтовые режимы, сверхвахта к доплате; явка, табель и закрепления питаются отсюда">📋 График</button>
-          ${context.openFleet ? '<button class="button ghost small" id="resourceFleet" title="Весь парк: карточки, замена водителя и прицепа, планирование">Справочник ТС</button>' : ''}
+          ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
+      ${context.openFleet ? '<button class="button ghost small" id="resourceFleet" title="Весь парк: карточки, замена водителя и прицепа, планирование">Справочник ТС</button>' : ''}
           <button class="button small" id="resourceAdd">+ диспозиция</button>
         </span>
       </div>
