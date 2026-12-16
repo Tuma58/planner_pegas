@@ -57,7 +57,7 @@ const plateKey = value => toCyr(value).replace(/\s+/g, '').toLowerCase();
 // не перезаписывается — расхождение решает человек.
 export function importSts(db, serviceAutos) {
   const ourCdi = new Set(db.prepare(`SELECT sts_number FROM vehicle_cards
-    WHERE sts_number<>''`).all().map(row => normCdi(row.sts_number)));
+    WHERE sts_number<>'' UNION ALL SELECT sts_number FROM trailers WHERE sts_number<>''`).all().map(row => normCdi(row.sts_number)));
   const byPlate = new Map(db.prepare('SELECT id, plate FROM vehicles').all()
     .map(vehicle => [plateKey(vehicle.plate), vehicle.id]));
   const fill = db.prepare(`INSERT INTO vehicle_cards(vehicle_id, sts_number, updated_at, updated_by_name)
@@ -177,23 +177,28 @@ export function upsertGibddFines(db, rows) {
   const byCdi = new Map(db.prepare(`SELECT c.vehicle_id, c.sts_number, v.plate
       FROM vehicle_cards c JOIN vehicles v ON v.id=c.vehicle_id
       WHERE c.sts_number<>''`).all().map(row => [normCdi(row.sts_number), row]));
-  const get = db.prepare('SELECT bill_id, status, vehicle_id, driver_id, driver_name FROM gibdd_fines WHERE bill_id=?');
+  for (const trailer of db.prepare("SELECT plate,sts_number FROM trailers WHERE sts_number<>''").all()) {
+    const key = normCdi(trailer.sts_number);
+    byCdi.set(key,byCdi.has(key) ? null : {plate:trailer.plate,trailer:trailer.plate});
+  }
+  const get = db.prepare('SELECT bill_id, status, vehicle_id, trailer_plate, driver_id, driver_name FROM gibdd_fines WHERE bill_id=?');
   const insert = db.prepare(`INSERT INTO gibdd_fines(bill_id,gis_id,auto_cdi,vehicle_id,plate,
       driver_id,driver_name,status,in_processing,bill_date,pay_due,amount,discount_pct,
       discount_until,amount_discount,offense_on,offense_time,offense_at,location,
-      article_number,article,paid_seen_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+      article_number,article,paid_seen_at,trailer_plate)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   // Обновление дозаполняет машину и виновника: СТС и закрепления могли
   // появиться ПОЗЖЕ штрафа (урок первого прогона 09.11: 20 тыс. штрафов
   // приехали раньше импорта СТС и остались без машин).
   const update = db.prepare(`UPDATE gibdd_fines SET status=?, in_processing=?, amount=?,
       discount_pct=?, discount_until=?, amount_discount=?, pay_due=?,
-      vehicle_id=COALESCE(vehicle_id,?), plate=CASE WHEN plate='' THEN ? ELSE plate END,
+      vehicle_id=COALESCE(vehicle_id,?), trailer_plate=COALESCE(trailer_plate,?),
+      plate=CASE WHEN plate='' OR (trailer_plate IS NULL AND ? IS NOT NULL) THEN ? ELSE plate END,
       driver_id=COALESCE(driver_id,?), driver_name=CASE WHEN driver_name='' THEN ? ELSE driver_name END,
       paid_seen_at=CASE WHEN paid_seen_at IS NULL AND ?='payed' THEN CURRENT_TIMESTAMP ELSE paid_seen_at END,
       updated_at=CURRENT_TIMESTAMP
     WHERE bill_id=? AND (status<>? OR in_processing<>? OR amount<>? OR (driver_name='' AND ?<>'')
-      OR (vehicle_id IS NULL AND ? IS NOT NULL))`);
+      OR (vehicle_id IS NULL AND trailer_plate IS NULL AND ? IS NOT NULL))`);
   const stats = { added: 0, updated: 0, paidNew: 0, unknownCdi: new Set() };
   for (const row of rows) {
     const car = byCdi.get(row.auto_cdi);
@@ -205,19 +210,21 @@ export function upsertGibddFines(db, rows) {
         driver.driverId, driver.driverName, row.status, row.in_processing, row.bill_date,
         row.pay_due, row.amount, row.discount_pct, row.discount_until, row.amount_discount,
         row.offense_on, row.offense_time, row.offense_at, row.location,
-        row.article_number, row.article, row.status === 'payed' ? new Date().toISOString() : null);
+        row.article_number, row.article, row.status === 'payed' ? new Date().toISOString() : null,car?.trailer || null);
       stats.added += 1;
       if (row.status === 'payed') stats.paidNew += 1;
     } else {
-      const vehicleId = existing.vehicle_id || car?.vehicle_id || null;
+      const unassigned = !existing.vehicle_id && !existing.trailer_plate;
+      const vehicleId = existing.vehicle_id || (unassigned ? car?.vehicle_id : null) || null;
+      const trailer = existing.trailer_plate || (unassigned ? car?.trailer : null) || null;
       const driver = existing.driver_name ? { driverId: existing.driver_id, driverName: existing.driver_name }
         : resolveFineDriver(db, vehicleId, row.offense_at);
       const result = update.run(row.status, row.in_processing, row.amount,
         row.discount_pct, row.discount_until, row.amount_discount, row.pay_due,
-        car?.vehicle_id || null, car?.plate || '',
+        vehicleId, trailer, trailer, trailer || car?.plate || '',
         driver.driverId, driver.driverName, row.status,
         row.bill_id, row.status, row.in_processing, row.amount, driver.driverName,
-        car?.vehicle_id || null);
+        vehicleId || trailer);
       if (result.changes) {
         stats.updated += 1;
         if (row.status === 'payed' && existing.status !== 'payed') stats.paidNew += 1;

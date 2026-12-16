@@ -356,7 +356,7 @@ export function saveVehicleCard(db, vehicleId, body, userName, at = new Date().t
   for (const field of ['vin','sts_number']) {
     const key = plateKey(patch[field]);
     if (key && key !== plateKey(before[field]) &&
-        db.prepare('SELECT vin,sts_number FROM vehicle_cards WHERE vehicle_id<>?').all(vehicleId)
+        db.prepare('SELECT vin,sts_number FROM vehicle_cards WHERE vehicle_id<>? UNION ALL SELECT vin,sts_number FROM trailers').all(vehicleId)
           .some(row => plateKey(row[field]) === key))
       return {ok:false,status:409,error:CARD_FIELDS[field][1]+' уже зарегистрирован у другого ТС'};
   }

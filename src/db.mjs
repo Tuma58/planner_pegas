@@ -1534,6 +1534,10 @@ function migrateColumns(db) {
   migrateSafety(db);
   migrateVehicleCards(db);
   migrateGibdd(db);
+  ensure('trailers','sts_number','TEXT');
+  ensure('trailers','vin','TEXT');
+  ensure('gibdd_fines','trailer_plate','TEXT REFERENCES trailers(plate) CHECK(trailer_plate IS NULL OR vehicle_id IS NULL)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_fines_trailer ON gibdd_fines(trailer_plate)');
   migrateCrm(db);
   seedTurnoverSettings(db);
   migrateTurnover(db);

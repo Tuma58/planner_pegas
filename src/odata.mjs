@@ -1,3 +1,4 @@
+import { audit } from './db.mjs';
 import { checkTruck, plateKey, resolveTrailer } from './fleet-registration.mjs';
 import { randomUUID } from 'node:crypto';
 import { decryptSecret } from './security.mjs';
@@ -100,11 +101,13 @@ export function upsertPulled(db, entity, record) {
         updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
         record.plate, record.driverName || '', trailer.plate, record.externalId, existing.id);
     } else {
+      const vehicleId = randomUUID();
       db.prepare(`INSERT INTO vehicles(
         id,plate,type_id,driver_name,trailer_plate,zone_id,external_id,updated_at)
         VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`).run(
-        randomUUID(), record.plate, defaultType.id, record.driverName || '',
+        vehicleId, record.plate, defaultType.id, record.driverName || '',
         trailer.plate, defaultZone.id, record.externalId);
+      audit(db,null,'create','vehicle',vehicleId,{plate:record.plate,source:'1C'});
     }
     return 1;
   }

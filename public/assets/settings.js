@@ -285,6 +285,7 @@ function renderFleet() {
   const vehicles = state.admin.vehicles;
   content.innerHTML = biPage(biHead('Состав транспортных средств',
     'Сцепки, водители, текущая зона и доступность.',
+    (state.admin.canAnnulVehicle ? '<a class="button ghost" href="/fleet-inventory.html">Инвентаризация ТС</a> ' : '') +
     '<button class="button" id="newVehicle">+ Добавить ТС</button>'), [
     biSec('Сцепки', `<div class="table-wrap bi-scroll"><table class="bi-table"><thead><tr><th>Тягач</th><th>Прицеп</th><th>Тип</th><th>Водитель</th><th>Зона</th><th>Статус</th><th></th></tr></thead>
       <tbody>${vehicles.map(vehicle => `<tr><td class="mono"><strong>${escapeHtml(vehicle.plate)}</strong></td>
