@@ -1656,30 +1656,43 @@ try {
 }
 
 async function renderDevices() {
-  const {devices,sessions,tokens,events}=await api('/api/admin/devices');
+  const {devices,sessions,tokens,events,keys=[],readonly=false}=await api('/api/admin/devices');
   if (state.section!=='devices') return;
   const esc=v=>escapeHtml(String(v??''));
   const time=v=>new Date(v.replace(' ','T')+'Z').toLocaleString('ru-RU',{timeZone:'Europe/Moscow'});
   const kinds={personal:'Персональное',shared:'Сменное',mobile:'Мобильное'};
   const statuses={observed:'Новый профиль',confirmed:'Подтверждён',revoked:'Доверие отозвано'};
-  const actions={device_seen:'Подключение профиля',device_confirm:'Подтверждение',device_logout:'Завершение сессий',
+  const actions={key_pending:'Заявка на ключ',key_approve:'Подтверждение ключа',key_revoke:'Отзыв ключа',device_seen:'Подключение профиля',device_confirm:'Подтверждение',device_logout:'Завершение сессий',
     device_revoke:'Отзыв доверия',agent_login_blocked:'Запрет входа ИИ',agent_access_denied:'Отказ по токену',
     login:'Вход',login_failed:'Неудачный вход',logout:'Выход','agent-pat-create':'Выпуск токена',
     'agent-pat-revoke':'Отзыв токена','agent-pat-revoke-admin':'Отзыв токена администратором'};
   const names=new Map(devices.map(d=>[d.id,d.label||d.id.slice(0,8)]));
   const table=(headers,rows)=>`<div class="table-wrap bi-scroll"><table class="bi-table"><thead><tr>
     ${headers.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  for (const k of keys) names.set(k.id,k.label||k.fingerprint.slice(0,12));
+  const keyRows=keys.map((k,i)=>{
+    const expired=k.expires<=Date.now();
+    const status=k.status==='revoked'?'Отозван':expired?'Срок истёк':k.status==='trusted'?'Подтверждён':'Ожидает';
+    const button=(action,text)=>`<button class="button small ghost" data-key-index="${i}" data-op="${action}">${text}</button>`;
+    return `<tr><td>${esc(k.label||'Новое устройство')}<br>${time(k.created_at)}</td>
+      <td><code>${esc(k.fingerprint.match(/.{1,16}/g).join(' '))}</code></td><td>${status}<br>до ${time(new Date(k.expires).toISOString().slice(0,19))}</td>
+      <td>${esc(k.reviewer||'—')}<br>${k.reviewed_at?time(k.reviewed_at):''}</td><td>${k.active}</td>
+      <td>${readonly||k.status==='revoked'?'—':(k.status==='pending'&&!expired?button('key_approve','Подтвердить'):'')+button('key_revoke','Отозвать')}</td></tr>`;
+  }).join('');
   const platforms=new Map();
   for(const d of devices) platforms.set(d.platform,(platforms.get(d.platform)||0)+1);
   content.innerHTML=biPage(biHead('Безопасность · Доверенные устройства',
-    'Режим наблюдения. Вход не требует подтверждения устройства. Время указано по Москве.',
+    'Браузеры работают в режиме наблюдения. Для пилотного приложения нужен подтверждённый ключ. Время указано по Москве.',
     '<button class="button ghost" id="refreshDevices">Обновить</button>'),[
-    biSec('Подключения',`<p>Профилей браузеров — <b>${devices.length}</b>. Связано с профилями <b>${sessions.linked} из ${sessions.total}</b> действующих сессий.
+    biSec('Подключения',`<p>Профилей браузеров — <b>${devices.length}</b>. Действующих сессий — <b>${sessions.total}</b>, из них с профилем браузера — ${sessions.linked}, с ключом приложения — ${sessions.desktop||0}.
       Активных токенов — <b>${tokens.total}</b>, использовалось — ${tokens.used}.</p>
       <p>${[...platforms].map(([k,n])=>esc(k)+' · '+n).join(' &nbsp; ')}</p>
       <p class="muted">Профиль определяется по cookie, система и браузер — по сведениям клиента. Это не аппаратная проверка.
       Один компьютер может иметь несколько профилей. После очистки cookie и нового входа появится новая запись.
       Сессии до внедрения появятся при обращении к API. Приложение водителя и сервисные интеграции учитываются отдельно от браузеров.</p>`),
+    biSec('Ключи приложения · Windows и macOS',`<p>Сверьте весь SHA-256 с отпечатком в окне приложения и реестром выдачи ИТ. Доверие к устройству сохраняет права учётной записи.
+      ${readonly?'Управление доступно администратору в обычном браузере.':''}</p>
+      <div id="keyRows">${keyRows?table(['Место и заявка','SHA-256 сертификата','Статус и срок','Проверил','Сессии','Действия'],keyRows):'Заявок пока нет.'}</div>`),
     biSec('Рабочие места',`<div class="fields"><label class="field">Поиск<input id="deviceSearch" placeholder="Сотрудник, название, ОС"></label>
       <label class="field">Статус<select id="deviceStatus"><option value="">Все</option>${Object.entries(statuses).map(([v,n])=>`<option value="${v}">${n}</option>`).join('')}</select></label></div>
       <div id="deviceRows"></div>`),
@@ -1691,7 +1704,7 @@ async function renderDevices() {
     const rows=devices.map((d,i)=>{
       const people=d.users.map(u=>[u.name||'Удалённая запись',u.dept].filter(Boolean).join(' · '));
       if ((status && d.status!==status) || ![...people,d.label,d.platform,d.browser,d.id].join(' ').toLowerCase().includes(term)) return '';
-      const button=(act,text)=>`<button class="button small ghost" data-device="${i}" data-action="${act}">${text}</button>`;
+      const button=(act,text)=>readonly?'':`<button class="button small ghost" data-device="${i}" data-action="${act}">${text}</button>`;
       return `<tr><td><strong>${esc(names.get(d.id))}</strong>${d.current?' · текущее':''}<br>${d.label?kinds[d.kind]:'Тип не задан'}</td>
         <td>${esc(d.platform)} · ${esc(d.browser)}</td><td>${people.map(esc).join('<br>')}</td>
         <td>${time(d.last_seen)}</td><td>${d.active}</td><td>${statuses[d.status]}</td><td>
@@ -1701,6 +1714,27 @@ async function renderDevices() {
     }).join('');
     byId('deviceRows').innerHTML=rows?table(['Рабочее место','Среда','Сотрудники','Активность','Сессии','Статус','Действия'],rows):'<p>Нет подходящих профилей.</p>';
   }
+  byId('keyRows').onclick=e=>{
+    const button=e.target.closest('[data-key-index]');
+    if (!button || readonly) return;
+    const k=keys[Number(button.dataset.keyIndex)], action=button.dataset.op, approve=action==='key_approve';
+    showModal(`<form id="keyReview"><h2>${esc(button.textContent)} ключ · ${esc(names.get(k.id))}</h2>
+      ${approve?`<label class="field">Рабочее место<input name="label" required maxlength="100"></label>
+      <label class="field">Последние 12 символов SHA-256 из приложения<input name="check" required pattern="[a-fA-F0-9]{12}" autocomplete="off"></label>`:
+      '<p>Завершатся все сессии приложения с этим ключом. Для повторного подключения потребуется новый ключ. Браузеры и токены сохранят доступ.</p>'}
+      <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+      <button class="button" type="submit">${esc(button.textContent)}</button></div></form>`);
+    byId('keyReview').onsubmit=async event=>{
+      event.preventDefault();
+      const f=event.currentTarget, submit=f.querySelector('[type=submit]');
+      submit.disabled=true;
+      try {
+        const result=await api('/api/admin/devices',{method:'POST',body:JSON.stringify({id:k.id,action,...Object.fromEntries(new FormData(f))})});
+        closeModal(); toast(approve?'Ключ подтверждён':'Завершено сессий: '+result.closed);
+        await render();
+      } catch(error) { submit.disabled=false; toast(error.message,'error'); }
+    };
+  };
   byId('deviceSearch').oninput=list;
   byId('deviceStatus').onchange=list;
   byId('refreshDevices').onclick=()=>render();
