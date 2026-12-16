@@ -1597,6 +1597,7 @@ async function render() {
     else if (state.section === 'fleet') renderFleet();
     else if (state.section === 'customers') renderCustomers();
     else if (state.section === 'users') await renderUsers();
+    else if (state.section === 'devices') await renderDevices();
     else if (state.section === 'network') renderNetwork();
     else if (state.section === 'notifications') await renderNotifications();
     else if (state.section === 'telephony') await renderTelephony();
@@ -1652,4 +1653,80 @@ try {
   }
 } catch (error) {
   if (!error.message.includes('Требуется вход')) toast(error.message, 'error');
+}
+
+async function renderDevices() {
+  const {devices,sessions,tokens,events}=await api('/api/admin/devices');
+  if (state.section!=='devices') return;
+  const esc=v=>escapeHtml(String(v??''));
+  const time=v=>new Date(v.replace(' ','T')+'Z').toLocaleString('ru-RU',{timeZone:'Europe/Moscow'});
+  const kinds={personal:'Персональное',shared:'Сменное',mobile:'Мобильное'};
+  const statuses={observed:'Новый профиль',confirmed:'Подтверждён',revoked:'Доверие отозвано'};
+  const actions={device_seen:'Подключение профиля',device_confirm:'Подтверждение',device_logout:'Завершение сессий',
+    device_revoke:'Отзыв доверия',agent_login_blocked:'Запрет входа ИИ',agent_access_denied:'Отказ по токену',
+    login:'Вход',login_failed:'Неудачный вход',logout:'Выход','agent-pat-create':'Выпуск токена',
+    'agent-pat-revoke':'Отзыв токена','agent-pat-revoke-admin':'Отзыв токена администратором'};
+  const names=new Map(devices.map(d=>[d.id,d.label||d.id.slice(0,8)]));
+  const table=(headers,rows)=>`<div class="table-wrap bi-scroll"><table class="bi-table"><thead><tr>
+    ${headers.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  const platforms=new Map();
+  for(const d of devices) platforms.set(d.platform,(platforms.get(d.platform)||0)+1);
+  content.innerHTML=biPage(biHead('Безопасность · Доверенные устройства',
+    'Режим наблюдения. Вход не требует подтверждения устройства. Время указано по Москве.',
+    '<button class="button ghost" id="refreshDevices">Обновить</button>'),[
+    biSec('Подключения',`<p>Профилей браузеров — <b>${devices.length}</b>. Связано с профилями <b>${sessions.linked} из ${sessions.total}</b> действующих сессий.
+      Активных токенов — <b>${tokens.total}</b>, использовалось — ${tokens.used}.</p>
+      <p>${[...platforms].map(([k,n])=>esc(k)+' · '+n).join(' &nbsp; ')}</p>
+      <p class="muted">Профиль определяется по cookie, система и браузер — по сведениям клиента. Это не аппаратная проверка.
+      Один компьютер может иметь несколько профилей. После очистки cookie и нового входа появится новая запись.
+      Сессии до внедрения появятся при обращении к API. Приложение водителя и сервисные интеграции учитываются отдельно от браузеров.</p>`),
+    biSec('Рабочие места',`<div class="fields"><label class="field">Поиск<input id="deviceSearch" placeholder="Сотрудник, название, ОС"></label>
+      <label class="field">Статус<select id="deviceStatus"><option value="">Все</option>${Object.entries(statuses).map(([v,n])=>`<option value="${v}">${n}</option>`).join('')}</select></label></div>
+      <div id="deviceRows"></div>`),
+    biSec('Журнал безопасности',table(['Время','Событие','Сотрудник','Профиль','IP'],events.map(e=>
+      `<tr><td>${time(e.created_at)}</td><td>${esc(actions[e.action]||e.action)}</td><td>${esc(e.name||'—')}</td>
+      <td>${esc(names.get(e.device)||'—')}</td><td>${esc(e.ip||'—')}</td></tr>`).join('')),{hint:'Последние 200 событий'})]);
+  function list() {
+    const term=byId('deviceSearch').value.trim().toLowerCase(), status=byId('deviceStatus').value;
+    const rows=devices.map((d,i)=>{
+      const people=d.users.map(u=>[u.name||'Удалённая запись',u.dept].filter(Boolean).join(' · '));
+      if ((status && d.status!==status) || ![...people,d.label,d.platform,d.browser,d.id].join(' ').toLowerCase().includes(term)) return '';
+      const button=(act,text)=>`<button class="button small ghost" data-device="${i}" data-action="${act}">${text}</button>`;
+      return `<tr><td><strong>${esc(names.get(d.id))}</strong>${d.current?' · текущее':''}<br>${d.label?kinds[d.kind]:'Тип не задан'}</td>
+        <td>${esc(d.platform)} · ${esc(d.browser)}</td><td>${people.map(esc).join('<br>')}</td>
+        <td>${time(d.last_seen)}</td><td>${d.active}</td><td>${statuses[d.status]}</td><td>
+        ${button('confirm',d.status==='confirmed'?'Изменить':'Подтвердить')}
+        ${!d.current && d.active?button('logout','Завершить сессии'):''}
+        ${!d.current && d.status!=='revoked'?button('revoke','Отозвать доверие'):''}</td></tr>`;
+    }).join('');
+    byId('deviceRows').innerHTML=rows?table(['Рабочее место','Среда','Сотрудники','Активность','Сессии','Статус','Действия'],rows):'<p>Нет подходящих профилей.</p>';
+  }
+  byId('deviceSearch').oninput=list;
+  byId('deviceStatus').onchange=list;
+  byId('refreshDevices').onclick=()=>render();
+  list();
+  byId('deviceRows').onclick=event=>{
+    const button=event.target.closest('[data-device]');
+    if (!button) return;
+    const d=devices[Number(button.dataset.device)], action=button.dataset.action;
+    const edit=action==='confirm';
+    showModal(`<form id="deviceForm"><h2>${esc(button.textContent)} · ${esc(names.get(d.id))}</h2>
+      <p>${esc(d.platform)} · ${esc(d.browser)} · ${esc(d.users.map(u=>u.name).join(', '))}</p>
+      ${edit?`<label class="field">Название рабочего места<input name="label" required maxlength="100" value="${esc(d.label).replaceAll('"','&quot;')}"  placeholder="Диспетчерская № 1"></label>
+        <label class="field">Тип<select name="kind">${Object.entries(kinds).map(([k,n])=>`<option value="${k}" ${k===d.kind?'selected':''}>${n}</option>`).join('')}</select></label>
+        <p>Подтверждение служит для учёта и не даёт дополнительных прав.</p>`:
+        `<p>Завершатся все сессии этого профиля для всех сотрудников. Токены останутся действующими. В режиме наблюдения повторный вход разрешён.</p>`}
+      <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+      <button class="button" type="submit">${edit?'Сохранить':esc(button.textContent)}</button></div></form>`);
+    byId('deviceForm').onsubmit=async e=>{
+      e.preventDefault();
+      const f=e.currentTarget, submit=f.querySelector('[type=submit]');
+      submit.disabled=true;
+      try {
+        const result=await api('/api/admin/devices',{method:'POST',body:JSON.stringify({id:d.id,action,...Object.fromEntries(new FormData(f))})});
+        closeModal(); toast(edit?'Сохранено':'Завершено сессий: '+result.closed);
+        await render();
+      } catch(error) { submit.disabled=false; toast(error.message,'error'); }
+    };
+  };
 }
