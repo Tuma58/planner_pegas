@@ -27,10 +27,10 @@ test('До чтения тела запроса: запрет, журнал бе
     import {Readable} from 'node:stream';
     import {EventEmitter} from 'node:events';
     import assert from 'node:assert/strict';
-    async function request(url,ua,body) {
+    async function request(url,ua,body,headers={}) {
       let read=false;
       const req=Object.assign(new Readable({read(){read=true;this.push(body);this.push(null);}}),
-        {method:body?'POST':'GET',url,headers:{host:'localhost','user-agent':ua,'content-type':'application/json'},
+        {method:body?'POST':'GET',url,headers:{host:'localhost','user-agent':ua,'content-type':'application/json',...headers},
          socket:{remoteAddress:'127.0.0.1'}});
       return new Promise(resolve=>{
         const res=Object.assign(new EventEmitter(),{
@@ -67,6 +67,50 @@ test('До чтения тела запроса: запрет, журнал бе
     const normal=await request('/api/auth/login','Chrome',body);
     assert.equal(normal.status,200);
     assert.ok(normal.headers['Set-Cookie']);
+    const root='/api/admin/devices';
+    const cookies=normal.headers['Set-Cookie'].map(v=>v.split(';')[0]);
+    assert.equal(cookies.length,2);
+    const admin={cookie:cookies.join('; ')};
+    const get=async (path,headers)=>request(path,'Chrome',undefined,headers);
+    const post=async(path,data,headers)=>request(path,'Chrome',JSON.stringify(data),headers);
+    const report=async()=>JSON.parse((await get(root,admin)).data);
+    const first=await report();
+    assert.equal(first.mode,'observe');
+    assert.equal(first.devices.length,1);
+    assert.ok(first.devices[0].current);
+    assert.equal(first.sessions.linked,1);
+    assert.equal((await post(root,{action:'revoke',id:first.devices[0].id},admin)).status,422);
+    const second=await request('/api/auth/login','Firefox',body);
+    const other=second.headers['Set-Cookie'].map(v=>v.split(';')[0]);
+    const secondClient={cookie:other.join('; ')};
+    const again=await request('/api/auth/login','Firefox',body,{cookie:other[1]});
+    assert.equal(again.headers['Set-Cookie'].length,1);
+    const id=(await report()).devices.find(d=>!d.current).id;
+    assert.equal((await post(root,{action:'confirm',kind:'shared',label:'Сменное',id},admin)).status,200);
+    assert.equal((await report()).devices.find(d=>d.id===id).active,2);
+    assert.equal(JSON.parse((await post(root,{action:'revoke',id},admin)).data).closed,2);
+    assert.equal((await get('/api/auth/me',secondClient)).status,401);
+    assert.equal((await get('/api/auth/me',admin)).status,200);
+    assert.equal((await request('/api/auth/login','Firefox',body,{cookie:other[1]})).status,200);
+    const token=JSON.parse((await post('/api/me/agent-tokens',{scopes:['agent:read']},admin)).data).token;
+    assert.ok(token);
+    const pat={authorization:'Bearer '+token};
+    assert.equal((await get('/api/agent/v1/whoami',pat)).status,200);
+    assert.equal((await get('/api/trailers-registry',pat)).status,200);
+    assert.equal((await get(root,pat)).status,403);
+    assert.equal((await get('/api/admin/agent-tokens',pat)).status,403);
+    assert.equal((await get(root,{...admin,authorization:'Bearer pln_invalid'})).status,401);
+    for(const path of ['/api/agent/v1/suggest/assign','/api/arm/tasks','/api/auth/logout','/api/me/agent-tokens',root]){
+      const denied=await post(path,{}, {...admin,...pat});
+      assert.equal(denied.status,403);
+      assert.equal(denied.read,false);
+    }
+    const last=await report();
+    assert.ok(last.events.some(e=>e.action==='device_revoke'));
+    assert.ok(last.events.some(e=>e.action==='agent_access_denied'));
+    assert.equal(last.devices.length,2);
+    assert.ok(!JSON.stringify(last).includes(token));
+    assert.ok(!JSON.stringify(last).includes('cookie_hash'));
     db.close();
     await closeServer();
     process.exit(0);

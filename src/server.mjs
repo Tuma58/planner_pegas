@@ -75,7 +75,7 @@ import { canLogin, createStaffUser, fireStaffUser, restoreStaffUser, setStaffShi
   staffList, staffShifts, staffUserCard, updateStaffUser } from './staff.mjs';
 import {
   createToken as createAgentToken, listAllTokens as listAllAgentTokens, listTokens as listAgentTokens,
-  resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
+  agentScopeFor, resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
 } from './agent-tokens.mjs';
 import {
   agentContext, agentGetOrder, agentGetTrip, agentGuides, agentListOrders, agentListTrips,
@@ -165,6 +165,7 @@ try {
   }
 } catch { /* нет прав/файла — появится при первой неудаче */ }
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
+import { observeBrowser, manageDevice, deviceReport } from './device-registry.mjs';
 import { agentClient, loginWarning } from './login-policy.mjs';
 import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
@@ -335,17 +336,27 @@ function currentUser(request) {
     request._plannerUser = pat.user;
     return pat.user;
   }
+  // Невалидный PAT не должен получить полномочия из cookie того же запроса.
+  if (/^Bearer\s+pln_/i.test(request.headers.authorization||'')) return (request._plannerUser=null);
   const token = parseCookies(request.headers.cookie).planner_session;
   if (!token) {
     request._plannerUser = null;
     return null;
   }
   const user = db.prepare(`
-    SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+    SELECT u.*,d.id AS browser_id,d.last_seen AS browser_seen
+    FROM sessions s JOIN users u ON u.id=s.user_id
+    LEFT JOIN browser_sessions bs ON bs.session_hash=s.token_hash
+    LEFT JOIN browser_devices d ON d.id=bs.device_id
     WHERE s.token_hash=? AND datetime(s.expires_at)>CURRENT_TIMESTAMP AND u.active=1
       AND NOT (COALESCE(u.guest,0)=1 AND u.guest_until IS NOT NULL AND u.guest_until < date('now'))`
   ).get(tokenHash(token)) || null;
-  if (user) request.plannerAuth = { kind: 'session', scopes: null };
+  if (user) {
+    request.plannerAuth = {kind:'session',scopes:null,deviceId:user.browser_id,
+      observe:!user.browser_id || Date.now()-Date.parse(user.browser_seen.replace(' ','T')+'Z')>=300000};
+    delete user.browser_id;
+    delete user.browser_seen;
+  }
   request._plannerUser = user;
   return user;
 }
@@ -374,7 +385,7 @@ function requireAgentApi(request, response, scope = 'agent:read') {
     errorJson(response, 429, 'Слишком много запросов агента — подождите минуту');
     logAgentApi(db, {
       tokenId: request.plannerAuth.tokenId, userId: user.id,
-      method: request.method, path: request.url || '', status: 429,
+      method: request.method, path: String(request.url||'').split('?')[0], status: 429,
       durationMs: Date.now() - started, ip: requestIp(request)
     });
     return null;
@@ -8641,6 +8652,7 @@ function assistantEvents(request, response, user) {
   if (!listeners) assistantListeners.set(user.id,listeners = new Set());
   listeners.add(response);
   const heartbeat = setInterval(() => {
+    delete request._plannerUser; // При повторной проверке учитываем отзыв сессии.
     if (currentUser(request)?.id !== user.id) response.end();
     else response.write(': heartbeat\n\n');
   },25000);
@@ -8649,6 +8661,16 @@ function assistantEvents(request, response, user) {
     listeners.delete(response);
     if (!listeners.size) assistantListeners.delete(user.id);
   });
+}
+
+function inventorySession(request,user,token) {
+  try {
+    return observeBrowser(db,request,tokenHash(token),user,audit,requestIp(request),config.secureCookies);
+  } catch {
+    // Наблюдение не должно прерывать работу смены.
+    console.error('Ошибка регистрации профиля браузера');
+    return {};
+  }
 }
 
 async function api(request, response, url) {
@@ -8663,6 +8685,11 @@ async function api(request, response, url) {
   if (pathname !== '/api/auth/login' && !pathname.startsWith('/api/driver-app/')) {
     const sessionUser = currentUser(request);
     if (sessionUser) {
+      if (request.plannerAuth.kind==='session' && request.plannerAuth.observe && request.method==='GET') {
+        const observed=inventorySession(request,sessionUser,parseCookies(request.headers.cookie).planner_session);
+        if (observed.issued) response.setHeader('Set-Cookie',observed.issued);
+        request.plannerAuth.deviceId=observed.id;
+      }
       const own = ['/api/auth/me', '/api/auth/logout', '/api/me/password'].includes(pathname);
       if (Number(sessionUser.must_change_password) && !own) {
         return json(response, 403, { error: 'Смените временный пароль', code: 'password_change' });
@@ -8751,8 +8778,9 @@ async function api(request, response, url) {
     audit(db, user, 'login', 'session', null,
       workPhoneApplied ? { workPhone: workPhoneApplied.phone, released: workPhoneApplied.released } : {},
       requestIp(request));
+    const device=inventorySession(request,user,token);
     return json(response, 200, { user: publicUser(user) }, {
-      'Set-Cookie': `planner_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}${config.secureCookies ? '; Secure' : ''}`
+      'Set-Cookie': [`planner_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}${config.secureCookies ? '; Secure' : ''}`,device.issued].filter(Boolean)
     });
   }
 
@@ -8833,6 +8861,21 @@ async function api(request, response, url) {
     db.prepare(`DELETE FROM sessions WHERE user_id=? AND token_hash<>?`).run(user.id, tokenHash(token || ''));
     audit(db, user, 'password-change', 'user', user.id, {}, requestIp(request));
     return json(response, 200, { ok: true });
+  }
+
+  if (pathname==='/api/admin/devices' && ['GET','POST'].includes(request.method)) {
+    const user=requirePermission(request,response,'users:write');
+    if (!user) return;
+    if (request.plannerAuth.kind!=='session' || !rolesOf(user).includes('admin') || Number(user.guest))
+      return errorJson(response,403,'Нужна сессия администратора');
+    const current=request.plannerAuth.deviceId;
+    if (request.method==='GET') return json(response,200,deviceReport(db,current));
+    if (!current) return errorJson(response,409,'Обновите реестр для сверки текущей сессии');
+    const body=await readJson(request);
+    if (!db.prepare('SELECT 1 FROM sessions WHERE token_hash=? AND datetime(expires_at)>CURRENT_TIMESTAMP')
+      .get(tokenHash(parseCookies(request.headers.cookie).planner_session))) return errorJson(response,401,'Сессия завершена');
+    const result=manageDevice(db,body,user,current,audit,requestIp(request));
+    return json(response,result.error?422:200,result);
   }
 
   // ── AI-агент: PAT (вариант A) ──
@@ -18440,6 +18483,16 @@ export const server = http.createServer(async (request, response) => {
   try {
     if (!networkAccessAllowed(request, url.pathname)) {
       return errorJson(response, 403, 'Подключение из вашей сети запрещено администратором');
+    }
+    if (/^Bearer\s+pln_/i.test(request.headers.authorization||'')) {
+      const user=currentUser(request);
+      if (!user || request.plannerAuth?.kind!=='pat') return errorJson(response,401,'Токен недействителен');
+      const scope=agentScopeFor(request.method,url.pathname);
+      if (!scope || !tokenHasScope(request.plannerAuth.scopes,scope) || settingsObject(db).agent?.enabled===false) {
+        audit(db,user,'agent_access_denied','user_api_token',request.plannerAuth.tokenId,
+          {method:request.method,scope},requestIp(request));
+        return json(response,403,{code:'agent_access_denied',error:'Действие недоступно по токену агента'});
+      }
     }
     if (url.pathname.startsWith('/api/')) await api(request, response, url);
     else if (url.pathname === '/ops-report') {
