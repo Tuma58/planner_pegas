@@ -1,3 +1,4 @@
+import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
 import {mileageReport} from './mileage-report.mjs';
 import {searchVisibleMessages} from './messenger.mjs';
@@ -3594,88 +3595,18 @@ function runGpsControlWatch() {
 setInterval(watchWrap('runGpsControlWatch', runGpsControlWatch), 3 * 60_000);
 setTimeout(runGpsControlWatch, 100_000);
 
-// ── Сборщик дневных пробегов (сырьё отчёта «Скорости парка») ──
-// Раз в час проверяет, собран ли вчерашний день; при пустой таблице
-// разово наполняет 14 дней истории. Один запрос trips на машину за весь
-// недостающий диапазон, сегменты раскладываются по дням начала.
+// По одному состоянию опроса на борт и закрытые сутки МСК.
+let collectingRuns=false;
 async function collectDailyRuns() {
+  if(collectingRuns || !monitoringConfig().login)return;
+  collectingRuns=true;
   try {
-    if (!monitoringConfig().login) return;
-    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-    const doneUntil = db.prepare(`SELECT value FROM app_meta WHERE key='daily_runs_done'`).get()?.value;
-    if (doneUntil >= yesterday) { await collectCanKm(); return; }
-    const have = db.prepare(`SELECT COUNT(*) n FROM vehicle_daily_runs`).get().n;
-    const fromDay = doneUntil
-      ? new Date(Date.parse(doneUntil) + 86_400_000).toISOString().slice(0, 10)
-      : new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
-    const ts = Math.floor(Date.parse(fromDay + 'T00:00:00Z') / 1000);
-    const te = Math.floor(Date.parse(yesterday + 'T23:59:59Z') / 1000);
-    const upsert = db.prepare(`INSERT INTO vehicle_daily_runs(vehicle_id,day,km,can_km,move_hours,max_speed)
-      VALUES(?,?,?,?,?,?)
-      ON CONFLICT(vehicle_id,day) DO UPDATE SET km=excluded.km, can_km=excluded.can_km,
-        move_hours=excluded.move_hours, max_speed=excluded.max_speed`);
-    for (const tracker of db.prepare(`SELECT vehicle_id, imei FROM vehicle_trackers`).all()) {
-      const answer = await pilotApi(`/api/v3/vehicles/trips?imei=${tracker.imei}&ts=${ts}&te=${te}`);
-      const byDay = new Map();
-      for (const segment of answer?.data || []) {
-        const day = new Date(segment.ts * 1000).toISOString().slice(0, 10);
-        const agg = byDay.get(day) || { km: 0, canKm: 0, h: 0, max: 0 };
-        agg.km += Number(segment.gps) || 0;
-        agg.canKm += Number(segment.can) || 0;
-        agg.h += (segment.te - segment.ts) / 3600;
-        agg.max = Math.max(agg.max, Number(segment.maxspeed) || 0);
-        byDay.set(day, agg);
-      }
-      for (const [day, agg] of byDay) {
-        upsert.run(tracker.vehicle_id, day, Math.round(agg.km * 10) / 10,
-          Math.round(agg.canKm * 10) / 10,
-          Math.round(agg.h * 100) / 100, agg.max);
-      }
-      await new Promise(resolve => setTimeout(resolve, 150)); // лимит Пилота 8 rps
-    }
-    db.prepare(`INSERT INTO app_meta(key,value) VALUES('daily_runs_done',?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(yesterday);
-    console.log(`collectDailyRuns: собрано ${fromDay}..${yesterday}${have ? '' : ' (первичное наполнение)'}`);
-    await collectCanKm();
-  } catch (error) { console.error('collectDailyRuns:', error.message); }
-}
-// CAN-пробег дня — из /odo-fuel (одометр на границах суток): в сводке
-// поездок Пилота поле can пусто по всему парку, а одометр CAN живой.
-// Один запрос на машину на день; валидация дельты 0..2000 км.
-async function collectCanKm() {
-  try {
-    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
-    const done = db.prepare(`SELECT value FROM app_meta WHERE key='can_runs_done'`).get()?.value;
-    // Дневные CAN-пробеги уже собраны — но честные пробеги РЕЙСОВ копятся
-    // весь день (рейсы закрываются постоянно): их сборщик не пропускаем.
-    if (done >= yesterday) { await collectTripGpsKm(); return; }
-    const fromDay = done
-      ? new Date(Date.parse(done) + 86_400_000).toISOString().slice(0, 10)
-      : new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
-    const update = db.prepare(`UPDATE vehicle_daily_runs SET can_km=? WHERE vehicle_id=? AND day=?`);
-    const trackers = db.prepare(`SELECT vehicle_id, imei FROM vehicle_trackers`).all();
-    for (let dayMs = Date.parse(fromDay); dayMs <= Date.parse(yesterday); dayMs += 86_400_000) {
-      const day = new Date(dayMs).toISOString().slice(0, 10);
-      const ts = Math.floor(dayMs / 1000);
-      const te = ts + 86_399;
-      for (const tracker of trackers) {
-        // Дёргаем только машины, у которых в этот день было движение.
-        const hasRun = db.prepare(`SELECT 1 FROM vehicle_daily_runs WHERE vehicle_id=? AND day=?`)
-          .get(tracker.vehicle_id, day);
-        if (!hasRun) continue;
-        const answer = await pilotApi(`/api/v3/vehicles/odo-fuel?imei=${tracker.imei}&ts=${ts}&te=${te}`);
-        const delta = Number(answer?.points?.stop_odo) - Number(answer?.points?.start_odo);
-        if (Number.isFinite(delta) && delta >= 0 && delta < 2000) {
-          update.run(Math.round(delta * 10) / 10, tracker.vehicle_id, day);
-        }
-        await new Promise(resolve => setTimeout(resolve, 140));
-      }
-    }
-    db.prepare(`INSERT INTO app_meta(key,value) VALUES('can_runs_done',?)
-      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(yesterday);
-    console.log(`collectCanKm: CAN-пробеги собраны ${fromDay}..${yesterday}`);
-  } catch (error) { console.error('collectCanKm:', error.message); }
-  await collectTripGpsKm();
+    try {
+      const result=await collectPilotDays(db,pilotApi);
+      console.log('Pilot · проверка суток',result);
+    } catch(error){console.error('collectDailyRuns:',error.message);}
+    await collectTripGpsKm();
+  } finally {collectingRuns=false;}
 }
 
 // Честный пробег РЕЙСА (финал разбора километражей 11.09): CAN-одометр за
@@ -3809,17 +3740,13 @@ setInterval(watchWrap('collectDailyRuns', collectDailyRuns), 3_600_000);
 // дни (включая бэкфилл истории до 35 суток назад) порциями, чтобы не
 // душить Пилот; отчёт пробегов читает только таблицу — формирование
 // мгновенное и стабильное.
-// «Спрошено — пусто»: борта без CAN-одометра (их ~57 из 126) отвечают
-// пустотой на каждый день бэкфилла и без кэша съедали бы весь бюджет
-// каждого прогона заново. Кэшируем только честный ответ API «данных
-// нет» (объект без stop_odo); сбой связи (null) не кэшируется и будет
-// переспрошен. Кэш живёт до рестарта процесса — после рестарта один
-// прогон уйдёт на повторную разведку, дальше снова быстро.
-const odoNoData = new Set();
+// Временное отсутствие ответа не запрещает повторный опрос после дозагрузки.
+const odoNoData = new Map();
 async function collectOdoSnapshots() {
   try {
-    const trackers = db.prepare(`SELECT vehicle_id, imei FROM vehicle_trackers
-      WHERE COALESCE(imei,'')<>''`).all();
+    const trackers=db.prepare('SELECT DISTINCT vehicle_id FROM pilot_bindings').all();
+    const owner=ownerQuery(db);
+    for(const [k,until] of odoNoData) if(until<=Date.now())odoNoData.delete(k);
     if (!trackers.length) return;
     const MSK = 3 * 3_600_000;
     const todayMsk = new Date(Math.floor((Date.now() + MSK) / 86_400_000) * 86_400_000 - MSK);
@@ -3833,24 +3760,28 @@ async function collectOdoSnapshots() {
       const day = new Date(atMs + MSK).toISOString().slice(0, 10);
       for (const tracker of trackers) {
         if (budget <= 0) break;
+        const params={vehicle:tracker.vehicle_id,day:new Date(atMs+MSK-86400000).toISOString().slice(0,10),
+          start:atMs/1000-86400,stop:atMs/1000};
+        const binding=owner.get(params);
+        if(!binding||!/^\d+$/.test(binding.imei))continue;
         if (odoNoData.has(`${tracker.vehicle_id}|${day}`)) continue;
         const have = db.prepare(`SELECT 1 FROM vehicle_odometers WHERE vehicle_id=? AND day=?`)
           .get(tracker.vehicle_id, day);
         if (have) continue;
         budget -= 1;
-        const te = Math.floor(atMs / 1000);
+        const te = Math.floor(atMs / 1000)-1;
         // Окно поиска — до НЕДЕЛИ назад: показание на полночь — это
         // последняя запись одометра ДО неё, и у машины, стоявшей сутки
         // и дольше (40 бортов с живым CAN молчали на суточном окне),
         // оно так же честно: без движения одометр не крутится.
-        const answer = await pilotApi(`/api/v3/vehicles/odo-fuel?imei=${tracker.imei}` +
-          `&ts=${te - 7 * 86_400}&te=${te}`);
+        const answer = await pilotApi(`/api/v3/vehicles/odo-fuel?imei=${binding.imei}` +
+          `&ts=${Math.max(te-7*86400,binding.since)}&te=${te}`);
         const odo = Number(answer?.points?.stop_odo);
-        if (Number.isFinite(odo) && odo > 0) {
+        if (Number.isFinite(odo) && odo > 0 && owner.get(params)?.id===binding.id) {
           insert.run(tracker.vehicle_id, day, Math.round(odo * 10) / 10);
           saved += 1;
         } else if (answer) {
-          odoNoData.add(`${tracker.vehicle_id}|${day}`);
+          odoNoData.set(`${tracker.vehicle_id}|${day}`,Date.now()+86400000);
         }
         await new Promise(resolve => setTimeout(resolve, 140));
       }
