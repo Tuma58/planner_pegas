@@ -89,3 +89,34 @@ export async function processAnalysis(query,read,now=new Date()) {
     (unavailable.length?'\nНе удалось прочитать: '+unavailable.join(', ')+'.':''),
     source:'Срез Планера на '+now.toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'};
 }
+
+// Детерминированная аналитика внутри Планера. Слагаемые в сумме дают изменение выручки.
+export function periodAnalysis(r,fmt){
+  const divide=(value,km)=>km>0?value/km:null;
+  const notes=[],p=r.prev;
+  if(r.missing||p.missing||r.estimated||p.estimated) notes.push(
+    `Покрытие · без данных ${r.missing} маш.-сут, оценка ${r.estimated}. В базе — ${p.missing} и ${p.estimated}. Сверить телематику до оценки ₽/км.`);
+  if(!r.km) notes.push('Нет положительного пробега для расчёта ₽/км.');
+  if(r.missingUnload) notes.push(`Диспетчеры · проверить ${r.missingUnload} завершённых рейсов без факта выгрузки. В выручку не вошли.`);
+  if(r.days!==p.days) notes.push(`Разная длина периодов · ${r.days} и ${p.days} сут. Сравнивайте темп в сутки.`);
+  if(r.km>0&&p.km>0){
+    const volume=(r.km-p.km)*p.revenuePerKm,rate=r.km*(r.revenuePerKm-p.revenuePerKm);
+    const signed=n=>(Math.round(n)>0?'+':'')+fmt(n,0);
+    notes.push(`Выручка ${signed(r.factNet-p.factNet)} ₽ к базе. Вклад пробега ${signed(volume)} ₽, изменения ставки ${signed(rate)} ₽ (${fmt(r.revenuePerKm-p.revenuePerKm)} ₽/км).`);
+    if(rate<0) notes.push('Логистика · сравнить долю гружёного пробега и тарифы по рейсам с базой.');
+  }
+  if(r.gap<0) notes.push(`До плана периода ${fmt(-r.gap,0)} ₽ (${fmt(divide(-r.gap,r.km))} ₽/км). Проверить объём подтверждённых выгрузок.`);
+  if(r.slow||r.latePick||r.lateUnload) notes.push(`Диспетчеры · разобрать нарушения по этапам. Погрузка ${r.latePick}, транзит ${r.slow}, выгрузка ${r.lateUnload}.`);
+  if(r.cost!=null && p.cost!=null && r.km>0 && p.km>0){
+    const changes=r.rows.filter(a=>a.section==='Статьи'&&a.rate>a.prevRate).sort((a,b)=>(b.rate-b.prevRate)-(a.rate-a.prevRate));
+    const top=changes[0];
+    if(top)notes.push('Финансы · проверить статью «'+top.name+'». Максимальный рост затрат на '+fmt(top.rate-top.prevRate)+' ₽/км.');
+  }
+  const losses=[['repair','ТОиР · проверить сроки выпуска из ремонта'],['idle','Логистика · проверить ожидание заданий'],['noDriver','Эксплуатация · проверить укомплектованность']];
+  const [key,label]=losses.sort((a,b)=>r.hours[b[0]]-r.hours[a[0]])[0];
+  if(r.hours[key]>0)notes.push(label+` (${fmt(r.hours[key]/24)} маш.-сут).`);
+  if(r.movementBalance.unassigned>0.5)notes.push('Эксплуатация · сверить движение без привязки с треками и перегонами.');
+  const checks=notes.map(text=>fact(text,true));
+  if(!checks.length) checks.push(fact('Нет достаточных данных для оценки изменения выручки.'));
+  return checks;
+}

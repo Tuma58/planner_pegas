@@ -21,7 +21,7 @@ import { ipInSubnets, normalizeAllowedSubnets } from './network-access.mjs';
 import { INLINE_TYPES, MAX_BOARD_MEDIA_BYTES, MAX_CHAT_MEDIA_BYTES, MAX_FILES_PER_ORDER, MAX_HELPDESK_MEDIA_BYTES, MAX_UPLOAD_BYTES, boardMediaMimeOf, boardMediaPath, chatMediaMimeOf, chatMediaPath, cleanFileName, helpdeskMediaMimeOf, helpdeskMediaPath, uploadMimeOf, uploadsPath } from './uploads.mjs';
 import { HELPDESK_PROMO_DEFAULT_UNTIL, HELPDESK_STATUSES, helpdeskPromoDue, helpdeskStatusMessage, renderHelpdeskPosterSvg, tzAccess, validateTicket } from './helpdesk.mjs';
 import { HINT_RULES, gateHintForCustomer, hintShownRecently, hintStats, recordHint, transitPhysicsHint } from './assistant.mjs';
-import { INCIDENT_KINDS, RETURN_STATUSES, incidentNotifyText, incidentsData, incidentsSummary, returnStatusChange, returnStuckDays, returnsStuck } from './incidents.mjs';
+import { INCIDENT_KINDS, RETURN_STATUSES, incidentNotifyText, incidentsData, returnStatusChange, returnStuckDays, returnsStuck } from './incidents.mjs';
 import { CFO_KEYS, expenseFingerprint, expensesAccess, expensesSummary, setExpensesAccess, validateExpense, fuelLitersOf } from './expenses.mjs';
 import { createPerfRegistry } from './perf.mjs';
 import { opsPeriodData, resourceDayData } from './resource-day.mjs';
@@ -66,7 +66,7 @@ import { ROLE_LABELS, effectivePermissions, hasPermission, permissionsForRoles, 
 import { collectDockPauses, dockGapDays, ringLoadData } from './rings.mjs';
 import { QUESTION_TOPICS, applyWorkPhone, checkQuestionSla, driverServiceStatus, identifyCaller,
   listDriverQuestions, phoneDigits, phonePretty, questionStats, workPhoneRequired } from './telephony.mjs';
-import { DONE_STATUSES, calcSettings, forecastMonth, planNetForPeriod, tripNet as tripNetCanon, vat7Customers } from './money.mjs';
+import { DONE_STATUSES, calcSettings, forecastMonth, tripNet as tripNetCanon, vat7Customers } from './money.mjs';
 import { createIssue, defaultBase, effReport, getIssue, listIssues, updateIssuePlan } from './efficiency.mjs';
 import { clientFleetData } from './client-fleet.mjs';
 import { crewNorms, effectiveArrival, effectiveFinish, intervalOverlapH, markOverlapCuts, tripFundBreakdown } from './crew-fund.mjs';
@@ -131,8 +131,9 @@ import {
   currentShift, shiftReport, deliveryPlan, seedDeliverySlots, myShiftStats, driverRatings
 } from './planner-service.mjs';
 import { applyScheduleSync, augmentScheduleFromPlanner, muteFiredInSchedule, projectPlanToTable, pushAbsenceToSchedule, pushAttendanceBatch, pushAttendanceToSchedule, runScheduleAutoFact, scheduleConflicts, scheduleHolderMap, syncAssignBridge, syncCardsFromSchedule, syncShiftBridge } from './schedule.mjs';
-import { dailyOpsTail, dailyOpsText, dailySeries, lateUnloadByDay, opsReportData, renderOpsReportHtml, repairCarsByDay } from './ops-report.mjs';
-import { renderBriefDeckPdf } from './brief-deck-pdf.mjs';
+import { dailyOpsTail, dailyOpsText, opsReportData, renderOpsReportHtml } from './ops-report.mjs';
+import { buildPeriod } from './period-summary.mjs';
+import { periodPdf, periodExcel } from './period-export.mjs';
 import { renderOpsReportPdf } from './ops-report-pdf.mjs';
 import { renderDriversReportPdf } from './drivers-report-pdf.mjs';
 // Местное время точек (этап 2 поясов, 07.11): один источник правды с
@@ -16376,197 +16377,27 @@ async function api(request, response, url) {
   function mileageData(fromDay, toDayExcl) {
     return mileageReport(db, fromDay, toDayExcl);
   }
-  // Расчёт «⚡ Сводки периода» — общий для JSON-роута и PDF-презентации
-  // (кнопка «📑 Презентация», 03.11). from/to валидирует вызывающий.
-  function briefReportData(from, to, baseKind = 'prev') {
-    const toExcl = addDayIso(to);
-    const days = Math.round((Date.parse(toExcl) - Date.parse(from)) / 86_400_000);
-
-      // Динамика (уточнение руководителя 26.10): те же фактовые метрики за
-      // ПРЕДЫДУЩИЙ период той же длины (встык перед «с») — фронт рисует
-      // дельты. Сбор метрик — общий замыканием.
-      const factMetrics = (mFrom, mToExcl) => {
-        const mSnap = reportSnapshot(db, mFrom, mToExcl);
-        const mDays = Math.round((Date.parse(mToExcl) - Date.parse(mFrom)) / 86_400_000);
-        const MSK2 = 3 * 3_600_000;
-        const today2 = new Date(Date.now() + MSK2).toISOString().slice(0, 10);
-        const mMileTo = mToExcl < today2 ? mToExcl : today2;
-        const mMile = mMileTo > mFrom ? mileageData(mFrom, mMileTo) : null;
-        const touchSum=mSnap.utilization.onlineByDay.reduce((a,b)=>a+b,0);
-        const mLate = db.prepare(`SELECT
-            SUM(CASE WHEN julianday(s.actual_arrival) - julianday(s.planned_arrival) > 1.0/24
-              THEN 1 ELSE 0 END) late, COUNT(*) facts
-          FROM trips t JOIN trip_stops s ON s.trip_id=t.id
-            AND s.seq=(SELECT MAX(seq) FROM trip_stops WHERE trip_id=t.id)
-          WHERE t.status IN ('unloaded','done','paid') AND s.kind='D'
-            AND s.actual_arrival IS NOT NULL AND s.planned_arrival IS NOT NULL
-            AND datetime(t.unloaded_at) >= datetime(?,'-3 hours')
-            AND datetime(t.unloaded_at) < datetime(?,'-3 hours')`).get(mFrom, mToExcl);
-        const h=mSnap.utilization.hours;
-        const mDowntime={repair:h.repair/24,no_driver:h.noDriver/24};
-        const mFact = Math.round(mSnap.netRevenue || 0);
-        return {
-          orders: mSnap.trips, factNet: mFact,
-          factPerDay: mDays ? Math.round(mFact / mDays) : 0,
-          avgCheck: mSnap.trips ? Math.round(mSnap.rawNetRevenue / mSnap.trips) : null,
-          onlineByDay:mSnap.utilization.onlineByDay, hourBasis:mSnap.utilization.hourBasis,
-          km: mMile ? mMile.totalKm : null, movementBalance:mMile?.balance,
-          loadedPct: mMile && mMile.totalKm ? Math.round(mMile.loadedKm / mMile.totalKm * 100) : null,
-          kmPerDayPerVehicle: mMile ? mMile.perDayPerVehicle : null,
-          lateUnload: mLate.late || 0, lateFacts: mLate.facts || 0,
-          onLineAvg: mDays ? Math.round(touchSum / mDays) : 0,
-          repairMd: mDowntime.repair || 0, noDriverMd: mDowntime.no_driver || 0
-        };
-      };
-      const cur = factMetrics(from, toExcl);
-      // База сравнения (переключатель, 26.10): 'prev' — предыдущий период
-      // той же длины встык; 'month' — тот же отрезок чисел прошлого месяца
-      // (как в выпусках эффективности).
-      const base = baseKind === 'month' ? 'month' : 'prev';
-      const monthBack = dayStr => {
-        const d = new Date(dayStr + 'T00:00:00Z');
-        return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, d.getUTCDate()))
-          .toISOString().slice(0, 10);
-      };
-      const prevFrom = base === 'month'
-        ? monthBack(from)
-        : new Date(Date.parse(from + 'T00:00:00Z') - days * 86_400_000).toISOString().slice(0, 10);
-      const prevToExcl = base === 'month' ? monthBack(toExcl) : from;
-      const prev = factMetrics(prevFrom, prevToExcl);
-      const fleet = db.prepare(`SELECT COUNT(*) n FROM vehicles WHERE status='work'`).get().n;
-      const planNet = planNetForPeriod(
-        db.prepare('SELECT period_start, target_net FROM revenue_plans').all(), from, toExcl);
-      const kmTarget = Number(settingsObject(db).calculation?.dailyKmTarget ?? 500) || 500;
-      // Прогнозные цифры (заказ руководителя 17.11): когда период касается
-      // текущего месяца — прогноз месяца тем же каноном, что дашборд
-      // (forecastMonth, плановые даты), план месяца и «нужно в день».
-      const forecastBlock = (() => {
-        const todayIso = new Date(Date.now() + 3 * 3_600_000).toISOString().slice(0, 10);
-        const curMonth = todayIso.slice(0, 7);
-        if (from.slice(0, 7) !== curMonth && to.slice(0, 7) !== curMonth) return null;
-        const fc = forecastMonth(db);
-        const confirmed=todayIso.endsWith('-01')?0:reportSnapshot(db,curMonth+'-01',todayIso).netRevenue;
-        const monthPlan = Number(db.prepare(
-          `SELECT target_net FROM revenue_plans WHERE substr(period_start,1,7)=?`)
-          .get(curMonth)?.target_net || 0);
-        const monthEnd = new Date(Date.UTC(Number(curMonth.slice(0, 4)),
-          Number(curMonth.slice(5, 7)), 1)).toISOString().slice(0, 10);
-        const daysLeft = Math.max(1, Math.round(
-          (Date.parse(monthEnd) - Date.parse(todayIso)) / 86_400_000));
-        return { month: curMonth, monthPlan: Math.round(monthPlan),
-          forecast: fc.forecast, plannedPast: fc.plannedPast, donePast: confirmed,
-          gap: monthPlan ? Math.round(fc.forecast - monthPlan) : null,
-          daysLeft,
-          needPerDay: monthPlan ? Math.max(0, Math.round((monthPlan - confirmed) / daysLeft)) : null };
-      })();
-      return {
-        forecast: forecastBlock,
-        from, to, days, fleet,
-        ...cur,
-        // Э3 внештаток (03.11): акты/возвраты периода + открытые возвраты.
-        incidents: incidentsSummary(db, from, toExcl),
-        // Ряды по дням для графиков печатной формы (03.11): выручка
-        // каноном, пробег из журнала одометров, на линии — касанием рейсов.
-        series: (() => {
-          const series = dailySeries(db, from, toExcl);
-          series.online = series.days.map((_,i)=>cur.onlineByDay[i]??0);
-          // Без водителя/пересменка среднесуточно — для каскада КВЛ/КИП
-          // по формулам «Рабочей среды СТ» (05.11) в PDF-колоде.
-          const noDrvDay = db.prepare(`SELECT COALESCE(SUM(julianday(MIN(ends_at, :b)) -
-              julianday(MAX(starts_at, :a))), 0) v
-            FROM vehicle_dispositions WHERE kind IN ('no_driver','shift')
-              AND starts_at < :b AND ends_at > :a`);
-          series.noDrv = series.days.map(day =>
-            +noDrvDay.get({ a: day, b: addDayIso(day) }).v.toFixed(1));
-          return series;
-        })(),
-        planNet: Math.round(planNet),
-        planPct: planNet > 0 ? Math.round(cur.factNet / planNet * 1000) / 10 : null,
-        planPerDay: planNet > 0 ? Math.round(planNet / days) : null,
-        kmTarget,
-        prev, prevFrom, base,
-        prevTo: new Date(Date.parse(prevToExcl + 'T00:00:00Z') - 86_400_000).toISOString().slice(0, 10)
-      };
-  }
-  // Затраты периода для сводки (Э4 плана затрат, 03.11): журнал по
-  // группам и топ статей. Едет в ответ ТОЛЬКО обладателю персонального
-  // доступа к затратам — остальные читатели сводки блока не видят.
-  const expensesBriefOf = (f, t) => {
-    const categories = expenseCategoriesOf();
-    const items = db.prepare(`SELECT category_id, amount, vat, vehicle_id, supplier
-      FROM expenses WHERE spent_on>=? AND spent_on<=?`).all(f, t);
-    const summary = expensesSummary(items,
-      Number(settingsObject(db).calculation?.vatRate ?? 0.22), categories);
-    return {
-      total: summary.total, totalNet: summary.totalNet, count: summary.count,
-      byKind: summary.byKind,
-      // Разбивка по ЦФО (блок 3 «Слияния», 07.11).
-      byCfo: summary.byCfo,
-      top: summary.byCategory.slice(0, 5).map(row => ({
-        name: categories.get(row.key)?.name || row.key, sum: row.sum, net: row.net })),
-      suppliers: summary.bySupplier.slice(0, 3)
-    };
-  };
-  if (request.method === 'GET' && pathname === '/api/brief-report') {
-    // «⚡ Сводка периода» (заказ руководителя 26.10): короткий отчёт для
-    // коротких совещаний; расчёт — в briefReportData (общий с PDF-колодой).
-    const user = requireReports(request, response);
-    if (!user) return;
-    const from = String(url.searchParams.get('from') || '').slice(0, 10);
-    const to = String(url.searchParams.get('to') || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
-      return errorJson(response, 422, 'Нужен период from/to («по» — включительно)');
-    }
-    const toExcl = addDayIso(to);
-    const days = Math.round((Date.parse(toExcl) - Date.parse(from)) / 86_400_000);
-    if (days > 92) return errorJson(response, 422, 'Период до 92 суток');
-    const payload = briefReportData(from, to,
-      url.searchParams.get('base') === 'month' ? 'month' : 'prev');
-    if (expensesAccess(user, settingsObject(db))) {
-      payload.expenses = expensesBriefOf(from, to);
-      payload.prevExpenses = expensesBriefOf(payload.prevFrom, payload.prevTo);
-    }
-    return json(response, 200, payload);
-  }
-  // 📑 Презентация сводки (заказ руководителя 03.11): восемь альбомных
-  // страниц PDF по образцу выпуска 27.10 — титул, ключевые цифры,
-  // КТГ/КВЛ/КИП, выручка и темп, на линии, пробег по неделям, опоздания,
-  // итог. База сравнения — те же числа прошлого месяца.
-  if (request.method === 'GET' && pathname === '/api/brief-deck.pdf') {
-    const user = requirePermission(request, response, 'reports:read');
-    if (!user) return;
-    const from = String(url.searchParams.get('from') || '').slice(0, 10);
-    const to = String(url.searchParams.get('to') || '').slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
-      return errorJson(response, 422, 'Нужен период from/to («по» — включительно)');
-    }
-    if (Math.round((Date.parse(addDayIso(to)) - Date.parse(from)) / 86_400_000) > 92) {
-      return errorJson(response, 422, 'Период до 92 суток');
-    }
-    const brief = briefReportData(from, to, 'month');
-    const prevSeries = dailySeries(db, brief.prevFrom, addDayIso(brief.prevTo));
-    const touchDay = db.prepare(`SELECT COUNT(DISTINCT vehicle_id) n FROM trips
-      WHERE status<>'rejected' AND datetime(starts_at) < datetime(?)
-        AND datetime(COALESCE(unloaded_at, ends_at)) > datetime(?)`);
-    const pdfBuffer = renderBriefDeckPdf({
-      brief,
-      extra: {
-        repairCur: repairCarsByDay(db, brief.series.days),
-        onlinePrev: prevSeries.days.map(day => touchDay.get(addDayIso(day), day).n),
-        lateCur: lateUnloadByDay(db, brief.series.days),
-        latePrev: lateUnloadByDay(db, prevSeries.days),
-        kmPrevJournal: prevSeries.km,
-        prevDays: prevSeries.days.length
-      },
-      generatedAt: new Date(Date.now() + 3 * 3_600_000).toISOString().slice(0, 10).split('-').reverse().join('.')
+  if (request.method==='GET' && ['/api/brief-report','/api/brief-deck.pdf','/api/brief-report.pdf','/api/brief-report.xlsx'].includes(pathname)) {
+    const deck=pathname==='/api/brief-deck.pdf';
+    const user=deck?requirePermission(request,response,'reports:read'):requireReports(request,response);
+    if(!user) return;
+    const params=url.searchParams;
+    const brief=buildPeriod(db,{from:params.get('from'),to:params.get('to'),
+      base:params.get('base')??(deck?'month':'prev'),calc:liveCalc(),
+      categories:expensesAccess(user,settingsObject(db))?expenseCategoriesOf():null});
+    response.setHeader('Cache-Control','private, no-store');
+    if(pathname==='/api/brief-report') return json(response,200,brief);
+    const excel=pathname.endsWith('.xlsx');
+    const data=excel?await periodExcel(brief):periodPdf(brief,deck);
+    const file=(deck?'Презентация':'Сводка')+'_'+brief.from+'_'+brief.to+(excel?'.xlsx':'.pdf');
+    audit(db,user,deck?'brief-deck':'brief-export','report',brief.from+'..'+brief.to,
+      {base:brief.base,format:excel?'xlsx':'pdf'},requestIp(request));
+    response.writeHead(200,{
+      'Content-Type':excel?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'application/pdf',
+      'Content-Length':data.length,
+      'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(file)
     });
-    audit(db, user, 'brief-deck', 'report', `${from}..${to}`, {}, requestIp(request));
-    response.writeHead(200, {
-      'Content-Type': 'application/pdf',
-      'Content-Length': pdfBuffer.length,
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`Сводка_периода_${from}_${to}.pdf`)}`
-    });
-    return response.end(pdfBuffer);
+    return response.end(data);
   }
   if (request.method === 'GET' && pathname === '/api/ops-report') {
     const user = requirePermission(request, response, 'reports:read');
