@@ -1,3 +1,4 @@
+import { projectTripFleet } from './fleet.mjs';
 // Agent API v1 — чтение (этап 2, 29.11.2026).
 // Узкий контракт /api/agent/v1/*: область/деньги как у cookie-сессии,
 // без записи. Rate limit + лёгкий журнал agent_api_log.
@@ -107,6 +108,10 @@ function moneyOf(db, user) {
   return accessOf(db, user).money;
 }
 
+function fleetTrips(db,rows,money) {
+  return stripTrips(projectTripFleet(db,rows),money);
+}
+
 function compactTrip(row) {
   return {
     id: row.id,
@@ -114,7 +119,7 @@ function compactTrip(row) {
     orderNo: row.order_no || null,
     status: row.status,
     plate: row.vehicle_plate || null,
-    trailerPlate: row.trailer_plate || null,
+    trailerPlate: row.trailer_plate || null, trailerHistoryKnown: row.trailerHistoryKnown,
     driverName: row.driver_name || null,
     vehicleType: row.vehicle_type || null,
     customerName: row.customer_name || null,
@@ -168,7 +173,7 @@ export function agentSearch(db, user, { q = '', limit } = {}) {
   const cap = Math.min(AGENT_SEARCH_MAX, pageLimit(limit, 20));
   const money = moneyOf(db, user);
 
-  const trips = stripTrips(db.prepare(`${TRIP_SELECT}
+  const trips = fleetTrips(db,db.prepare(`${TRIP_SELECT}
     WHERE t.status <> 'rejected'
       AND (v.plate LIKE ? COLLATE NOCASE
         OR IFNULL(v.trailer_plate,'') LIKE ? COLLATE NOCASE
@@ -248,7 +253,7 @@ export function agentListTrips(db, user, { status, q, limit, offset } = {}) {
   const st = String(status || '').trim();
   const query = String(q || '').trim().slice(0, 80);
   const like = query ? `%${query.replace(/[%_]/g, '')}%` : '';
-  const rows = stripTrips(db.prepare(`${TRIP_SELECT}
+  const rows = fleetTrips(db,db.prepare(`${TRIP_SELECT}
     WHERE (?='' OR t.status=?)
       AND (?='' OR v.plate LIKE ? COLLATE NOCASE
         OR IFNULL(t.customer_name,'') LIKE ? COLLATE NOCASE
@@ -268,7 +273,7 @@ export function agentGetTrip(db, user, tripId) {
   if (!canReadPlanner(user)) return { ok: false, status: 403, error: 'Нет права planner:read' };
   const row = db.prepare(`${TRIP_SELECT} WHERE t.id=?`).get(tripId);
   if (!row) return { ok: false, status: 404, error: 'Рейс не найден' };
-  const [item] = stripTrips([row], moneyOf(db, user)).map(compactTrip);
+  const [item] = fleetTrips(db,[row], moneyOf(db, user)).map(compactTrip);
   return { ok: true, data: item, meta: buildAgentMeta(db, user) };
 }
 

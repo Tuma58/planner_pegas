@@ -1398,6 +1398,7 @@ function renderScheduleNative(container, context) {
           title="Классический гант ресурса: рейсы, диспозиции, сервисные инструменты (перегон, перецепка, явка, табель)">Гант</button>
       </span>
       ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
+      ${context.openFleet ? '<button class="button ghost small" id="schedFleet">Справочник ТС</button>' : ''}
       ${context.openDrivers ? `<button class="button ghost small" id="schedDrivers"
         title="Справочник водителей: добавить и уволить, отпуска и больничные, закрепление за сцепками">Водители</button>` : ''}
       <span class="hint schedhint">экипажи · план/факт · пересменки · сверхвахта к доплате — главный инструмент планирования людей</span>
@@ -1410,6 +1411,7 @@ function renderScheduleNative(container, context) {
       state.resourceView = 'gantt';
       (context.rerenderMain || (() => renderResource(container, context)))();
     };
+    container.querySelector('#schedFleet')?.addEventListener('click',()=>context.openFleet());
     const driversButton = container.querySelector('#schedDrivers');
     if (driversButton) driversButton.onclick = () => context.openDrivers();
   }
@@ -1420,7 +1422,9 @@ function renderScheduleNative(container, context) {
       if (!document.body.contains(slot) || state.resourceView !== 'schedule') return;
       container.querySelector('#schedLoad')?.remove();
       if (keeper.parentElement !== slot) slot.appendChild(keeper);
+      const wasHidden=keeper.hidden;
       keeper.hidden = false;
+      if(wasHidden) window.dispatchEvent(new Event('pegas:fleet'));
     }).catch(error => {
       const note = container.querySelector('#schedLoad');
       if (note) note.textContent = `⚠ ${error.message} — обновите страницу или откройте /schedule`;
@@ -1867,6 +1871,8 @@ async function trailerMoveDialog(context) {
         <option value="">— выберите —</option>
         ${options.map(item => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join('')}
       </select></label>
+    ${pool.conflicts?.length ? `<details><summary>Нужна сверка · ${pool.conflicts.length}</summary>
+      ${pool.conflicts.map(c=>escapeHtml(c.tp+' · '+c.problem)).join('<br>')}</details>` : ''}
     <label class="field">Куда
       <select name="toVehicleId">
         <option value="">🅿 Отцепить (без тягача)</option>
@@ -1889,9 +1895,10 @@ async function trailerMoveDialog(context) {
     try {
       const result = await api('/api/trailer-move', { method: 'POST', body: JSON.stringify({
         trailerPlate: values.trailerPlate, toVehicleId: values.toVehicleId || null,
-        swap: Boolean(values.swap), note: values.note || ''
+        revision: pool.revision, swap: Boolean(values.swap), note: values.note || ''
       }) });
       context.closeModal();
+      window.dispatchEvent(new Event('pegas:fleet'));
       toast(`Перецеплено: ${result.moved}`);
       await context.onReload();
     } catch (error) { toast(error.message, 'error'); }

@@ -1,4 +1,4 @@
-import { annulVehicle } from './fleet-registration.js';
+import { editFleetVehicle } from './fleet-editor.js';
 import { api, attachSearch, escapeHtml, formatDate, formatDateTime, formValues, logout, money, routeLabel, setTimeZone, setupTheme, timeZone, toLocalInput, toast, transitHours, wireSelectSearch, tripBusyUntilMs, tripBusyFromMs, captureViewScroll, restoreViewScroll, windowWarningModal, setMoneyHidden } from './api.js';
 import { renderGeoMap } from './map.js';
 import { renderMonitoring } from './monitoring.js';
@@ -1945,57 +1945,17 @@ function openTrip(trip) {
 // Карточка ТС: правка существующей сцепки или создание новой (vehicle = null).
 // after — возврат в вызвавший экран (например, в справочник ТС) после сохранения.
 function openVehicle(vehicle = null, after = null) {
-  const types = state.data.reference.vehicleTypes.map(type =>
-    `<option value="${type.id}" ${type.id === vehicle?.type_id ? 'selected' : ''}>${escapeHtml(type.name)}</option>`).join('');
-  const statuses = [['work', 'В работе'], ['no_driver', 'Без водителя'], ['repair', 'В ремонте'], ['out', 'Выведен']];
-  showModal(`<form id="vehicleForm"><h2>${vehicle ? 'Карточка ТС' : 'Новая сцепка'}</h2>
-    <div class="fields">
-      ${vehicle ? '' : '<label class="field">Ввод в эксплуатацию<input type="date" name="inSince" required></label>'}
-      <label class="field">Госномер<input name="plate" value="${escapeHtml(vehicle?.plate || '')}" required></label>
-      <label class="field">Модель тягача<input name="model" value="${escapeHtml(vehicle?.model || '')}" placeholder="DAF FT XF 105 460"></label>
-      <label class="field">Прицеп<input name="trailerPlate" value="${escapeHtml(vehicle?.trailer_plate || '')}"></label>
-      <label class="field">Модель прицепа<input name="trailerModel" value="${escapeHtml(vehicle?.trailer_model || '')}" placeholder="SKO24"></label>
-      <label class="field">Тип<select name="typeId">${types}</select></label>
-      <label class="field">Водитель<input name="driverName" value="${escapeHtml(vehicle?.driver_name || '')}"></label>
-      <label class="field">Зона<select name="zoneId">${zoneOptions(vehicle?.zone_id)}</select></label>
-      <label class="field">Состояние<select name="status">${statuses.map(([id, label]) =>
-        `<option value="${id}" ${(vehicle?.status || 'work') === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-    </div>
-    <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
-      ${vehicle ? '<button type="button" class="button ghost" id="annulVehicle">' +
-        (state.data.user.canAnnulVehicle ? 'Аннулировать ошибочный ввод' : 'Запросить исправление') + '</button>' : ''}
-      <button class="button">Сохранить</button></div></form>`);
-  if (vehicle) byId('annulVehicle').onclick = async () => {
-    try {
-      if (!state.data.user.canAnnulVehicle) {
-        const note = prompt('Опишите ошибку для Хелпдеска по ТС ' + vehicle.plate);
-        if (!note?.trim()) return;
-        await api('/api/helpdesk',{method:'POST',body:JSON.stringify({
-          place:'Состав ТС',problem:'Проверьте ввод ТС ' + vehicle.plate + ' — ' + note
-        })});
-        toast('Запрос зарегистрирован');
-      } else if (await annulVehicle(vehicle.id)) {
-        closeModal();
-        await reload();
-        toast('Ошибочный ввод аннулирован');
-      }
-    } catch (error) { toast(error.message,'error'); }
-  };
-  byId('vehicleForm').onsubmit = async event => {
-    event.preventDefault();
-    try {
-      await api(vehicle ? `/api/vehicles/${vehicle.id}` : '/api/vehicles', {
-        method: vehicle ? 'PATCH' : 'POST',
-        body: JSON.stringify(formValues(event.currentTarget))
-      });
-      closeModal(); toast(vehicle ? 'Состав ТС обновлен' : 'Сцепка добавлена'); await reload();
-      if (after) after();
-    } catch (error) { toast(error.message, 'error'); }
-  };
+  editFleetVehicle(vehicle,{reference:state.data.reference,canAnnulVehicle:state.data.user.canAnnulVehicle,
+    showModal,closeModal,source:'resource',onSaved:async()=>{await reload();after?.();}});
 }
 
 // Быстрая замена одного поля сцепки (водитель, прицеп) из справочника ТС.
 function replaceVehicleField(vehicle, field, title, after) {
+  if (field==='trailerPlate') {
+    openVehicle(vehicle,after);
+    byId('vehicleForm').elements.trailerPlate.focus();
+    return;
+  }
   const current = field === 'driverName' ? vehicle.driver_name : vehicle.trailer_plate;
   showModal(`<form id="replaceForm"><h2>${title}</h2>
     <p class="muted"><span class="mono">${escapeHtml(vehicle.plate)}</span> · сейчас: ${escapeHtml(current || '—')}</p>
@@ -2416,7 +2376,7 @@ function openFleetDirectory() {
       <th>Тягач</th><th>Прицеп</th><th>Тип</th><th>Водитель</th><th>Зона</th><th>Состояние</th><th></th>
     </tr></thead><tbody>${filtered.map(vehicle => `<tr>
       <td class="mono"><strong>${escapeHtml(vehicle.plate)}</strong></td>
-      <td class="mono">${escapeHtml(vehicle.trailer_plate || '—')}</td>
+      <td class="mono">${escapeHtml(vehicle.trailer_plate || '—')}${vehicle.fleet_warning ? `<small class="badge bad">${escapeHtml(vehicle.fleet_warning)}</small>` : ''}</td>
       <td>${escapeHtml(vehicle.type_name || '—')}</td>
       <td>${escapeHtml(vehicle.driver_name || '—')}</td>
       <td>${escapeHtml(vehicle.zone_name || '—')}</td>
@@ -3284,6 +3244,16 @@ async function applyDeltaTick(info, tickStarted) {
     for (const [key, value] of Object.entries(small)) {
       if (key === 'trips' || key === 'orders') continue;
       state.data[key] = value;
+    }
+  }
+  if (small?.vehicles) {
+    const trucks=new Map(small.vehicles.map(v=>[v.id,v]));
+    for(const trip of state.data.trips){
+      const v=trucks.get(trip.vehicle_id);
+      if(v && ['plan','run'].includes(trip.status)){
+        trip.trailer_plate=v.trailer_plate;
+        trip.vehicle_type=v.type_name;
+      }
     }
   }
   const renderStarted = performance.now();

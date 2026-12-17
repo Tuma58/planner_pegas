@@ -1,3 +1,4 @@
+import { fleetTimeline, trailerAt } from './fleet.mjs';
 import { checkTruck, plateKey } from './fleet-registration.mjs';
 import {vehicleHours,ratios} from './report-hours.mjs';
 import {mileageReport} from './mileage-report.mjs';
@@ -1354,6 +1355,7 @@ export function demurrageCases(db, nowMs = Date.now()) {
       v.plate vehicle_plate,v.trailer_plate,v.driver_name
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
     WHERE t.status<>'rejected' AND t.ends_at>?`).all(since);
+  const couplings=fleetTimeline(db);
   // Батч вместо N+1 (04.11, находка Э0 «Скорости»): по запросу заказа и
   // точек на КАЖДЫЙ из ~2,5 тыс. рейсов окна этот расчёт держал event
   // loop ~1,5 с на каждой пересборке кэша — теперь три запроса на всех.
@@ -1391,7 +1393,7 @@ export function demurrageCases(db, nowMs = Date.now()) {
       customer,
       contractual: Boolean(contract),
       orderNo: String(trip.order_no || order?.order_no || ''),
-      vehiclePlate: trip.vehicle_plate, trailerPlate: trip.trailer_plate || '',
+      vehiclePlate: trip.vehicle_plate, trailerPlate: trailerAt(couplings,trip.vehicle_plate,new Date(arrivedMs).toISOString()) || '',
       driverName: trip.driver_name || '', point: point || '',
       planAt: new Date(Number.isFinite(planMs) ? planMs : arrivedMs).toISOString(),
       arrivedAt: new Date(arrivedMs).toISOString(),
