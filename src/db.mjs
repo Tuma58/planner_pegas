@@ -1,3 +1,4 @@
+import { migratePilotDays } from './pilot-days.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -599,6 +600,7 @@ function migrateColumns(db) {
   // Пробег с одометра CAN-шины (методика руководителя 08.09): точнее GPS;
   // GPS-км остаются в km — пригодятся для отклонений от маршрута.
   ensure('vehicle_daily_runs', 'can_km', 'REAL');
+  migratePilotDays(db);
   // Журнал показаний одометра (конструкция руководителя 20.10): снимок
   // CAN-одометра на 00:00 МСК каждого дня; отчёт пробегов за период —
   // РАЗНОСТЬ снимков на границах (стабильно и мгновенно, без живого

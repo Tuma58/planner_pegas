@@ -70,7 +70,7 @@ function measure(db,from,to,ctx,details) {
   const end=shift(to,1),days=length(from,to);
   const m=mileageReport(db,from,end);
   const daily=m.daily.map(d=>({date:d.day,km:d.km,loaded:d.loaded,net:0,orders:0,
-    missing:d.coverage['нет данных']||0,estimated:d.coverage['координаты']||0}));
+    missing:d.coverage['нет данных']||0,estimated:d.quality?.estimated?.days||0,quality:d.quality}));
   const stops=Map.groupBy(db.prepare(`SELECT s.trip_id,s.seq,s.kind,s.planned_arrival,s.actual_arrival,s.actual_departure
     FROM trips t JOIN trip_stops s ON t.id=s.trip_id WHERE t.status IN ('unloaded','done','paid')
     AND datetime(t.unloaded_at)>=datetime(?,'-3 hours') AND datetime(t.unloaded_at)<datetime(?,'-3 hours')
@@ -92,7 +92,12 @@ function measure(db,from,to,ctx,details) {
   const plan=daily.every(d=>ctx.plans.some(p=>p.period_start.slice(0,7)===d.date.slice(0,7)&&p.target_net>0))
     ?planNetForPeriod(ctx.plans,from,end):null;
   const coverage=daily.reduce((s,d)=>s+d.missing,0);
-  const metrics={days,orders:snap.trips,factNet:net,planNet:plan||null,planPct:plan?percent(net,plan):null,
+  const quality={};
+  for(const d of daily)for(const [kind,value] of Object.entries(d.quality||{})){
+    const bucket=quality[kind]??={km:0,days:0};
+    bucket.km+=value.km;bucket.days+=value.days;
+  }
+  const metrics={quality,days,orders:snap.trips,factNet:net,planNet:plan||null,planPct:plan?percent(net,plan):null,
     gap:plan?net-plan:null,planPerDay:plan?plan/days:null,factPerDay:net/days,
     avgCheck:divide(net,snap.trips),perTruckDay:divide(net,u.hourBasis.fund/24),
     fleet:u.vehicles,onLineAvg:u.onlineByDay.reduce((a,b)=>a+b,0)/days,
@@ -157,6 +162,9 @@ export function rowsFor(r) {
   }
   for(const [name,key] of [['Весь пробег','km'],['Гружёный','loaded'],['Порожний и остаток','empty'],['Подача','feed'],['Перегон','transfer'],['В ремонт','repair'],['Без привязки','unassigned']])
     add('Движение',name,x=>x[key]??x.movementBalance[key],'км',key==='km'||key==='unassigned');
+  for(const [key,name] of Object.entries({measured:'Одометр',recovered:'Восстановлено Pilot',legacy:'Прежний кэш',estimated:'Расчётная оценка'}))
+    add('Источники пробега',name,x=>x.quality?.[key]?.km??0,'км');
+  add('Источники пробега','Нет данных',x=>x.missing,'маш.-сут');
   add('Движение','Доля гружёного',x=>x.loadedPct,'%');
   add('Движение','На ТС в сутки',x=>x.kmPerDayPerVehicle,'км');
   add('Движение','Цель на ТС в сутки',x=>x.kmTarget,'км');
