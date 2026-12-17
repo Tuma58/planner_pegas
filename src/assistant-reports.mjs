@@ -56,6 +56,12 @@ export async function exportTaskReport(snapshot, format) {
     zip.file('[Content_Types].xml',types);
     return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
   }
+  return exportSheet('Задачи',[[snapshot.period],[snapshot.source],[snapshot.at],headings,...data]);
+}
+
+export async function exportSheet(title,values) {
+  const escape = value => String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
+    .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
   const zip = new Zip();
   const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
   const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -64,10 +70,10 @@ export async function exportTaskReport(snapshot, format) {
   zip.file('_rels/.rels',relationship('officeDocument','xl/workbook.xml'));
   zip.file('xl/_rels/workbook.xml.rels',relationship('worksheet','worksheets/sheet1.xml'));
   zip.file('[Content_Types].xml',`<Types xmlns="${pkg}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
-  zip.file('xl/workbook.xml',`<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="Задачи" sheetId="1" r:id="rId1"/></sheets></workbook>`);
-  const rows = [[snapshot.period],[snapshot.source],[snapshot.at],headings,...data].map(row =>
+  zip.file('xl/workbook.xml',`<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="${escape(title)}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+  const rows = values.map(row =>
     '<row>'+row.map(value => typeof value==='number' ? `<c><v>${value}</v></c>` :
       `<c t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>').join('');
-  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}"><cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="5" width="17" customWidth="1"/></cols><sheetData>${rows}</sheetData></worksheet>`);
+  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}"><cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="16" width="21" customWidth="1"/></cols><sheetData>${rows}</sheetData></worksheet>`);
   return zip.generateAsync({type:'nodebuffer'});
 }

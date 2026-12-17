@@ -1026,7 +1026,7 @@ function reportBoundary(value,field) {
   return isoDate(/^\d{4}-\d{2}-\d{2}$/.test(value)?value+'T00:00:00+03:00':value,field);
 }
 
-export function reportSnapshot(db, fromValue, toValue) {
+export function reportSnapshot(db, fromValue, toValue, detail = null) {
   const from = reportBoundary(fromValue, 'from');
   const to = reportBoundary(toValue, 'to');
   if (Date.parse(to) <= Date.parse(from)) throw Object.assign(new Error('Период задан неверно'), { status: 422 });
@@ -1075,6 +1075,7 @@ export function reportSnapshot(db, fromValue, toValue) {
       (Number(calculation.costPerKm || 0) + Number(calculation.insuranceAndRoadsPerKm || 0)) +
       tripDays * (Number(calculation.driverPerTripDay || 0) + Number(calculation.refrigerationPerTripDay || 0));
     const margin = net - variable;
+    detail?.trip(trip, net);
     netRevenue += net;
     if (trip.status === 'unloaded' || trip.status === 'done' || trip.status === 'paid') netRevenueDone += net;
     contribution += margin;
@@ -1134,6 +1135,7 @@ export function reportSnapshot(db, fromValue, toValue) {
     const vehicleTrips = byVehicleTrips.get(vehicle.id) || [];
     const firstDay = firstFleetDay(vehicle,fromMs);
     const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
+    detail?.vehicle(vehicle, balance.hours);
     for(const key in hours) hours[key]+=balance.hours[key];
     if(dayCount===1 && firstDay===0){
       const h=balance.hours;
