@@ -63,7 +63,7 @@ const watchersSnapshot = () => [...watchTimings]
     lastErrorAt: row.lastErrorAt || 0,
     totalMs: Math.round(row.totalMs), avgMs: Math.round(row.totalMs / row.count), maxMs: row.maxMs }))
   .sort((a, b) => b.totalMs - a.totalMs);
-import { ROLE_LABELS, effectivePermissions, hasPermission, permissionsForRoles, roleLabelsFor, rolesOf } from './permissions.mjs';
+import { ROLE_LABELS, logisticsFleetViewer, canCreateDisposition, effectivePermissions, hasPermission, permissionsForRoles, roleLabelsFor, rolesOf } from './permissions.mjs';
 import { collectDockPauses, dockGapDays, ringLoadData } from './rings.mjs';
 import { QUESTION_TOPICS, applyWorkPhone, checkQuestionSla, driverServiceStatus, identifyCaller,
   listDriverQuestions, phoneDigits, phonePretty, questionStats, workPhoneRequired } from './telephony.mjs';
@@ -296,6 +296,7 @@ function publicUser(user) {
     cfoScope: cfoScope(db, user, expensesAccess(user, settingsObject(db))),
     // Роль-набор (поле управления, 07.11): область, экраны, уровень денег.
     access: accessOf(db, user),
+    logisticsFleetViewer: logisticsFleetViewer(user),
     guest: Boolean(Number(user.guest)),
     guestUntil: user.guest_until || null,
     // Временный пароль (выдан из справочника): фронт сразу ведёт на
@@ -13667,6 +13668,7 @@ async function api(request, response, url) {
     const user = permission ? requirePermission(request, response, permission)
       : requirePermission(request, response, 'trips:write');
     if (!user) return;
+    if (logisticsFleetViewer(user)) return errorJson(response, 403, 'План парка доступен только для просмотра');
     const body = await readJson(request);
     const lever = String(body.lever || '');
     const text = String(body.text || '').trim().slice(0, 900);
@@ -13679,6 +13681,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && pathname === '/api/fleet-plan/round') {
     const user = requirePermission(request, response, 'trips:write');
     if (!user) return;
+    if (logisticsFleetViewer(user)) return errorJson(response, 403, 'План парка доступен только для просмотра');
     const body = await readJson(request);
     const vehicle = db.prepare('SELECT id FROM vehicles WHERE id=?').get(String(body.vehicleId || ''));
     if (!vehicle) return errorJson(response, 404, 'ТС не найдено');
@@ -14541,6 +14544,7 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, dispositionPermission);
     if (!user) return;
     const body = await readJson(request);
+    if (!canCreateDisposition(user, body)) return errorJson(response, 403, 'Изменение ресурса недоступно');
     const allowed = new Set(['reserve', 'repair', 'no_driver', 'shift', 'out', 'base_visit']);
     if (!body.vehicleId || !allowed.has(body.kind)) {
       return errorJson(response, 422, 'ТС и вид диспозиции обязательны');

@@ -143,7 +143,7 @@ export async function vehicleInfoDialog(vehicleId, data, context) {
       : `${KIND_LABEL[nextDispo.kind] || nextDispo.kind} с ${formatDateTime(nextDispo.starts_at)}`}</div>` : ''}
     <div class="modal-actions">
       <button type="button" class="button ghost" data-close>Закрыть</button>
-      <button type="button" class="button" id="vinfoPassport" title="Паспорт ТС: реквизиты, документы со сроками, нормы ТО">🪪 Паспорт ТС</button>
+      ${context.readOnly ? '' : '<button type="button" class="button" id="vinfoPassport" title="Паспорт ТС: реквизиты, документы со сроками, нормы ТО">🪪 Паспорт ТС</button>'}
       ${context.onReload ? `<button type="button" class="button" id="vinfoTransfer"
         title="Отправить сцепку порожним: под погрузку, на базу, в ремонт, на пересменку">🚚 Перегон</button>` : ''}
     </div>`);
