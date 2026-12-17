@@ -30,8 +30,7 @@ function fpDayDialog(context, plan, vehicle, day, template) {
   context.showModal(`<h2><span class="mono">${escapeHtml(vehicle.plate)}</span> · ${day} ${MONTHS[Number(plan.month.slice(5, 7)) - 1]}</h2>
     <p class="muted">${escapeHtml(vehicle.driver_name || 'без водителя')} · ${escapeHtml(vehicle.type_name || '')}</p>
     ${dayTrips.length ? `<div class="scolh">Рейсы дня <span>${dayTrips.length}</span></div>
-      <div class="list">${dayTrips.map(trip => `<div class="list-item" data-fp-open-trip="${trip.id}"
-          style="cursor:pointer" title="Карточка рейса">
+      <div class="list">${dayTrips.map(trip => `<div class="list-item" ${context.readOnly ? '' : `data-fp-open-trip="${trip.id}" style="cursor:pointer" title="Карточка рейса"`}>
         <span style="flex:1;min-width:0">${escapeHtml(trip.from_name)} → ${escapeHtml(trip.to_name)}
           <small class="muted" style="display:block">${escapeHtml(trip.customer_name || '')}
             · ${formatDateTime(trip.starts_at)} → ${formatDateTime(trip.ends_at)}</small></span>
@@ -53,7 +52,7 @@ function fpDayDialog(context, plan, vehicle, day, template) {
 // Карточка машины: круг с примечанием, рейсы месяца, итоги.
 function fpVehicleDialog(context, plan, row, flt) {
   const { vehicle, template, freeDays } = row;
-  const canEdit = context.can('trips:write');
+  const canEdit = !context.readOnly && context.can('trips:write');
   const round = (plan.rounds || []).find(item => item.vehicle_id === vehicle.id);
   const myTrips = plan.trips.filter(trip => trip.vehicle_id === vehicle.id)
     .sort((a, b) => a.starts_at.localeCompare(b.starts_at));
@@ -77,14 +76,14 @@ function fpVehicleDialog(context, plan, row, flt) {
       <button type="button" class="button small" id="fpCardSave">Сохранить круг</button></div>` : ''}
     <div class="scolh">Рейсы месяца <span>${myTrips.length}</span></div>
     <div class="list" style="max-height:38vh;overflow:auto">${myTrips.map(trip => `
-      <div class="list-item" data-fp-open-trip="${trip.id}" style="cursor:pointer" title="Карточка рейса">
+      <div class="list-item" ${context.readOnly ? '' : `data-fp-open-trip="${trip.id}" style="cursor:pointer" title="Карточка рейса"`}>
         <span style="flex:1;min-width:0">${escapeHtml(trip.from_name)} → ${escapeHtml(trip.to_name)}
           <small class="muted" style="display:block">${escapeHtml((trip.customer_name || '').slice(0, 30))}
             · ${formatDateTime(trip.starts_at)}</small></span>
         <span class="badge">${stateLabel[trip.status] || trip.status}</span>
         <b>${money(trip.revenue_vat)}</b></div>`).join('') || '<p class="muted">Рейсов в месяце нет.</p>'}</div>
     <div class="modal-actions">
-      <button type="button" class="button ghost" data-vinfo="${vehicle.id}"
+      <button type="button" class="button ghost" data-vinfo="${vehicle.id}" ${context.readOnly ? 'data-fleet-preview' : ''}
         title="Полная карточка ТС: прицеп, приписка, документы">🚛 Карточка ТС</button>
       <button type="button" class="button ghost" data-close>Закрыть</button></div>`, 'wide');
   document.getElementById('fpCardSave')?.addEventListener('click', async () => {
@@ -152,22 +151,23 @@ function balanceDialog(context, plan, day, ctx) {
       · свободно <b>${t.free}</b> → баланс <b style="color:${balance < 0 ? 'var(--bad)' : 'var(--ok)'}">${balance > 0 ? '+' : ''}${balance}</b>
       <small class="muted" style="display:block">Разовые заявки сверх сетки съедают ещё ~30–35 машин в день — запас меньше 35 уже риск.</small></p>
     ${noDriver.length ? `<div class="scolh">👤 Без водителя: ${noDriver.length}
-        <button type="button" class="button small" id="balNd">→ задание Ресурсу</button></div>
+        ${context.readOnly ? '' : '<button type="button" class="button small" id="balNd">→ задание Ресурсу</button>'}</div>
       <div class="list" style="max-height:22vh;overflow:auto">${noDriver.map(dispRow).join('')}</div>` : ''}
     ${shifts.length ? `<div class="scolh" style="margin-top:8px">🔁 Пересменки в этот день: ${shifts.length}
-        <button type="button" class="button small" id="balShift">→ задание Ресурсу: сдвинуть</button></div>
+        ${context.readOnly ? '' : '<button type="button" class="button small" id="balShift">→ задание Ресурсу: сдвинуть</button>'}</div>
       <div class="list">${shifts.map(dispRow).join('')}</div>
       <p class="muted" style="margin:4px 0 0">Свободнее рядом: ${bestDays.map(item =>
         `${item.d} ${MONTHS[Number(plan.month.slice(5, 7)) - 1].slice(0, 3)} (+${item.balance})`).join(' · ')}</p>` : ''}
     ${repairsEnding.length ? `<div class="scolh" style="margin-top:8px">🔧 Ремонты, завершающиеся к этому дню: ${repairsEnding.length}
-        <button type="button" class="button small" id="balRep">→ задание: поджать</button></div>
+        ${context.readOnly ? '' : '<button type="button" class="button small" id="balRep">→ задание: поджать</button>'}</div>
       <div class="list">${repairsEnding.map(dispRow).join('')}</div>` : ''}
     <div class="scolh" style="margin-top:8px">📅 Сетка дня
-      <button type="button" class="button small ghost" id="balGrid">→ Планированию: разгрузить день</button></div>
+      ${context.readOnly ? '' : '<button type="button" class="button small ghost" id="balGrid">→ Планированию: разгрузить день</button>'}</div>
     <p class="muted">Если день перегружен — предложить клиентам пиковых плеч соседний день
       (свободнее: ${bestDays.map(item => `${item.d}-е`).join(', ')}). Грузы и машины по зонам — вкладка «Потоки».</p>
     <div class="modal-actions"><button type="button" class="button ghost" data-close>Закрыть</button></div>`, 'wide');
 
+  if (context.readOnly) return;
   document.getElementById('balNd')?.addEventListener('click', () => sendTask('no_driver',
     `вернуть машины «без водителя» к ${dayLabel} (баланс дня ${balance}): ${noDriver.map(item => plateOf(item.vehicle_id)).join(', ')}`));
   document.getElementById('balShift')?.addEventListener('click', () => sendTask('shift',
@@ -185,6 +185,9 @@ const zoneShort = name => ({ 'Москва': 'М', 'Дом': 'Д', 'Самара
   'Черноземье': 'Ч', 'Восток': 'В', 'Юг': 'Ю', 'Запад': 'З', 'Золотое кольцо': 'К', 'Урал': 'У' }[name] || (name || '')[0] || '·');
 
 export async function fleetPlanDialog(context, month = '', filters = {}, cachedPlan = null) {
+  // Один режим у вкладки и у диалога из рабочего места логиста.
+  if (context.state?.data?.user?.logisticsFleetViewer) context = { ...context, readOnly: true };
+  const entryView = context.state?.view;
   // Кеш плана: поиск и фильтры перерисовывают полотно из загруженных данных
   // — сеть только при смене месяца (раньше каждый символ = два запроса).
   let plan = cachedPlan;
@@ -196,7 +199,7 @@ export async function fleetPlanDialog(context, month = '', filters = {}, cachedP
   // Рабочее поле: поиск, фильтр по кругу, «только резерв под новых клиентов».
   const flt = { query: '', round: '', freeOnly: false, ...filters };
   const { days, vehicles, trips, dispositions } = plan;
-  const canEdit = context.can('trips:write');
+  const canEdit = !context.readOnly && context.can('trips:write');
   const monthStartMs = Date.parse(`${plan.month}-01T00:00:00.000Z`);
   const roundOf = new Map((plan.rounds || []).map(item => [item.vehicle_id, item]));
   const nowMs = Date.now();
@@ -345,9 +348,10 @@ export async function fleetPlanDialog(context, month = '', filters = {}, cachedP
         <span class="v">${todayBalance == null ? '—' : `${todayBalance > 0 ? '+' : ''}${todayBalance}`}<small>${todayBalance == null ? '' : 'маш'}</small></span>
         <span class="d">${todayNeed != null ? `нужно по сетке ${Math.round(todayNeed)}` : 'сегодня вне месяца'}</span></div>` : ''}
     </div>`;
+  if (context.planTarget && context.state?.view !== entryView) return;
   renderCanvas(`${isTab ? '' : `<h2>🚛 План парка — ${MONTHS[monthNum - 1]} ${year}</h2>`}
     <div class="bi-page fp-page${isTab ? ' fp-tab' : ''}">
-    ${isTab ? '<div class="pg-moveban">▦ Свободный ресурс и спрос этого экрана уже собраны в «Производственном графике» — <button type="button" data-pg-go>открыть единый экран</button>; круги и регулятор баланса пока живут здесь.</div>' : ''}
+    ${context.readOnly ? '<div class="pg-moveban">План парка · Только просмотр</div>' : isTab ? '<div class="pg-moveban">▦ Свободный ресурс и спрос этого экрана уже собраны в «Производственном графике» — <button type="button" data-pg-go>открыть единый экран</button>; круги и регулятор баланса пока живут здесь.</div>' : ''}
     ${fpKpis}
     <section class="section dept-drv fp-sec">
     <div class="sec-h"><span class="st">Сетка машин на месяц</span>
@@ -386,10 +390,10 @@ export async function fleetPlanDialog(context, month = '', filters = {}, cachedP
         title="Свободные будущие дни — ресурс под новых клиентов">🟢 Свободно</td>${totals.map(t =>
     `<td style="text-align:center;${t.free ? 'color:var(--warn)' : ''}">${t.free || ''}</td>`).join('')}</tr>
       ${needByDay ? `<tr class="plan-totals total-key" style="font-weight:700"><td colspan="3" class="plan-fix"
-        title="(Занято рейсами + Свободно) − Нужно по сетке: плюс — парка хватает и остаётся резерв, минус — день сеткой не вывозится имеющимся парком. Клик по ячейке дня — регулятор баланса: рычаги и задания. При включённых фильтрах считается по отфильтрованным машинам">⚖ Баланс к сетке</td>${needByDay.map((need, i) =>
+        title="(Занято рейсами + Свободно) − Нужно по сетке: плюс — парка хватает и остаётся резерв, минус — день сеткой не вывозится имеющимся парком. Клик по ячейке дня — детализация баланса. При включённых фильтрах считается по отфильтрованным машинам">⚖ Баланс к сетке</td>${needByDay.map((need, i) =>
     { const balance = totals[i].trips + totals[i].free - need;
       return `<td data-fp-bal="${i + 1}" style="text-align:center;cursor:pointer;${balance < -0.5 ? 'color:var(--bad)' : 'color:var(--ok)'}"
-        title="Регулятор баланса ${i + 1}-го: рычаги дня и задания ролям">${Math.round(balance) > 0 ? '+' : ''}${Math.round(balance) || ''}</td>`; }).join('')}</tr>` : ''}
+        title="Регулятор баланса ${i + 1}-го: детализация по машинам">${Math.round(balance) > 0 ? '+' : ''}${Math.round(balance) || ''}</td>`; }).join('')}</tr>` : ''}
       ${rowsData.map(row => `<tr>
         <td class="mono plan-fix" style="white-space:nowrap"><span class="vlink" data-fp-veh="${row.vehicle.id}">${escapeHtml(row.vehicle.plate)}</span></td>
         <td class="plan-fix2" style="white-space:nowrap;left:90px">${canEdit ? `<select data-fp-round="${row.vehicle.id}" style="max-width:118px;font-size:10px">

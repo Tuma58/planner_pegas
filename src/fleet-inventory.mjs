@@ -1,3 +1,4 @@
+import { registry,trailerKey } from './fleet.mjs';
 import { plateKey } from './fleet-registration.mjs';
 
 function grouped(db,sql) {
@@ -17,6 +18,12 @@ export function fleetInventory(db, money) {
   const fines = grouped(db,`SELECT coalesce(vehicle_id,trailer_plate) id,count(*) n,sum(amount) amount,
     sum(CASE WHEN status='nopayed' THEN 1 ELSE 0 END) unpaid FROM gibdd_fines
     WHERE vehicle_id IS NOT NULL OR trailer_plate IS NOT NULL GROUP BY coalesce(vehicle_id,trailer_plate)`);
+  const {groups}=registry(db);
+  const scheduled=new Map();
+  for(const {body} of db.prepare('SELECT body FROM schedule_crews').all()){
+    try{ for(const v of JSON.parse(body).ts || []) scheduled.set(plateKey(v.tyagach),v.pricep); }
+    catch { /* a damaged crew cannot provide a reliable association */ }
+  }
   const issues = new Map();
   const rows = [...trucks,...trailers];
   for (const row of rows) issues.set(row,[]);
@@ -45,7 +52,12 @@ export function fleetInventory(db, money) {
     const warnings=issues.get(row);
     const key=row.id || row.plate;
     const active=row.id ? row.status!=='out' : !row.out_since;
-    const holder=trucks.find(t=>t.trailer_plate===row.plate);
+    const group=groups.get(trailerKey(row.id ? row.trailer_plate : row.plate));
+    const holder=group?.holders[0];
+    if(group?.problem) warnings.push(group.problem);
+    if(row.id && scheduled.has(plateKey(row.plate)) &&
+      trailerKey(scheduled.get(plateKey(row.plate)))!==trailerKey(row.trailer_plate))
+      warnings.push('В старой копии графика другой прицеп. Для отображения используется реестр');
     const plate=plateKey(row.plate);
     if (row.id ? !/^[А-Я]\d{3}[А-Я]{2}\d{2,3}$/.test(plate) : !/^[А-Я]{2}\d{6,7}$/.test(plate))
       warnings.push('Проверить формат и категорию номера');

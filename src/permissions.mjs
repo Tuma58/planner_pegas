@@ -101,3 +101,15 @@ export function effectivePermissions(user) {
 export function hasPermission(user, permission) {
   return Boolean(user?.active && effectivePermissions(user).includes(permission));
 }
+
+// Назначение рейсов остаётся у логиста. Полномочия отдельной роли
+// эксплуатации или администратора при совмещении сохраняются.
+export function logisticsFleetViewer(user) {
+  return rolesOf(user).includes('logist') && !hasPermission(user, 'fleet:write');
+}
+
+export function canCreateDisposition(user, body) {
+  return hasPermission(user, 'fleet:write') ||
+    (hasPermission(user, 'trip-status:write') &&
+      (!logisticsFleetViewer(user) || (body?.kind === 'repair' && body.purpose === 'поломка на линии')));
+}

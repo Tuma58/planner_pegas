@@ -1,3 +1,4 @@
+import { fleetTimeline, trailerAt } from './fleet.mjs';
 import { checkTruck, plateKey } from './fleet-registration.mjs';
 import {vehicleHours,ratios} from './report-hours.mjs';
 import {mileageReport} from './mileage-report.mjs';
@@ -1026,7 +1027,7 @@ function reportBoundary(value,field) {
   return isoDate(/^\d{4}-\d{2}-\d{2}$/.test(value)?value+'T00:00:00+03:00':value,field);
 }
 
-export function reportSnapshot(db, fromValue, toValue) {
+export function reportSnapshot(db, fromValue, toValue, detail = null) {
   const from = reportBoundary(fromValue, 'from');
   const to = reportBoundary(toValue, 'to');
   if (Date.parse(to) <= Date.parse(from)) throw Object.assign(new Error('Период задан неверно'), { status: 422 });
@@ -1075,6 +1076,7 @@ export function reportSnapshot(db, fromValue, toValue) {
       (Number(calculation.costPerKm || 0) + Number(calculation.insuranceAndRoadsPerKm || 0)) +
       tripDays * (Number(calculation.driverPerTripDay || 0) + Number(calculation.refrigerationPerTripDay || 0));
     const margin = net - variable;
+    detail?.trip(trip, net);
     netRevenue += net;
     if (trip.status === 'unloaded' || trip.status === 'done' || trip.status === 'paid') netRevenueDone += net;
     contribution += margin;
@@ -1134,6 +1136,7 @@ export function reportSnapshot(db, fromValue, toValue) {
     const vehicleTrips = byVehicleTrips.get(vehicle.id) || [];
     const firstDay = firstFleetDay(vehicle,fromMs);
     const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
+    detail?.vehicle(vehicle, balance.hours);
     for(const key in hours) hours[key]+=balance.hours[key];
     if(dayCount===1 && firstDay===0){
       const h=balance.hours;
@@ -1352,6 +1355,7 @@ export function demurrageCases(db, nowMs = Date.now()) {
       v.plate vehicle_plate,v.trailer_plate,v.driver_name
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
     WHERE t.status<>'rejected' AND t.ends_at>?`).all(since);
+  const couplings=fleetTimeline(db);
   // Батч вместо N+1 (04.11, находка Э0 «Скорости»): по запросу заказа и
   // точек на КАЖДЫЙ из ~2,5 тыс. рейсов окна этот расчёт держал event
   // loop ~1,5 с на каждой пересборке кэша — теперь три запроса на всех.
@@ -1389,7 +1393,7 @@ export function demurrageCases(db, nowMs = Date.now()) {
       customer,
       contractual: Boolean(contract),
       orderNo: String(trip.order_no || order?.order_no || ''),
-      vehiclePlate: trip.vehicle_plate, trailerPlate: trip.trailer_plate || '',
+      vehiclePlate: trip.vehicle_plate, trailerPlate: trailerAt(couplings,trip.vehicle_plate,new Date(arrivedMs).toISOString()) || '',
       driverName: trip.driver_name || '', point: point || '',
       planAt: new Date(Number.isFinite(planMs) ? planMs : arrivedMs).toISOString(),
       arrivedAt: new Date(arrivedMs).toISOString(),

@@ -8,6 +8,7 @@
 //          drv:[{id,fio,tel,crew,filial,ts,rezhim,logist,vac,plan{},fact{}}]}.
 // Нормализация в таблицы планера — этап 2 (мосты), сейчас блок автономен:
 // оперативная работа старой вкладки не задета ничем.
+import { projectCrews } from './fleet.mjs';
 import { randomUUID } from 'node:crypto';
 
 const metaGet = (db, key) => db.prepare('SELECT value FROM app_meta WHERE key=?').get(key)?.value;
@@ -75,6 +76,7 @@ export function applyScheduleSync(db, body = {}, userId = null) {
         }
         crew.drv = keep;
       }
+      projectCrews(db, crews);
       const upsert = db.prepare(`INSERT INTO schedule_crews(id,body,rev,updated_by,updated_at)
         VALUES(?,?,?,?,CURRENT_TIMESTAMP)
         ON CONFLICT(id) DO UPDATE SET body=excluded.body, rev=excluded.rev,
@@ -127,6 +129,7 @@ export function applyScheduleSync(db, body = {}, userId = null) {
   catch (error) { console.error('план из таблицы:', error.message); }
   const outLog = db.prepare(`SELECT t, author a, what, who FROM schedule_log
     WHERE rev > ? ORDER BY id DESC LIMIT 400`).all(since);
+  projectCrews(db, outCrews);
   return { rev, crews: outCrews, log: outLog };
 }
 
@@ -1011,6 +1014,7 @@ export function augmentScheduleFromPlanner(db, userId = null) {
   const rows = db.prepare('SELECT id, body FROM schedule_crews').all();
   if (!rows.length) return { added: 0, note: 'график пуст — сначала посев' };
   const crews = new Map(rows.map(row => [row.id, JSON.parse(row.body)]));
+  projectCrews(db,Object.fromEntries(crews));
   const canon = value => String(value || '').toLowerCase().replace(/\s+/g, '');
   const tsByPlate = new Map();
   const crewByTsId = new Map();
@@ -1087,7 +1091,7 @@ export function augmentScheduleFromPlanner(db, userId = null) {
   for (const vehicle of vehicles) {
     if (tsByPlate.has(canon(vehicle.plate))) continue;
     const crew = ensureReserve();
-    const ts = { id: `T${++maxT}`, tyagach: vehicle.plate,
+    const ts = { id: `T${++maxT}`, vehicleId:vehicle.id, tyagach: vehicle.plate,
       pricep: vehicle.trailer_plate || '', tip: String(vehicle.type_name || '').slice(0, 12),
       filial: 'Пенза', crew: crew.id };
     crew.ts.push(ts);

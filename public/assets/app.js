@@ -1,4 +1,4 @@
-import { annulVehicle } from './fleet-registration.js';
+import { editFleetVehicle } from './fleet-editor.js';
 import { api, attachSearch, escapeHtml, formatDate, formatDateTime, formValues, logout, money, routeLabel, setTimeZone, setupTheme, timeZone, toLocalInput, toast, transitHours, wireSelectSearch, tripBusyUntilMs, tripBusyFromMs, captureViewScroll, restoreViewScroll, windowWarningModal, setMoneyHidden } from './api.js';
 import { renderGeoMap } from './map.js';
 import { renderMonitoring } from './monitoring.js';
@@ -848,6 +848,8 @@ const MAIN_VIEWS = [
   { id: 'routes', title: 'Конструктор', show: () => can('orders:write') || can('trips:write') },
   { id: 'dispatcher', title: 'Диспетчер', show: () => true },
   { id: 'monitoring', title: 'Мониторинг', show: () => true },
+  { id: 'log-fleet', title: 'План парка', show: () => can('planner:read') },
+  { id: 'log-resource', title: 'Гант ресурса', show: () => can('planner:read') },
   { id: 'resource', title: 'Ресурс', show: () => can('fleet:write') },
   // Блок «Ремзона» — отдельная вкладка (НЕ часть Ресурса): этап
   // автономной конструкции, на подбор и гант пока не влияет.
@@ -862,7 +864,7 @@ const MAIN_VIEWS = [
   { id: 'prografik', title: 'Производственный график', show: () => true },
   { id: 'flows', title: 'Потоки', show: () => can('orders:write') || can('trips:write') || can('reports:read') },
   { id: 'delivery', title: 'План вывоза', show: () => can('orders:write') || can('trips:write') || can('reports:read') },
-  { id: 'fleetplan', title: 'План парка', show: () => can('trips:write') || can('fleet:write') || can('reports:read') },
+  { id: 'fleetplan', title: 'План парка', show: () => !state.data.user.logisticsFleetViewer && (can('trips:write') || can('fleet:write') || can('reports:read')) },
   { id: 'boss', title: 'Руководитель', show: () => can('reports:read') },
   // «💸 Затраты» (03.11, docs/costs-plan.md): доступ персональный —
   // admin и логины из настройки «Доступ к затратам» (решение 03.11).
@@ -944,6 +946,7 @@ const NAV_GROUPS = [
     { title: 'Панели', views: ['field', 'bridge', 'structure', 'goals', 'cfo', 'kpi', 'reports'] },
     { title: 'Работа Штаба', views: ['boss', 'staff', 'office-timesheet', 'payroll', 'payments', 'expenses', 'safety', 'gate'] }] },
   { dept: 'log', title: 'Логистика', coef: 'КИП', sub: [
+    { title: '', views: ['log-fleet', 'log-resource'] },
     { title: 'Планирование и анализ', views: ['reports', 'logreports', 'crm', 'sales', 'routes', 'delivery', 'flows'] },
     { title: 'Назначение', views: ['logist'] },
     { title: 'Контроль', views: ['dispatcher', 'monitoring', 'incidents'] }] },
@@ -987,6 +990,8 @@ const VIEW_META = {
   dispatcher: ['◎', 'Доска контроля рейсов: выход, погрузка, путь, выгрузка'],
   monitoring: ['⌁', 'Машины на карте по GPS'],
   resource: ['▣', 'Экипажи, график, недоступность ТС'],
+  'log-fleet': ['▧', 'План парка · только просмотр'],
+  'log-resource': ['▣', 'Гант ресурса · только просмотр'],
   fleetplan: ['▧', 'Закрепление парка по кругам'],
   incidents: ['⚠', 'Акты, возвраты, опоздания'],
   remzona: ['⚙', 'Заезды в ремонт: очередь, работы, выпуск']
@@ -1007,6 +1012,9 @@ function renderCascade() {
 const LEGACY_VIEWS = ['gantt', 'sales', 'logist', 'routes', 'dispatcher', 'monitoring', 'resource', 'remzona',
   'incidents', 'flows', 'delivery', 'fleetplan', 'prografik', 'boss', 'expenses', 'staff', 'dashboard'];
 function viewAllowed(id) {
+  if (id === 'log-fleet' || id === 'log-resource') {
+    return can('planner:read') && viewAllowed('logist') && (can('trips:write') || state.data.user.logisticsFleetViewer);
+  }
   // Мессенджер, дашборд и производственный график доступны всем без
   // оглядки на наборы (решения руководителя 12.11 и 16.11): общая
   // видимость достижения плана и единый экран планирования.
@@ -1140,7 +1148,7 @@ function renderViewTabs() {
   const groups = NAV_GROUPS.map(group => ({ ...group, sub: group.sub.map((sub, index) => {
     let viewsOf = sub.views;
     if (ownDept && group.dept === 'staff') viewsOf = viewsOf.filter(id => !moved.includes(id));
-    if (ownDept && group.dept === ownDept && index === 0) {
+    if (ownDept && group.dept === ownDept && index === (ownDept === 'log' ? 1 : 0)) {
       viewsOf = [...new Set([...moved.filter(id => byIdView.has(id)), ...viewsOf])];
     }
     return { ...sub, views: viewsOf };
@@ -1188,9 +1196,10 @@ function renderViewTabs() {
   // «Справочники» в навигаторе (заказ руководителя 12.11: шапку чистим,
   // Карта и справочники переезжают в левое меню — доступ всем, как был).
   const refsClosed = Boolean(!query && navClosed.has('refs'));
-  const refsHtml = `<div class="nav-block nav-common${refsClosed ? ' nav-closed' : ''}">${blockTitle('refs', 'Справочники', '', refsClosed, 3)}
+  const refsHtml = `<div class="nav-block nav-common${refsClosed ? ' nav-closed' : ''}">${blockTitle('refs', 'Справочники', '', refsClosed, can('planner:read') ? 4 : 3)}
     <button data-refaction="geo" class="navlink"><span class="nav-ico">🗺</span><span class="nav-t">Карта геозон</span></button>
     <button data-refaction="customers" class="navlink"><span class="nav-ico">📒</span><span class="nav-t">Заказчики</span></button>
+    ${can('planner:read') ? '<button data-refaction="fleet" class="navlink"><span class="nav-ico">▣</span><span class="nav-t">Транспортные средства</span></button>' : ''}
     <button data-refaction="addresses" class="navlink"><span class="nav-ico">📍</span><span class="nav-t">Адреса</span></button>
   </div>`;
   byId('viewTabs').innerHTML = views.length > 1
@@ -1204,6 +1213,7 @@ function renderViewTabs() {
       const action = button.dataset.refaction;
       if (action === 'geo') openGeoMap();
       else if (action === 'customers') showCustomers();
+      else if (action === 'fleet') openFleetDirectory();
       else if (action === 'addresses') openAddressBook();
       else if (action === 'exceptions') openExceptions();
     }));
@@ -1325,7 +1335,7 @@ function renderMain() {
     state.renderedView = state.view + '/' + (state.resourceView || '');
   }
   const isResourceGantt = isResource && state.resourceView === 'gantt';
-  const timelineView = isGantt || isResourceGantt;
+  const timelineView = isGantt || isResourceGantt || state.view === 'log-resource';
   ['periodPrev', 'periodLabel', 'periodNext', 'scrollNav'].forEach(id =>
     byId(id).classList.toggle('hidden', !timelineView));
   byId('tbContext')?.classList.toggle('hidden', !timelineView);
@@ -1354,6 +1364,8 @@ function renderMain() {
       state, can, onReload: reload, showModal, closeModal, openTrip,
       openAssign: order => assignDialog(order, state.data, showModal, closeModal, reload)
     });
+  } else if (state.view === 'log-resource') {
+    renderResource(byId('timeline'), { state, readOnly: true });
   } else if (state.view === 'resource') {
     renderResource(byId('timeline'), {
       state, can, openDisposition, openFleet: openFleetDirectory,
@@ -1440,12 +1452,12 @@ function renderMain() {
     }
     deliveryPlanDialog({ state, can, showModal, closeModal, onReload: reload, planTarget: byId('timeline') },
       state.deliveryMonth || '', state.deliveryFlt || {});
-  } else if (state.view === 'fleetplan') {
-    if (!byId('timeline').querySelector('.fleet-plan')) {
+  } else if (state.view === 'fleetplan' || state.view === 'log-fleet') {
+    if (!byId('timeline').querySelector('.fp-page')) {
       byId('timeline').innerHTML = '<div class="empty-state">Загружаю план парка…</div>';
     }
     fleetPlanDialog({ state, can, showModal, closeModal, onReload: reload, openTrip,
-      planTarget: byId('timeline') }, state.fleetMonth || '', state.fleetFlt || {});
+      readOnly: state.view === 'log-fleet', planTarget: byId('timeline') }, state.fleetMonth || '', state.fleetFlt || {});
   } else if (state.view === 'routes') {
     renderRoutes(byId('timeline'), { state, can, onReload: reload, showModal, closeModal });
   } else if (state.view === 'dispatcher') {
@@ -1758,6 +1770,9 @@ document.addEventListener('click', event => {
   if (!link || !state.data) return;
   event.stopPropagation();
   // onReload нужен карточке для действий (перегон): без него кнопка скрыта.
+  if (link.closest('[data-fleet-preview]')) {
+    return vehicleInfoDialog(link.dataset.vinfo, state.data, { showModal, closeModal, readOnly: true });
+  }
   vehicleInfoDialog(link.dataset.vinfo, state.data, { showModal, closeModal, onReload: reload, state, can });
 });
 
@@ -1933,57 +1948,17 @@ function openTrip(trip) {
 // Карточка ТС: правка существующей сцепки или создание новой (vehicle = null).
 // after — возврат в вызвавший экран (например, в справочник ТС) после сохранения.
 function openVehicle(vehicle = null, after = null) {
-  const types = state.data.reference.vehicleTypes.map(type =>
-    `<option value="${type.id}" ${type.id === vehicle?.type_id ? 'selected' : ''}>${escapeHtml(type.name)}</option>`).join('');
-  const statuses = [['work', 'В работе'], ['no_driver', 'Без водителя'], ['repair', 'В ремонте'], ['out', 'Выведен']];
-  showModal(`<form id="vehicleForm"><h2>${vehicle ? 'Карточка ТС' : 'Новая сцепка'}</h2>
-    <div class="fields">
-      ${vehicle ? '' : '<label class="field">Ввод в эксплуатацию<input type="date" name="inSince" required></label>'}
-      <label class="field">Госномер<input name="plate" value="${escapeHtml(vehicle?.plate || '')}" required></label>
-      <label class="field">Модель тягача<input name="model" value="${escapeHtml(vehicle?.model || '')}" placeholder="DAF FT XF 105 460"></label>
-      <label class="field">Прицеп<input name="trailerPlate" value="${escapeHtml(vehicle?.trailer_plate || '')}"></label>
-      <label class="field">Модель прицепа<input name="trailerModel" value="${escapeHtml(vehicle?.trailer_model || '')}" placeholder="SKO24"></label>
-      <label class="field">Тип<select name="typeId">${types}</select></label>
-      <label class="field">Водитель<input name="driverName" value="${escapeHtml(vehicle?.driver_name || '')}"></label>
-      <label class="field">Зона<select name="zoneId">${zoneOptions(vehicle?.zone_id)}</select></label>
-      <label class="field">Состояние<select name="status">${statuses.map(([id, label]) =>
-        `<option value="${id}" ${(vehicle?.status || 'work') === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-    </div>
-    <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
-      ${vehicle ? '<button type="button" class="button ghost" id="annulVehicle">' +
-        (state.data.user.canAnnulVehicle ? 'Аннулировать ошибочный ввод' : 'Запросить исправление') + '</button>' : ''}
-      <button class="button">Сохранить</button></div></form>`);
-  if (vehicle) byId('annulVehicle').onclick = async () => {
-    try {
-      if (!state.data.user.canAnnulVehicle) {
-        const note = prompt('Опишите ошибку для Хелпдеска по ТС ' + vehicle.plate);
-        if (!note?.trim()) return;
-        await api('/api/helpdesk',{method:'POST',body:JSON.stringify({
-          place:'Состав ТС',problem:'Проверьте ввод ТС ' + vehicle.plate + ' — ' + note
-        })});
-        toast('Запрос зарегистрирован');
-      } else if (await annulVehicle(vehicle.id)) {
-        closeModal();
-        await reload();
-        toast('Ошибочный ввод аннулирован');
-      }
-    } catch (error) { toast(error.message,'error'); }
-  };
-  byId('vehicleForm').onsubmit = async event => {
-    event.preventDefault();
-    try {
-      await api(vehicle ? `/api/vehicles/${vehicle.id}` : '/api/vehicles', {
-        method: vehicle ? 'PATCH' : 'POST',
-        body: JSON.stringify(formValues(event.currentTarget))
-      });
-      closeModal(); toast(vehicle ? 'Состав ТС обновлен' : 'Сцепка добавлена'); await reload();
-      if (after) after();
-    } catch (error) { toast(error.message, 'error'); }
-  };
+  editFleetVehicle(vehicle,{reference:state.data.reference,canAnnulVehicle:state.data.user.canAnnulVehicle,
+    showModal,closeModal,source:'resource',onSaved:async()=>{await reload();after?.();}});
 }
 
 // Быстрая замена одного поля сцепки (водитель, прицеп) из справочника ТС.
 function replaceVehicleField(vehicle, field, title, after) {
+  if (field==='trailerPlate') {
+    openVehicle(vehicle,after);
+    byId('vehicleForm').elements.trailerPlate.focus();
+    return;
+  }
   const current = field === 'driverName' ? vehicle.driver_name : vehicle.trailer_plate;
   showModal(`<form id="replaceForm"><h2>${title}</h2>
     <p class="muted"><span class="mono">${escapeHtml(vehicle.plate)}</span> · сейчас: ${escapeHtml(current || '—')}</p>
@@ -2383,43 +2358,89 @@ function driverAbsentDialog(driver, after, preset = {}) {
   };
 }
 
-// Справочник ТС блока «Ресурс»: весь парк с поиском, правкой карточки,
-// заменой водителя/прицепа и планированием диспозиций.
-function openFleetDirectory() {
-  const vehicles = state.data.vehicles;
-  const back = () => openFleetDirectory();
+// Один вход для общего справочника и Ресурса. Сохраняем ограничения экрана Ресурса.
+function openFleetDirectory(tab = 'trucks') {
+  if (!can('planner:read')) return;
+  const editable = can('fleet:write') && viewAllowed('resource') && !state.data.user.guest;
+  const vehicles = state.data.vehicles.filter(v => tab !== 'pairs' || v.trailer_plate);
+  const back = () => openFleetDirectory(tab);
+  const tabs = { trucks: 'Тягачи', trailers: 'Прицепы', pairs: 'Сцепки', history: 'История перецепок' };
+  const nav = `<div class="salesfilter" style="margin-bottom:10px">
+    ${Object.entries(tabs).map(([id,title]) => `<button class="button small ${id === tab ? '' : 'ghost'}" data-directory="${id}">${title}</button>`).join('')}
+    ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
+    ${editable ? '' : '<span class="muted">Только просмотр</span>'}</div>`;
+  function bindTabs() {
+    byId('modalRoot').querySelectorAll('[data-directory]').forEach(button => {
+      button.onclick = () => openFleetDirectory(button.dataset.directory);
+    });
+  }
+  if (tab === 'trailers' || tab === 'history') {
+    showModal(`<h2>Справочник ТС</h2>${nav}
+      <input id="directoryFilter" placeholder="Поиск по номеру или состоянию">
+      <div id="directoryRows" style="overflow:auto;max-height:60vh">Загрузка…</div>
+      <div class="modal-actions"><button class="button ghost" data-close>Закрыть</button></div>`, 'wide');
+    bindTabs();
+    const target = byId('directoryRows'), input = byId('directoryFilter');
+    const history = tab === 'history';
+    api(history ? '/api/trailer-timeline' : '/api/trailers-registry').then(data => {
+      if (!target.isConnected) return;
+      const headers = history ? ['Начало, МСК', 'Тягач', 'Прицеп', 'Состояние'] : ['Прицеп', 'Модель', 'Тип', 'Тягач', 'Состояние'];
+      const fmt = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'medium' });
+      const rows = history ? Object.entries(data.lanes).flatMap(([plate,lane]) =>
+        lane.filter(e => e.from && !e.observed).map(e => ({ ...e, plate })))
+        .sort((a,b) => Date.parse(b.from) - Date.parse(a.from))
+        .map(e => [fmt.format(new Date(e.from)), e.plate, e.trailer || 'Без прицепа',
+          e.planned ? 'План' : e.uncertain ? 'Требует сверки' : 'Факт'])
+        : data.trailers.map(t => [t.plate, t.model, t.type_name, t.holder_plate,
+          t.problem || (t.out_since ? 'Выведен' : t.holder_plate ? 'Закреплён' : 'Свободен')]);
+      const norm = value => value.toLowerCase().replace(/\s/g, '');
+      const render = () => {
+        const matches = rows.filter(row => norm(row.join(' ')).includes(norm(input.value)));
+        target.innerHTML = `<table class="rtable"><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>
+          <tbody>${matches.map(row => `<tr>${row.map(x => `<td>${escapeHtml(x || '—')}</td>`).join('')}</tr>`).join('')}</tbody></table>
+          ${matches.length ? '' : '<p class="muted">Записей нет</p>'}`;
+      };
+      input.oninput = render;
+      render();
+    }).catch(() => { target.textContent = 'Не удалось загрузить данные. Повторите выбор вкладки.'; });
+    return;
+  }
   const statusLabel = { work: 'В работе', repair: 'В ремонте', no_driver: 'Без водителя', out: 'Выведен' };
   const statusTone = { work: 'ok', repair: 'warn', no_driver: 'warn', out: '' };
   const query = (state.fleetQuery || '').toLowerCase();
   const filtered = vehicles.filter(vehicle => !query ||
     [vehicle.plate, vehicle.trailer_plate, vehicle.driver_name, vehicle.type_name]
       .some(value => String(value || '').toLowerCase().includes(query)));
-  showModal(`<h2>Справочник ТС</h2>
+  showModal(`<h2>Справочник ТС</h2>${nav}
     <div class="salesfilter" style="margin-bottom:8px">
       <input id="fleetSearch" placeholder="Поиск: тягач, прицеп, водитель, тип" value="${escapeHtml(state.fleetQuery || '')}" style="flex:1;min-width:180px">
       <span class="muted">${filtered.length} из ${vehicles.length}</span>
-      <button class="button small" id="fleetAdd">+ Сцепка</button>
+      ${editable ? '<button class="button small" id="fleetAdd">+ Сцепка</button>' : ''}
     </div>
     <div style="overflow:auto;max-height:60vh"><table class="rtable"><thead><tr>
       <th>Тягач</th><th>Прицеп</th><th>Тип</th><th>Водитель</th><th>Зона</th><th>Состояние</th><th></th>
     </tr></thead><tbody>${filtered.map(vehicle => `<tr>
       <td class="mono"><strong>${escapeHtml(vehicle.plate)}</strong></td>
-      <td class="mono">${escapeHtml(vehicle.trailer_plate || '—')}</td>
+      <td class="mono">${escapeHtml(vehicle.trailer_plate || '—')}${vehicle.fleet_warning ? `<small class="badge bad">${escapeHtml(vehicle.fleet_warning)}</small>` : ''}</td>
       <td>${escapeHtml(vehicle.type_name || '—')}</td>
       <td>${escapeHtml(vehicle.driver_name || '—')}</td>
       <td>${escapeHtml(vehicle.zone_name || '—')}</td>
       <td><span class="badge ${statusTone[vehicle.status] || 'warn'}">${statusLabel[vehicle.status] || vehicle.status}</span></td>
       <td class="num" style="white-space:nowrap">
-        <button class="button ghost small" data-fleet-edit="${vehicle.id}" title="Карточка ТС">✎</button>
+        ${editable ? `<button class="button ghost small" data-fleet-edit="${vehicle.id}" title="Карточка ТС">✎</button>
         <button class="button ghost small" data-fleet-driver="${vehicle.id}" title="Замена водителя">Водитель</button>
         <button class="button ghost small" data-fleet-trailer="${vehicle.id}" title="Замена прицепа">Прицеп</button>
-        <button class="button ghost small" data-fleet-plan="${vehicle.id}" title="Планировать диспозицию">План</button>
+        <button class="button ghost small" data-fleet-plan="${vehicle.id}" title="Планировать диспозицию">План</button>` : ''}
       </td></tr>`).join('') || '<tr><td colspan=7 class="muted">Ничего не найдено</td></tr>'}</tbody></table></div>
     <div class="modal-actions"><button type="button" class="button ghost" data-close>Закрыть</button></div>`, 'wide');
-  attachSearch(byId('fleetSearch'), value => {
+  bindTabs();
+  const search = byId('fleetSearch');
+  attachSearch(search, value => {
+    if (!search.isConnected) return;
     state.fleetQuery = value;
-    return openFleetDirectory();
+    return back();
   });
+  if (!editable) return;
   byId('fleetAdd').onclick = () => openVehicle(null, back);
   const byVehicle = id => vehicles.find(vehicle => vehicle.id === id);
   document.querySelectorAll('[data-fleet-edit]').forEach(button =>
@@ -3272,6 +3293,16 @@ async function applyDeltaTick(info, tickStarted) {
     for (const [key, value] of Object.entries(small)) {
       if (key === 'trips' || key === 'orders') continue;
       state.data[key] = value;
+    }
+  }
+  if (small?.vehicles) {
+    const trucks=new Map(small.vehicles.map(v=>[v.id,v]));
+    for(const trip of state.data.trips){
+      const v=trucks.get(trip.vehicle_id);
+      if(v && ['plan','run'].includes(trip.status)){
+        trip.trailer_plate=v.trailer_plate;
+        trip.vehicle_type=v.type_name;
+      }
     }
   }
   const renderStarted = performance.now();
