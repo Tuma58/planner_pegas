@@ -284,7 +284,7 @@ export function docsDueAll(db, opts = {}) {
 
 // ── Карточка целиком ──
 export function vehicleCard(db, vehicleId, opts = {}) {
-  const vehicle = db.prepare(`SELECT v.id, v.plate, v.model, v.trailer_plate, v.driver_name, v.status, v.out_since,
+  const vehicle = db.prepare(`SELECT v.id, v.plate, v.model, v.trailer_plate, v.driver_name, v.status, v.out_since, v.in_since,
     t.name AS type_name FROM vehicles v LEFT JOIN vehicle_types t ON t.id=v.type_id WHERE v.id=?`).get(vehicleId);
   if (!vehicle) return null;
   const o = settingsOpts(db, opts);
@@ -295,7 +295,14 @@ export function vehicleCard(db, vehicleId, opts = {}) {
   const trailer = trailerPlate && hasTable(db, 'trailers')
     ? db.prepare('SELECT plate, model FROM trailers WHERE plate=?').get(trailerPlate) || null : null;
   const limit = Number(opts.historyLimit) > 0 ? Number(opts.historyLimit) : 10;
+  const moves = hasTable(db,'trailer_moves') ? db.prepare(`SELECT m.trailer_plate,m.moved_at,m.applied_at,
+    m.origin,m.failure,u.full_name author,a.plate from_plate,b.plate to_plate FROM trailer_moves m
+    LEFT JOIN users u ON u.id=m.moved_by LEFT JOIN vehicles a ON a.id=m.from_vehicle_id
+    LEFT JOIN vehicles b ON b.id=m.to_vehicle_id WHERE m.from_vehicle_id=? OR m.to_vehicle_id=?
+    ORDER BY datetime(m.moved_at) DESC,m.rowid DESC LIMIT ?`).all(vehicleId,vehicleId,limit) : [];
+  const pilot = hasTable(db,'vehicle_trackers') ? db.prepare('SELECT pilot_number,imei FROM vehicle_trackers WHERE vehicle_id=?').get(vehicleId) : null;
   const history = {
+    moves,
     repairs: db.prepare(`SELECT id, arrived_at, released_at, purpose, complaint, status FROM repair_orders
       WHERE vehicle_id=? ORDER BY COALESCE(arrived_at, created_at) DESC LIMIT ?`).all(vehicleId, limit),
     trips: db.prepare(`SELECT t.id, t.starts_at, t.status, fz.name AS from_zone, tz.name AS to_zone
@@ -309,6 +316,7 @@ export function vehicleCard(db, vehicleId, opts = {}) {
   return {
     vehicle: { id: vehicle.id, plate: vehicle.plate, model: vehicle.model || '', type: vehicle.type_name || '',
       trailerPlate: vehicle.trailer_plate || '', trailerModel: trailer?.model || '', driver: vehicle.driver_name || '',
+      pilot:pilot?.pilot_number || '',imei:opts.showImei ? pilot?.imei : undefined,inSince:vehicle.in_since,
       status: vehicle.status, outSince: vehicle.out_since || null },
     card: Object.fromEntries(Object.keys(CARD_FIELDS).map(key => [key, card?.[key] ?? null])),
     updatedAt: card?.updated_at || null, updatedBy: card?.updated_by_name || '',
@@ -388,7 +396,7 @@ export async function vehicleCardApi(ctx) {
   const rights = vehicleCardRights(user, access, hasPermission);
   if (!rights.read) { errorJson(response, 403, 'Карточка ТС — для Ремзоны, Ресурса, Выпуска и руководителя'); return true; }
   const settings = settingsObject(db);
-  const opts = { horizonDays: planHorizonOf(settings), warnDays: docsWarnOf(settings), settings };
+  const opts = { showImei: rights.write, horizonDays: planHorizonOf(settings), warnDays: docsWarnOf(settings), settings };
   const rest = decodeURIComponent(pathname.slice('/api/vehicle-card/'.length));
   if (request.method === 'GET' && rest === 'to-status') {
     json(response, 200, { items: toStatusAll(db, opts), horizonDays: opts.horizonDays, canWrite: rights.write });
@@ -402,7 +410,14 @@ export async function vehicleCardApi(ctx) {
   if (request.method === 'GET') {
     const card = vehicleCard(db, rest, opts);
     if (!card) { errorJson(response, 404, 'Машина не найдена'); return true; }
-    json(response, 200, { ...card, canWrite: rights.write });
+    const today=mskDay(Date.now());
+    const from=mskDay(Date.now()-30*86400000);
+    const mileage=ctx.mileageReport?.(db,from,today,rest).perVehicle[0];
+    const recent=mileage ? {from,toExclusive:today,km:mileage.rawKm,missing:mileage.coverage['нет данных']||0} : null;
+    const expenses=ctx.expensesAccess?.(user,settings) && access.money==='full'
+      ? db.prepare('SELECT spent_on,amount,vat FROM expenses WHERE vehicle_id=? ORDER BY spent_on DESC LIMIT 10').all(rest)
+      : undefined;
+    json(response, 200, { ...card,recent,expenses,canWrite: rights.write });
     return true;
   }
   if (request.method === 'PATCH') {

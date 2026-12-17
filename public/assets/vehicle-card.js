@@ -61,6 +61,9 @@ function viewHtml(data) {
       <section class="section s6"><div class="sec-h"><span class="st">Реквизиты</span></div><div class="sec-b"><div class="bi-list">
         ${row('Статус', escapeHtml(VEHICLE_STATUS[v.status] || v.status))}
         ${row('Водитель', text(v.driver))}
+        ${row('Ввод в эксплуатацию',text(v.inSince))}
+        ${row('Pilot',text(v.pilot))}
+        ${v.imei ? row('IMEI',text(v.imei)) : ''}
         ${row('Прицеп', text([v.trailerPlate, v.trailerModel].filter(Boolean).join(' · ')))}
         ${row('VIN', text(c.vin))}${row('Год выпуска', c.year ? escapeHtml(String(c.year)) : '')}
         ${row('СТС', text(c.sts_number))}${row('ПТС', text(c.pts_number))}
@@ -85,6 +88,15 @@ function viewHtml(data) {
           <td class="num">${item.daysLeft == null ? '—' : `${item.daysLeft} сут`}</td><td>${tag(DOC_LABEL[item.status])}</td></tr>`).join('')}</tbody></table></div></section>
       <section class="section"><div class="sec-h"><span class="st">История</span><span class="hint">последние записи</span></div>
         <div class="sec-b vc-hist">
+        ${data.recent ? `<h4>Пробег за 30 полных суток · МСК</h4>
+          <p>${Math.round(data.recent.km).toLocaleString('ru-RU')} км · без данных за ${data.recent.missing} дн.</p>` : ''}
+        ${data.expenses?.length ? `<h4>Последние затраты по документам</h4>
+          ${data.expenses.map(x=>row(escapeHtml(x.spent_on),Number(x.amount).toLocaleString('ru-RU')+' ₽ '+(x.vat?'с НДС':'без НДС'))).join('')}` : ''}
+        <h4>История сцепки · МСК</h4>
+        <table class="bi-table"><thead><tr><th>Дата</th><th>Прицеп</th><th>Откуда → куда</th><th>Автор</th><th>Источник</th></tr></thead>
+          <tbody>${(h.moves || []).map(m=>`<tr><td>${new Date(m.moved_at.replace(' ','T')+'Z').toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})}</td>
+            <td>${text(m.trailer_plate)}</td><td>${text(m.from_plate || 'Свободен')} → ${text(m.to_plate || 'Свободен')}</td>
+            <td>${text(m.author)}</td><td>${text(m.failure || (!m.applied_at?'Запланировано':m.origin || 'Журнал'))}</td></tr>`).join('') || '<tr><td colspan="5">Нет подтверждённых событий. Исторический состав неизвестен.</td></tr>'}</tbody></table>
         <h4>Ремзона</h4><table class="bi-table"><thead><tr><th>Заезд</th><th>Выпуск</th><th>Причина</th><th>Что случилось</th><th>Статус</th></tr></thead>
           <tbody>${h.repairs.map(r => `<tr><td class="mono">${dt(r.arrived_at)}</td><td class="mono">${dt(r.released_at)}</td>
             <td>${escapeHtml(r.purpose)}</td><td>${escapeHtml(r.complaint)}</td><td>${escapeHtml(REPAIR_STATUS[r.status] || r.status)}</td></tr>`).join('') || empty}</tbody></table>

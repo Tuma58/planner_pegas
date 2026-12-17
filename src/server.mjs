@@ -1,3 +1,4 @@
+import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
 import {mileageReport} from './mileage-report.mjs';
@@ -576,12 +577,16 @@ function listVehicles() {
     rates = JSON.parse(db.prepare(`SELECT value FROM app_meta
       WHERE key='driver_run_rate'`).get()?.value || '{}').rates || {};
   } catch { /* кэш ещё не собран */ }
-  return db.prepare(`SELECT v.*,vt.name type_name,z.name zone_name,z.color zone_color,
-      (SELECT tr.model FROM trailers tr
-        WHERE tr.plate=TRIM(COALESCE(v.trailer_plate,''))) trailer_model
+  const {groups}=registry(db);
+  return db.prepare(`SELECT v.*,vt.name type_name,z.name zone_name,z.color zone_color
     FROM vehicles v JOIN vehicle_types vt ON vt.id=v.type_id
     LEFT JOIN zones z ON z.id=v.zone_id ORDER BY v.plate`).all()
-    .map(vehicle => ({ ...vehicle, run_rate: rates[vehicle.plate] || null }));
+    .map(vehicle => {
+      const g=groups.get(trailerKey(vehicle.trailer_plate));
+      const card=g && !g.problem ? g.cards[0] : null;
+      return {...vehicle,trailer_plate:card?.plate || vehicle.trailer_plate,trailer_model:card?.model || null,
+        trailer_uid:card?.fleet_uid || null,fleet_warning:g?.problem || null,run_rate:rates[vehicle.plate] || null};
+    });
 }
 
 // Диета bootstrap (заказ руководителя 22.10, «чем больше продукт — тем
@@ -591,7 +596,7 @@ function listVehicles() {
 // однопоточном сервере — треть CPU уходила на упаковку. Горизонт ставит
 // потолок размеру навсегда. Отклонённые рейсы — 30 суток (реестр продаж).
 function listTrips(search = '') {
-  return db.prepare(`SELECT t.*,v.plate vehicle_plate,v.trailer_plate,v.driver_name,vt.name vehicle_type,
+  const rows=db.prepare(`SELECT t.*,v.plate vehicle_plate,v.trailer_plate,v.driver_name,vt.name vehicle_type,
     f.name from_name,f.color from_color,d.name to_name,d.color to_color
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
     JOIN vehicle_types vt ON vt.id=v.type_id JOIN zones f ON f.id=t.from_zone_id
@@ -602,6 +607,7 @@ function listTrips(search = '') {
         OR (t.status IN ('unloaded','done','paid')
           AND datetime(COALESCE(t.unloaded_at, t.ends_at)) >= datetime('now','-92 days')))
     ORDER BY t.starts_at`).all(search, search, search);
+  return projectTripFleet(db,rows);
 }
 
 // Отклонённые заявки тоже отдаются: доска продаж строит из них реестр
@@ -1541,60 +1547,19 @@ function runDailyOpsReport() {
 // по факту не перецепили, правится задним числом штатной перецепкой.
 function runPlannedTrailerMoves() {
   try {
-    const due = db.prepare(`SELECT * FROM trailer_moves
-        WHERE applied_at IS NULL AND datetime(moved_at) <= datetime('now')`).all();
+    const due=db.prepare(`SELECT * FROM trailer_moves WHERE applied_at IS NULL
+      AND datetime(moved_at)<=datetime('now') ORDER BY datetime(moved_at),rowid`).all();
     for (const plan of due) {
-      const plate = canonTrailerPlate(plan.trailer_plate);
-      const holder = db.prepare(`SELECT id, plate FROM vehicles
-          WHERE TRIM(COALESCE(trailer_plate,''))=?`).get(plate);
-      const collision = db.prepare('SELECT id,trailer_plate FROM vehicles WHERE id<>?').all(holder?.id || '')
-        .some(v => plateKey(v.trailer_plate) === plateKey(plate));
-      if (collision) {
-        db.prepare("UPDATE trailer_moves SET applied_at=CURRENT_TIMESTAMP,note=note||' [не применена: дубликат прицепа]' WHERE id=?").run(plan.id);
-        continue;
-      }
-      const target = db.prepare('SELECT id, plate, trailer_plate FROM vehicles WHERE id=?')
-        .get(plan.to_vehicle_id);
-      if (!target) {
-        db.prepare(`UPDATE trailer_moves SET applied_at=datetime('now'),
-          note=note||' [не применена: тягач не найден]' WHERE id=?`).run(plan.id);
-        continue;
-      }
-      const applyType = (vehicleId, trailerPlate) => {
-        const trailer = db.prepare('SELECT type_id FROM trailers WHERE plate=?')
-          .get(canonTrailerPlate(trailerPlate));
-        if (trailer?.type_id) db.prepare('UPDATE vehicles SET type_id=? WHERE id=?')
-          .run(trailer.type_id, vehicleId);
-      };
-      db.exec('BEGIN IMMEDIATE');
       try {
-        if (holder && holder.id !== target.id) {
-          db.prepare(`UPDATE vehicles SET trailer_plate='', updated_at=CURRENT_TIMESTAMP
-            WHERE id=?`).run(holder.id);
-        }
-        const targetOld = String(target.trailer_plate || '').trim();
-        if (targetOld && targetOld.toLowerCase() !== 'без прицепа' &&
-            canonTrailerPlate(targetOld) !== plate) {
-          db.prepare(`INSERT INTO trailer_moves(id,trailer_plate,from_vehicle_id,to_vehicle_id,note,moved_at,applied_at)
-            VALUES(?,?,?,NULL,'отцеплен плановой перецепкой',datetime('now'),datetime('now'))`)
-            .run(randomUUID(), canonTrailerPlate(targetOld), target.id);
-        }
-        db.prepare(`UPDATE vehicles SET trailer_plate=?, updated_at=CURRENT_TIMESTAMP
-          WHERE id=?`).run(plate, target.id);
-        applyType(target.id, plate);
-        db.prepare(`UPDATE trailer_moves SET from_vehicle_id=?, applied_at=datetime('now')
-          WHERE id=?`).run(holder?.id || null, plan.id);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
+        const result=moveTrailer(db,{trailerPlate:plan.trailer_plate,toVehicleId:plan.to_vehicle_id},
+          plan.moved_by,plan);
+        notify('dispatcher','🔗 Плановая перецепка применена: '+result.moved,'vehicle',result.vehicleId,{category:'other'});
+      } catch(e) {
+        if(e.status!==409) throw e;
+        db.prepare(`UPDATE trailer_moves SET applied_at=CURRENT_TIMESTAMP,failure=? WHERE id=? AND applied_at IS NULL`)
+          .run(e.message,plan.id);
+        notify('resource','Плановая перецепка '+plan.trailer_plate+' не выполнена: '+e.message,'vehicle',plan.to_vehicle_id);
       }
-      notify('dispatcher', `🔗 Плановая перецепка применена: прицеп ${plan.trailer_plate} ` +
-        `${holder ? `снят с ${holder.plate} и ` : ''}поставлен на ${target.plate} ` +
-        `(план от ${String(plan.moved_at).slice(0, 10)}). Проверьте фактическое исполнение; ` +
-        `если по факту иначе — поправьте перецепкой задним числом`, 'vehicle', target.id,
-      { category: 'other' });
-      console.log('плановая перецепка применена:', plan.trailer_plate, '→', target.plate);
     }
   } catch (error) { console.error('плановые перецепки:', error); }
 }
@@ -3332,6 +3297,7 @@ async function runMonitoringPoll() {
       const answer = await pilotApi(`/api/v3/vehicles/status?imei=${chunk}`);
       const rows = answer?.data || [];
       if (!rows.length) continue;
+      const currentOwners=trailerSensors(db).owner;
       db.exec('BEGIN');
       try {
         for (const row of rows) {
@@ -3345,7 +3311,8 @@ async function runMonitoringPoll() {
               row.unixtimestamp ? new Date(row.unixtimestamp * 1000).toISOString() : null,
               sensors, String(row.imei));
             // Датчики прицепа сцепки дублируются к тягачу — для попапа сцепки.
-            if (link.vehicleId) updTrailerSensors.run(link.vehicleId, sensors);
+            const owner=currentOwners.get(String(row.imei));
+            if (owner) updTrailerSensors.run(owner, sensors);
             continue;
           }
           if (!Number.isFinite(row.lat) || !row.lat) continue;
@@ -5591,10 +5558,14 @@ setTimeout(() => {
 // двери открывались ИЛИ заметный ход температуры (двери настежь греют
 // реф на 4°+). Без подтверждения автофакт запрещён — только уведомление.
 async function unloadEvidence(vehicleId, visit) {
-  const trailerImei = db.prepare(`SELECT trailer_imei FROM vehicle_trackers
-    WHERE vehicle_id=?`).get(vehicleId)?.trailer_imei;
+  const trailerImei=trailerSensors(db).byTruck.get(vehicleId)?.imei;
+  const changed=db.prepare(`SELECT 1 FROM trailer_moves WHERE applied_at IS NOT NULL AND failure IS NULL
+    AND (from_vehicle_id=? OR to_vehicle_id=?) AND unixepoch(moved_at)>=?`).get(vehicleId,vehicleId,visit.ts-900);
+  if(changed) return {confirmed:false,why:'смена прицепа после начала стоянки'};
   if (!trailerImei) return { confirmed: false, why: 'нет трекера прицепа' };
   const answer = await pilotApi(`/api/v3/vehicles/sensors/discrete?imei=${trailerImei}&ts=${visit.ts - 900}&te=${visit.te + 900}`);
+  if (trailerSensors(db).byTruck.get(vehicleId)?.imei!==trailerImei)
+    return {confirmed:false,why:'сцепка изменилась во время опроса'};
   const sensors = answer?.data || [];
   const doors = sensors.find(item => /двер/i.test(item.name || ''));
   const doorOpened = (doors?.work || []).some(w =>
@@ -6299,10 +6270,11 @@ function runCrewBalanceWatch() {
 function runTrailerTypeSync() {
   try {
     let fixed = 0;
+    const {groups}=registry(db);
     for (const vehicle of db.prepare(`SELECT v.id, v.plate, v.trailer_plate, v.type_id
       FROM vehicles v WHERE v.status='work' AND COALESCE(v.trailer_plate,'')<>''`).all()) {
-      const trailer = db.prepare('SELECT type_id FROM trailers WHERE plate=?')
-        .get(canonTrailerPlate(vehicle.trailer_plate));
+      const group=groups.get(trailerKey(vehicle.trailer_plate));
+      const trailer=group && !group.problem ? group.cards[0] : null;
       if (trailer?.type_id && trailer.type_id !== vehicle.type_id) {
         db.prepare(`UPDATE vehicles SET type_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
           .run(trailer.type_id, vehicle.id);
@@ -6422,7 +6394,8 @@ function canOdometerKm(vehicleId) {
 // бестиповый — учится от типа этой сцепки (первая сцепка заполняет
 // справочник, дальше прицеп главный). Возвращает итоговый type_id.
 function trailerDrivenTypeId(rawTrailerPlate, chosenTypeId, { explicit = false, actor } = {}) {
-  const canon = canonTrailerPlate(rawTrailerPlate);
+  const canon = db.prepare('SELECT plate FROM trailers WHERE plate=?').get(rawTrailerPlate)?.plate ||
+    canonTrailerPlate(rawTrailerPlate);
   if (!canon) return chosenTypeId;
   const known = db.prepare('SELECT type_id FROM trailers WHERE plate=?').get(canon);
   if (known?.type_id) {
@@ -9141,7 +9114,7 @@ async function api(request, response, url) {
         ORDER BY o.window_from`).all(ordersSince) : [];
       const money = accessOf(db, user).money;
       return json(response, 200, { rev: compositeRev, sync: syncInfo,
-        trips: stripTrips(trips, money), orders: stripOrders(orders, money) });
+        trips: stripTrips(projectTripFleet(db,trips), money), orders: stripOrders(orders, money) });
     }
     if (dateFilter) {
       // Редкий путь с фильтром даты — без кэша, как раньше.
@@ -11577,12 +11550,14 @@ async function api(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/monitoring/positions') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
-    return json(response, 200, {
-      items: db.prepare(`SELECT p.*, v.plate, v.driver_name, t.trailer_number
-        FROM vehicle_positions p JOIN vehicles v ON v.id=p.vehicle_id
-        LEFT JOIN vehicle_trackers t ON t.vehicle_id=p.vehicle_id`).all(),
-      trailers: db.prepare(`SELECT tp.*, v.plate owner_plate FROM trailer_positions tp
-        LEFT JOIN vehicles v ON v.id=tp.vehicle_id`).all()
+    const {owner,byTruck}=trailerSensors(db);
+    const trucks=new Map(db.prepare('SELECT id,plate FROM vehicles').all().map(v=>[v.id,v.plate]));
+    return json(response,200,{
+      items:db.prepare(`SELECT p.*,v.plate,v.driver_name FROM vehicle_positions p JOIN vehicles v ON v.id=p.vehicle_id`)
+        .all().map(p=>({...p,trailer_number:byTruck.get(p.vehicle_id)?.number || null,
+          trailer_sensors_json:byTruck.get(p.vehicle_id)?.sensors_json || null})),
+      trailers:db.prepare('SELECT * FROM trailer_positions').all().map(t=>({...t,
+        vehicle_id:owner.get(t.imei) || null,owner_plate:trucks.get(owner.get(t.imei)) || null}))
     });
   }
   // Рамки ВГК: справочник для слоя карты (выучен из весогабаритных штрафов).
@@ -13009,23 +12984,27 @@ async function api(request, response, url) {
       `Прицеп ${String(body.trailerPlate).trim()} выведен из эксплуатации с ${outTrailer} — верните его в работу в справочнике прицепов`);
     const id = randomUUID();
     // Тип кузова живёт на прицепе: известный прицеп диктует тип сцепки.
-    const createTrailer = canonTrailerPlate(body.trailerPlate || '');
-    const createTypeId = trailerDrivenTypeId(createTrailer, body.typeId,{actor:user});
-    const createStatus = body.status || 'work';
-    db.prepare(`INSERT INTO vehicles(id,plate,trailer_plate,type_id,driver_name,zone_id,status,out_since,
-      model,in_since) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
-      id, body.plate.trim(), createTrailer, createTypeId, body.driverName || '',
-      body.zoneId || null, createStatus,
-      createStatus === 'out' ? String(body.outSince || new Date().toISOString()).slice(0, 10) : null,
-      String(body.model || '').trim() || null,date);
-    // Модель прицепа живёт на прицепе (как тип): запись в справочнике уже
-    // создана trailerDrivenTypeId — дописываем модель.
-    if (createTrailer && String(body.trailerModel || '').trim()) {
-      db.prepare(`UPDATE trailers SET model=?, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
-        .run(String(body.trailerModel).trim(), createTrailer);
-    }
-    audit(db, user, 'create', 'vehicle', id, body, requestIp(request));
-    audit(db,user,'commission','vehicle',id,{plate:body.plate,inSince:date},requestIp(request));
+    const createTrailer = db.prepare('SELECT plate FROM trailers WHERE plate=?').get(body.trailerPlate || '')?.plate ||
+      canonTrailerPlate(body.trailerPlate);
+    fleetTransaction(db,()=>{
+      const createTypeId = trailerDrivenTypeId(createTrailer, body.typeId,{actor:user});
+      const createStatus = body.status || 'work';
+      db.prepare(`INSERT INTO vehicles(id,plate,trailer_plate,type_id,driver_name,zone_id,status,out_since,
+        model,in_since) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
+        id, body.plate.trim(), '', createTypeId, body.driverName || '',
+        body.zoneId || null, createStatus,
+        createStatus === 'out' ? String(body.outSince || new Date().toISOString()).slice(0, 10) : null,
+        String(body.model || '').trim() || null,date);
+      changePair(db,{vehicleId:id,plate:createTrailer,typeId:createTypeId,actor:user.id,origin:'Ввод'});
+      // Модель прицепа живёт на прицепе (как тип): запись в справочнике уже
+      // создана trailerDrivenTypeId — дописываем модель.
+      if (createTrailer && String(body.trailerModel || '').trim()) {
+        db.prepare(`UPDATE trailers SET model=?, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
+          .run(String(body.trailerModel).trim(), createTrailer);
+      }
+      audit(db, user, 'create', 'vehicle', id, body, requestIp(request));
+      audit(db,user,'commission','vehicle',id,{plate:body.plate,inSince:date},requestIp(request));
+    });
     return json(response, 201, { id });
   }
 
@@ -13057,57 +13036,76 @@ async function api(request, response, url) {
     // Тип кузова живёт на прицепе (правило руководителя 14.09): при смене
     // прицепа тип сцепки подтягивается из справочника; вручную выбранный
     // тип уважается только для нового/бестипового прицепа (и учит его).
-    const patchTrailer = canonTrailerPlate(body.trailerPlate ?? current.trailer_plate);
-    const patchTypeId = trailerDrivenTypeId(patchTrailer, body.typeId ?? current.type_id,
-      { actor:user, explicit: body.typeId !== undefined && body.typeId !== current.type_id });
-    // Жизненный цикл: статус «Выведен» несёт дату вывода (можно задним
-    // числом, по умолчанию сегодня); возврат в работу дату очищает.
-    const patchStatus = body.status ?? current.status;
-    const patchOutSince = patchStatus === 'out'
-      ? String(body.outSince || current.out_since || new Date().toISOString()).slice(0, 10)
-      : null;
-    db.prepare(`UPDATE vehicles SET plate=?,trailer_plate=?,type_id=?,driver_name=?,zone_id=?,status=?,
-      unavailable_from=?,unavailable_to=?,out_since=?,model=?,
-      updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
-      body.plate ?? current.plate, patchTrailer,
-      patchTypeId, body.driverName ?? current.driver_name,
-      body.zoneId ?? current.zone_id, patchStatus,
-      body.unavailableFrom ?? current.unavailable_from, body.unavailableTo ?? current.unavailable_to,
-      patchOutSince,
-      body.model !== undefined ? (String(body.model).trim() || null) : current.model,
-      match[0]);
-    // Модель прицепа — на прицепе (как тип): правка из формы ТС переучивает
-    // справочник, при перецепке модель уедет вместе с прицепом.
-    if (body.trailerModel !== undefined && patchTrailer) {
-      db.prepare(`UPDATE trailers SET model=?, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
-        .run(String(body.trailerModel).trim() || null, patchTrailer);
-    }
-    // Смена водителя из карточки/справочника ТС синхронизирует справочник
-    // водителей: имя ищется без учёта регистра, новый — создаётся и
-    // закрепляется, прежний водитель этой сцепки открепляется.
-    const newDriver = String(body.driverName ?? '').trim();
-    if ('driverName' in body && newDriver !== String(current.driver_name || '').trim()) {
-      db.prepare(`UPDATE drivers SET vehicle_id=NULL,updated_at=CURRENT_TIMESTAMP
-        WHERE vehicle_id=?`).run(match[0]);
-      if (newDriver) {
-        // Матч по нормализованному ФИО (регистр, ё, пробелы): точное
-        // COLLATE NOCASE не прощало «ё» — «Королев» в карточке ТС тихо
-        // создавал дубля «Королёва» мимо щита (кейс 02.11, р984вн58).
-        const existing = db.prepare(`SELECT id, full_name FROM drivers WHERE status<>'fired'`).all()
-          .find(row => normDriverName(row.full_name) === normDriverName(newDriver));
-        if (existing) {
-          db.prepare(`UPDATE drivers SET vehicle_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
-            .run(match[0], existing.id);
-        } else {
-          db.prepare(`INSERT INTO drivers(id,full_name,vehicle_id) VALUES(?,?,?)`)
-            .run(randomUUID(), newDriver, match[0]);
+    const patchTrailer=body.trailerPlate===undefined ? current.trailer_plate || '' :
+      db.prepare('SELECT plate FROM trailers WHERE plate=?').get(body.trailerPlate || '')?.plate || canonTrailerPlate(body.trailerPlate);
+    fleetTransaction(db,()=>{
+      const latest=db.prepare('SELECT updated_at,trailer_plate FROM vehicles WHERE id=?').get(current.id);
+      if(!latest || latest.updated_at!==current.updated_at || (body.expectedUpdated && latest.updated_at!==body.expectedUpdated))
+        throw Object.assign(new Error('Карточка обновлена другим пользователем'),{status:409});
+      const replacing=trailerKey(current.trailer_plate)!==trailerKey(patchTrailer);
+      if (body.expectedTrailer!==undefined && trailerKey(body.expectedTrailer)!==trailerKey(current.trailer_plate))
+        throw Object.assign(new Error('Сцепка изменилась. Обновите карточку'),{status:409});
+      if (!replacing && patchTrailer && (body.trailerModel!==undefined ||
+          (body.typeId!==undefined && body.typeId!==current.type_id)) && registry(db).groups.get(trailerKey(patchTrailer))?.problem)
+        throw Object.assign(new Error('Сначала сверьте прицеп в инвентаризации'),{status:409});
+      const patchTypeId = !replacing && (body.typeId===undefined || body.typeId===current.type_id)
+        ? current.type_id : trailerDrivenTypeId(patchTrailer, body.typeId ?? current.type_id,
+        { actor:user, explicit: !replacing && body.typeId !== undefined && body.typeId !== current.type_id });
+      // Жизненный цикл: статус «Выведен» несёт дату вывода (можно задним
+      // числом, по умолчанию сегодня); возврат в работу дату очищает.
+      const patchStatus = body.status ?? current.status;
+      if (patchStatus==='out' && db.prepare('SELECT 1 FROM trailer_moves WHERE applied_at IS NULL AND to_vehicle_id=?').get(current.id))
+        throw Object.assign(new Error('На тягач запланирована перецепка'),{status:409});
+      if (patchStatus==='out' && current.status!=='out' && trailerKey(patchTrailer))
+        throw Object.assign(new Error('Перед выводом тягача отцепите прицеп'),{status:409});
+      const patchOutSince = patchStatus === 'out'
+        ? String(body.outSince || current.out_since || new Date().toISOString()).slice(0, 10)
+        : null;
+      db.prepare(`UPDATE vehicles SET plate=?,type_id=?,driver_name=?,zone_id=?,status=?,
+        unavailable_from=?,unavailable_to=?,out_since=?,model=?,
+        updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
+        body.plate ?? current.plate,
+        patchTypeId, body.driverName ?? current.driver_name,
+        body.zoneId ?? current.zone_id, patchStatus,
+        body.unavailableFrom ?? current.unavailable_from, body.unavailableTo ?? current.unavailable_to,
+        patchOutSince,
+        body.model !== undefined ? (String(body.model).trim() || null) : current.model,
+        match[0]);
+      changePair(db,{vehicleId:current.id,plate:patchTrailer,expected:current.trailer_plate,
+        actor:user.id,origin:body.fleetSource==='settings'?'Настройки':'Справочник ТС',typeId:patchTypeId});
+      // Модель прицепа — на прицепе (как тип): правка из формы ТС переучивает
+      // справочник, при перецепке модель уедет вместе с прицепом.
+      if (!replacing && body.trailerModel !== undefined && patchTrailer) {
+        db.prepare(`UPDATE trailers SET model=?, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
+          .run(String(body.trailerModel).trim() || null, patchTrailer);
+      }
+      // Смена водителя из карточки/справочника ТС синхронизирует справочник
+      // водителей: имя ищется без учёта регистра, новый — создаётся и
+      // закрепляется, прежний водитель этой сцепки открепляется.
+      const newDriver = String(body.driverName ?? '').trim();
+      if ('driverName' in body && newDriver !== String(current.driver_name || '').trim()) {
+        db.prepare(`UPDATE drivers SET vehicle_id=NULL,updated_at=CURRENT_TIMESTAMP
+          WHERE vehicle_id=?`).run(match[0]);
+        if (newDriver) {
+          // Матч по нормализованному ФИО (регистр, ё, пробелы): точное
+          // COLLATE NOCASE не прощало «ё» — «Королев» в карточке ТС тихо
+          // создавал дубля «Королёва» мимо щита (кейс 02.11, р984вн58).
+          const existing = db.prepare(`SELECT id, full_name FROM drivers WHERE status<>'fired'`).all()
+            .find(row => normDriverName(row.full_name) === normDriverName(newDriver));
+          if (existing) {
+            db.prepare(`UPDATE drivers SET vehicle_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`)
+              .run(match[0], existing.id);
+          } else {
+            db.prepare(`INSERT INTO drivers(id,full_name,vehicle_id) VALUES(?,?,?)`)
+              .run(randomUUID(), newDriver, match[0]);
+          }
         }
       }
-    }
-    const event = patchStatus===current.status ? 'update' : patchStatus==='out' ? 'withdraw'
-      : current.status==='out' ? 'restore' : 'update';
-    audit(db,user,event,'vehicle',match[0],{...body,previousPlate:current.plate,plate:body.plate ?? current.plate,
-      outSince:patchOutSince},requestIp(request));
+      const event = patchStatus===current.status ? 'update' : patchStatus==='out' ? 'withdraw'
+        : current.status==='out' ? 'restore' : 'update';
+      audit(db,user,event,'vehicle',match[0],{...body,previousPlate:current.plate,plate:body.plate ?? current.plate,
+        outSince:patchOutSince},requestIp(request));
+    });
     return json(response, 200, { ok: true });
   }
   // Запрос загрузки от ресурсника: адресное авто-сообщение продажам
@@ -13715,74 +13713,48 @@ async function api(request, response, url) {
     if (!plate) return errorJson(response, 422, 'Укажите прицеп (plate)');
     const from = String(url.searchParams.get('from') || '2026-08-01').slice(0, 10);
     const to = String(url.searchParams.get('to') || new Date().toISOString()).slice(0, 10);
-    // Интервалы сцепок: события журнала по канон-номеру + хвост от
-    // последнего события до «сейчас» на текущем держателе. До первого
-    // события истории нет — прицеп считается на держателе первого
-    // события «от начала периода» (честное допущение, видно в ответе).
-    const moves = db.prepare(`SELECT moved_at, from_vehicle_id, to_vehicle_id FROM trailer_moves
-      WHERE UPPER(REPLACE(trailer_plate,' ','')) = REPLACE(?,' ','')
-      ORDER BY moved_at`).all(plate);
-    const intervals = [];
-    let cursorVehicle = moves.length ? moves[0].from_vehicle_id : null;
-    let cursorFrom = from;
-    if (!moves.length) {
-      const holder = db.prepare(`SELECT id FROM vehicles
-        WHERE UPPER(REPLACE(COALESCE(trailer_plate,''),' ','')) = REPLACE(?,' ','')`).get(plate);
-      cursorVehicle = holder?.id || null;
+    if (![from,to].every(day=>/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))
+      && new Date(day).toISOString().slice(0,10)===day) || to<=from || Date.parse(to)-Date.parse(from)>366*86400000)
+      return errorJson(response,422,'Проверьте даты пробега прицепа (до 366 дней)');
+    const timeline=fleetTimeline(db);
+    const start=Date.parse(from+'T00:00:00+03:00'), end=Math.min(Date.now(),Date.parse(to+'T00:00:00+03:00'));
+    const parts=[], uncertainDays=new Set();
+    let rawKm=0, estimatedKm=0;
+    for(const [truck,lane] of Object.entries(timeline.lanes)) {
+      const links=lane.filter(l=>!l.planned && trailerKey(l.trailer)===trailerKey(plate)
+        && (!l.from || Date.parse(l.from)<end) && (!l.to || Date.parse(l.to)>start));
+      if(!links.length) continue;
+      const car=mileageReport(db,from,to,timeline.current[truck].id).perVehicle[0];
+      for(const d of car?.details || []) {
+        const a=Date.parse(d.day+'T00:00:00+03:00'), b=a+86400000;
+        const segment=links.find(l=>(!l.from || Date.parse(l.from)<b) && (!l.to || Date.parse(l.to)>a));
+        if(!segment) continue;
+        if(segment.uncertain || (segment.from && Date.parse(segment.from)>a) ||
+            (segment.to && Date.parse(segment.to)<b) || b>end || d.km==null) {
+          uncertainDays.add(d.day);
+          continue;
+        }
+        parts.push({vehicle:truck,from:d.day,to:new Date(b+10800000).toISOString().slice(0,10),
+          km:d.km,source:d.source,quality:d.quality});
+        rawKm+=d.km;
+        if(d.quality==='estimated') estimatedKm+=d.km;
+      }
     }
-    for (const move of moves) {
-      const at = String(move.moved_at).slice(0, 10);
-      if (cursorVehicle && at > cursorFrom) intervals.push({ vehicleId: cursorVehicle, from: cursorFrom, to: at });
-      cursorVehicle = move.to_vehicle_id;
-      cursorFrom = at;
-    }
-    if (cursorVehicle && to > cursorFrom) intervals.push({ vehicleId: cursorVehicle, from: cursorFrom, to });
-    const runKm = db.prepare(`SELECT COALESCE(SUM(CASE WHEN COALESCE(can_km,0) > 0
-        THEN can_km ELSE km END), 0) km
-      FROM vehicle_daily_runs WHERE vehicle_id=? AND day >= ? AND day < ?`);
-    const parts = intervals
-      .filter(part => part.to > from && part.from < to)
-      .map(part => {
-        const a = part.from < from ? from : part.from;
-        const b = part.to > to ? to : part.to;
-        const vehicle = db.prepare('SELECT plate FROM vehicles WHERE id=?').get(part.vehicleId);
-        return { vehicle: vehicle?.plate || '?', from: a, to: b,
-          km: Math.round(runKm.get(part.vehicleId, a, b).km) };
-      });
-    return json(response, 200, { plate, from, to,
-      totalKm: parts.reduce((sum, part) => sum + part.km, 0),
-      parts, historyNote: moves.length ? null
-        : 'журнала перецепов по прицепу нет — весь период посчитан по текущему держателю' });
+    return json(response,200,{plate,from,to,totalKm:parts.length?Math.round(rawKm):null,estimatedKm,
+      parts,uncertainDays:[...uncertainDays].sort(),historyNote:'Только полные сутки МСК с подтверждённой сцепкой. Дни без истории и неполные интервалы исключены.'});
   }
   if (request.method === 'GET' && pathname === '/api/trailers') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
-    const attached = db.prepare(`SELECT TRIM(trailer_plate) tp, id vehicle_id, plate
-      FROM vehicles WHERE TRIM(COALESCE(trailer_plate,''))<>''
-        AND LOWER(TRIM(trailer_plate)) NOT IN ('без прицепа','нет','-','—')`).all();
-    // Свободные: последняя запись журнала по прицепу — «отцеплен», и сейчас
-    // он не висит ни на одном ТС.
-    const detached = db.prepare(`SELECT trailer_plate tp, MAX(moved_at) at FROM trailer_moves
-      GROUP BY trailer_plate HAVING (SELECT to_vehicle_id FROM trailer_moves m2
-        WHERE m2.trailer_plate=trailer_moves.trailer_plate ORDER BY moved_at DESC LIMIT 1) IS NULL`).all()
-      .filter(row => !attached.some(item => item.tp === row.tp))
-      // выведенные из эксплуатации прицепы перецепке не предлагаются
-      .filter(row => !db.prepare(`SELECT 1 FROM trailers
-        WHERE plate=? AND out_since IS NOT NULL`).get(row.tp));
-    return json(response, 200, { attached, detached });
+    const {attached,detached,conflicts,revision}=registry(db);
+    return json(response,200,{attached,detached,conflicts,revision});
   }
 
-  // Реестр прицепов (жизненный цикл 29.09): номер, тип, где висит,
-  // дата вывода из эксплуатации. Правится в «Настройки → Состав ТС».
   if (request.method === 'GET' && pathname === '/api/trailers-registry') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
-    const list = db.prepare(`SELECT tr.plate, tr.out_since, tr.model, vt.name type_name,
-        (SELECT v.plate FROM vehicles v WHERE TRIM(COALESCE(v.trailer_plate,''))=tr.plate
-           AND v.status<>'out' LIMIT 1) holder_plate
-      FROM trailers tr LEFT JOIN vehicle_types vt ON vt.id=tr.type_id
-      ORDER BY tr.out_since IS NOT NULL, tr.plate`).all();
-    return json(response, 200, { trailers: list });
+    const {trailers,revision}=registry(db);
+    return json(response,200,{trailers,revision});
   }
   match = route(/^\/api\/trailers\/([^/]+)$/, pathname);
   if (match && request.method === 'PATCH') {
@@ -13792,14 +13764,20 @@ async function api(request, response, url) {
     const plate = decodeURIComponent(match[0]).trim();
     const trailer = db.prepare('SELECT plate, out_since FROM trailers WHERE plate=?').get(plate);
     if (!trailer) return errorJson(response, 404, 'Прицеп не найден в реестре');
+    const g=registry(db).groups.get(trailerKey(plate));
+    if(g?.problem && !(body.outSince==='' && g.cards.length===1 && g.holders.length<=1))
+      return errorJson(response,409,g.problem+' · сначала сверка в инвентаризации');
+    if(body.outSince && db.prepare('SELECT trailer_plate FROM trailer_moves WHERE applied_at IS NULL').all()
+      .some(m=>trailerKey(m.trailer_plate)===trailerKey(plate))) return errorJson(response,409,'Есть плановая перецепка');
+    if(body.outSince && g?.holders.length) return errorJson(response,409,'Прицеп закреплён за тягачом');
     if (body.typeId !== undefined) {
       const typeRow = db.prepare('SELECT id, name FROM vehicle_types WHERE id=?').get(body.typeId);
       if (!typeRow) return errorJson(response, 422, 'Неизвестный тип кузова');
       db.prepare(`UPDATE trailers SET type_id=?, updated_at=CURRENT_TIMESTAMP WHERE plate=?`)
         .run(typeRow.id, plate);
       // Сцепка-держатель выравнивается сразу, не ждёт ежечасный сторож.
-      db.prepare(`UPDATE vehicles SET type_id=?, updated_at=CURRENT_TIMESTAMP
-        WHERE TRIM(COALESCE(trailer_plate,''))=? AND status<>'out'`).run(typeRow.id, plate);
+      if(g?.holders[0]) db.prepare('UPDATE vehicles SET type_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?')
+        .run(typeRow.id, g.holders[0].id);
       audit(db, user, 'update', 'trailer', plate, body, requestIp(request));
     }
     if (body.model !== undefined) {
@@ -13828,100 +13806,10 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, 'fleet:write');
     if (!user) return;
     const body = await readJson(request);
-    const {plate:trailerPlate,error:plateError} = resolveTrailer(db,body.trailerPlate);
-    if (plateError) return errorJson(response,409,plateError);
-    if (!trailerPlate) return errorJson(response, 422, 'Укажите прицеп');
-
-    const holder = db.prepare(`SELECT id, plate, trailer_plate FROM vehicles
-      WHERE TRIM(COALESCE(trailer_plate,''))=?`).get(trailerPlate);
-    if (trailerConflict(trailerPlate,holder?.id))
-      return errorJson(response,409,'Проверьте дубликаты номера прицепа');
-    const target = body.toVehicleId
-      ? db.prepare('SELECT id, plate, trailer_plate FROM vehicles WHERE id=?').get(String(body.toVehicleId))
-      : body.toVehiclePlate
-        ? db.prepare(`SELECT id, plate, trailer_plate FROM vehicles
-            WHERE LOWER(REPLACE(plate,' ',''))=LOWER(REPLACE(?, ' ',''))`)
-          .get(String(body.toVehiclePlate))
-        : null;
-    if ((body.toVehicleId || body.toVehiclePlate) && !target) return errorJson(response, 404, 'ТС-приёмник не найдено');
-    if (target && holder && target.id === holder.id) {
-      return errorJson(response, 422, 'Прицеп уже на этой сцепке');
-    }
-    if (target) {
-      const outSince = db.prepare(`SELECT out_since FROM trailers
-        WHERE plate=? AND out_since IS NOT NULL`).get(trailerPlate)?.out_since;
-      if (outSince) return errorJson(response, 409,
-        `Прицеп ${trailerPlate} выведен из эксплуатации с ${outSince} — верните его в работу в справочнике прицепов`);
-    }
-    const note = String(body.note || '').slice(0, 200);
-    // Дата перецепки (решение руководителя 21.09): голая дата читается как
-    // 00:00 предприятия (МСК); прошлое/сейчас — применяем сразу с журналом
-    // задним числом; будущее — плановая, применит сторож в свой час.
-    const movedAtRaw = String(body.movedAt || '').trim();
-    let movedAtIso = new Date().toISOString();
-    if (movedAtRaw) {
-      const ms = /^\d{4}-\d{2}-\d{2}$/.test(movedAtRaw)
-        ? Date.parse(`${movedAtRaw}T00:00:00+03:00`) : Date.parse(movedAtRaw);
-      if (!Number.isFinite(ms)) return errorJson(response, 422, 'Некорректная дата перецепки');
-      movedAtIso = new Date(ms).toISOString();
-    }
-    const movedAtSql = movedAtIso.replace('T', ' ').slice(0, 19);
-    const planned = Date.parse(movedAtIso) > Date.now() + 60_000;
-    if (planned) {
-      if (!target) return errorJson(response, 422, 'Плановой перецепке нужен тягач-приёмник');
-      const id = randomUUID();
-      db.prepare(`INSERT INTO trailer_moves(id,trailer_plate,from_vehicle_id,to_vehicle_id,note,moved_by,moved_at)
-        VALUES(?,?,NULL,?,?,?,?)`).run(id, canonTrailerPlate(trailerPlate), target.id,
-        note, user.id, movedAtSql);
-      audit(db, user, 'trailer-move-plan', 'vehicle', target.id,
-        { trailerPlate, to: target.plate, movedAt: movedAtIso }, requestIp(request));
-      return json(response, 200, { ok: true, planned: true,
-        moved: `${trailerPlate} → ${target.plate} по плану с ` +
-          new Date(Date.parse(movedAtIso) + 3 * 3.6e6).toISOString().slice(0, 10) });
-    }
-    const move = db.prepare(`INSERT INTO trailer_moves(id,trailer_plate,from_vehicle_id,to_vehicle_id,note,moved_by,moved_at,applied_at)
-      VALUES(?,?,?,?,?,?,?,datetime('now'))`);
-    const targetOld = target ? String(target.trailer_plate || '').trim() : '';
-    // Тип кузова живёт на прицепе (правило руководителя 14.09): вместе с
-    // прицепом тягач получает и его тип из справочника trailers.
-    const applyTrailerType = (vehicleId, plate) => {
-      const trailer = db.prepare('SELECT type_id FROM trailers WHERE plate=?')
-        .get(canonTrailerPlate(plate));
-      if (trailer?.type_id) db.prepare(`UPDATE vehicles SET type_id=? WHERE id=?`)
-        .run(trailer.type_id, vehicleId);
-    };
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      if (holder) db.prepare(`UPDATE vehicles SET trailer_plate='', updated_at=CURRENT_TIMESTAMP
-        WHERE id=?`).run(holder.id);
-      if (target) {
-        if (targetOld && targetOld.toLowerCase() !== 'без прицепа') {
-          if (body.swap && holder) {
-            // Обмен: прицеп приёмника уезжает на прежний тягач — с типом.
-            db.prepare(`UPDATE vehicles SET trailer_plate=?, updated_at=CURRENT_TIMESTAMP
-              WHERE id=?`).run(canonTrailerPlate(targetOld), holder.id);
-            applyTrailerType(holder.id, targetOld);
-            move.run(randomUUID(), targetOld, target.id, holder.id, `обмен: ${note}`, user.id, movedAtSql);
-          } else {
-            // Прицеп приёмника отцепляется в свободные.
-            move.run(randomUUID(), targetOld, target.id, null, `отцеплен при перецепке: ${note}`, user.id, movedAtSql);
-          }
-        }
-        db.prepare(`UPDATE vehicles SET trailer_plate=?, updated_at=CURRENT_TIMESTAMP
-          WHERE id=?`).run(canonTrailerPlate(trailerPlate), target.id);
-        applyTrailerType(target.id, trailerPlate);
-      }
-      move.run(randomUUID(), trailerPlate, holder?.id || null, target?.id || null, note, user.id, movedAtSql);
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-    audit(db, user, 'trailer-move', 'vehicle', target?.id || holder?.id || null,
-      { trailerPlate, from: holder?.plate || null, to: target?.plate || null, swap: Boolean(body.swap) },
-      requestIp(request));
-    return json(response, 200, { ok: true,
-      moved: `${trailerPlate}: ${holder?.plate || 'свободен'} → ${target?.plate || 'отцеплен'}` });
+    const result=moveTrailer(db,body,user.id);
+    audit(db,user,result.planned?'trailer-move-plan':'trailer-move','vehicle',result.vehicleId || body.toVehicleId || null,
+      {...result,swap:Boolean(body.swap)},requestIp(request));
+    return json(response,200,result);
   }
 
   // ── Отметка «данные направлены грузоотправителю» ──
@@ -15539,9 +15427,12 @@ async function api(request, response, url) {
     // разнобой прятал дубли (кейс АО 6753 58) и ломал точную проверку
     // занятости прицепа при редактировании ТС.
     fixed.trailerPlatesNormalized = 0;
+    const fleetGroups=registry(db).groups;
     for (const vehicle of db.prepare(`SELECT id, trailer_plate FROM vehicles
       WHERE COALESCE(trailer_plate,'')<>''`).all()) {
-      const canon = vehicle.trailer_plate.toUpperCase().replace(/\s+/g, ' ').trim();
+      const entry=fleetGroups.get(trailerKey(vehicle.trailer_plate));
+      if(!entry || entry.problem) continue;
+      const canon=entry.cards[0].plate;
       if (canon === vehicle.trailer_plate) continue;
       db.prepare(`UPDATE vehicles SET trailer_plate=? WHERE id=?`).run(canon, vehicle.id);
       fixed.trailerPlatesNormalized += 1;
@@ -15658,68 +15549,22 @@ async function api(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/trailer-timeline') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
-    const nowIso = new Date().toISOString();
-    const vehicles = db.prepare(`SELECT id, plate, TRIM(COALESCE(trailer_plate,'')) tp
-      FROM vehicles`).all();
-    const curr = new Map(vehicles.map(v => [v.id, v.tp && v.tp.toLowerCase() !== 'без прицепа' ? v.tp : '']));
-    const plateOf = new Map(vehicles.map(v => [v.id, v.plate]));
-    // интервалы по тягачу: список {from, to, trailer} (null = открыт)
-    const lanes = new Map(vehicles.map(v => [v.id, [{ from: null, to: null, trailer: curr.get(v.id) }]]));
-    const tIso = value => {
-      const raw = String(value || '');
-      const ms = Date.parse(raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`);
-      return Number.isFinite(ms) ? new Date(ms).toISOString() : raw;
-    };
-    const applied = db.prepare(`SELECT * FROM trailer_moves WHERE applied_at IS NOT NULL
-        AND datetime(moved_at) > datetime('now','-90 days')
-        ORDER BY datetime(moved_at) DESC, rowid DESC`).all();
-    for (const move of applied) {
-      const t = tIso(move.moved_at);
-      if (move.to_vehicle_id && lanes.has(move.to_vehicle_id)) {
-        const lane = lanes.get(move.to_vehicle_id);
-        const head = lane[0];
-        if (head.from === null) {
-          head.from = t;
-          lane.unshift({ from: null, to: t, trailer: '' });
-        }
+    response.setHeader('Cache-Control','no-store');
+    const result=fleetTimeline(db);
+    if(url.searchParams.get('schedule')==='1') {
+      // Safe read-only projection: no POST /sync, no personnel, no regeneration.
+      const crews=Object.create(null);
+      let unreadable=0;
+      for(const row of db.prepare('SELECT id,body FROM schedule_crews').all()){
+        try {crews[row.id]={ts:JSON.parse(row.body).ts || []};} catch {unreadable++;}
       }
-      if (move.from_vehicle_id && lanes.has(move.from_vehicle_id)) {
-        const lane = lanes.get(move.from_vehicle_id);
-        const head = lane[0];
-        if (head.from === null) head.trailer = canonTrailerPlate(move.trailer_plate);
-      }
+      projectCrews(db,crews);
+      result.schedule=Object.values(crews).flatMap(c=>c.ts.map(t=>({
+        id:t.vehicleId || null,plate:t.tyagach,trailer:t.vehicleId?t.pricep:null
+      })));
+      result.unreadable=unreadable;
     }
-    const plannedMoves = db.prepare(`SELECT * FROM trailer_moves WHERE applied_at IS NULL
-        ORDER BY datetime(moved_at) ASC`).all();
-    const proj = new Map(curr);
-    for (const move of plannedMoves) {
-      const t = tIso(move.moved_at);
-      const plate = canonTrailerPlate(move.trailer_plate);
-      // у нынешнего носителя прицеп уезжает в t
-      for (const [vid, tp] of proj) {
-        if (canonTrailerPlate(tp) === plate && vid !== move.to_vehicle_id) {
-          const lane = lanes.get(vid);
-          const tail = lane[lane.length - 1];
-          if (tail.to === null) { tail.to = t; lane.push({ from: t, to: null, trailer: '' }); }
-          proj.set(vid, '');
-        }
-      }
-      if (move.to_vehicle_id && lanes.has(move.to_vehicle_id)) {
-        const lane = lanes.get(move.to_vehicle_id);
-        const tail = lane[lane.length - 1];
-        if (tail.to === null) { tail.to = t; }
-        lane.push({ from: t, to: null, trailer: plate, planned: true });
-        proj.set(move.to_vehicle_id, plate);
-      }
-    }
-    const out = {};
-    for (const [vid, lane] of lanes) {
-      const plate = plateOf.get(vid);
-      // отдаём только тягачи, у которых есть смены или прицеп
-      if (lane.length === 1 && !lane[0].trailer) continue;
-      out[plate] = lane;
-    }
-    return json(response, 200, { asOf: nowIso, lanes: out });
+    return json(response,200,result);
   }
   // «Прямо сейчас» для главной руководителя: в пути, без заказа и
   // причины (поимённо), покрытие плана графика к гейту этапа 3.
@@ -16881,7 +16726,7 @@ async function api(request, response, url) {
       return errorJson(response, 403, 'Ведомость ФОТ — у руководителя направления');
     }
     const ctx = { db, request, response, url, pathname, user, access, json, errorJson, readJson, audit,
-      requestIp, settingsObject, hasPermission };
+      requestIp, settingsObject, hasPermission, expensesAccess, mileageReport };
     if (await vehicleCardApi(ctx)) return;
     if (payrollApi(ctx)) return;
     if (await crmApi(ctx)) return;

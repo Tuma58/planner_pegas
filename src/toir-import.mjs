@@ -46,11 +46,7 @@ export function migrateToirImport(db) {
 }
 
 // Госномер к виду планера (латиница→кириллица, без пробелов, нижний).
-const LATIN = 'ABEKMHOPCTYXabekmhopctyx';
-const CYR = 'АВЕКМНОРСТУХавекмнорстух';
-const normPlate = value => String(value || '')
-  .replace(/[A-Za-z]/g, ch => { const i = LATIN.indexOf(ch); return i >= 0 ? CYR[i] : ch; })
-  .replace(/\s+/g, '').toLowerCase();
+import { plateKey as normPlate } from './fleet-registration.mjs';
 
 // Эксель-серийная дата (время 1С — московское) → ISO UTC.
 export const serialToIso = value => {

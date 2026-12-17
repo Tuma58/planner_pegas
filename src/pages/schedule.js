@@ -210,32 +210,48 @@ async function sync(force){
 function save(){ localSave(); sync(false); }
 /* Перецепка с датой (21.09): интервалы прицепов приходят из планера —
    один контур с «Ресурсом», журналом и пробегом прицепов. */
-let TRAILER_TL = {};
-function loadTrailerTl(){
-  fetch('/api/trailer-timeline').then(r=>r.json())
-    .then(j=>{ TRAILER_TL = j.lanes || {}; renderGrid(); })
-    .catch(()=>{});
+let TRAILER_TL = {}, FLEET_NOW = new Map(), fleetStamp='', requestSeq=0;
+const canonPlate = v => String(v||'').toUpperCase().replace(/[\s-]/g,'')
+  .replace(/[ABEKMHOPCTYX]/g,c=>'АВЕКМНОРСТУХ'['ABEKMHOPCTYX'.indexOf(c)]);
+const fleetOf=t=>FLEET_NOW.get(t.vehicleId || canonPlate(t.tyagach));
+const activeTrailer=t=>{
+  const v=fleetOf(t);
+  if(!v) return fleetStamp?'нет в реестре':'уточняется';
+  return v.problem ? (v.trailer || '')+' · нужна сверка' : v.trailer;
+};
+const activeType=t=>fleetOf(t)?.type || '';
+const safeFleet=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function loadTrailerTl(){
+  const seq=++requestSeq;
+  try {
+    const r=await fetch('/api/trailer-timeline',{cache:'no-store'});
+    if(!r.ok) throw Error();
+    const j=await r.json();
+    if(seq!==requestSeq || !j.current) return;
+    const stamp=j.revision+JSON.stringify(j.lanes);
+    if(stamp===fleetStamp) return;
+    const map=new Map();
+    for(const [plate,v] of Object.entries(j.current)){
+      map.set(canonPlate(plate),v);
+      map.set(v.id,v);
+    }
+    FLEET_NOW=map; TRAILER_TL=j.lanes; fleetStamp=stamp;
+    renderGrid(); renderFix();
+  } catch {
+    if(seq!==requestSeq) return;
+    const el=document.getElementById('msg');
+    if(el) el.textContent='Не удалось обновить состав ТС. Проверьте соединение.';
+  }
 }
 loadTrailerTl();
-const canonPlate = v => String(v||'').toLowerCase().replace(/\s+/g,'');
-function trailerOn(tyagach, iso){
-  const lane = TRAILER_TL[Object.keys(TRAILER_TL).find(p=>canonPlate(p)===canonPlate(tyagach))||''];
-  if(!lane) return null;
-  const t = iso+'T23:59:59';
-  for(const seg of lane){
-    if((seg.from===null || seg.from<=t) && (seg.to===null || seg.to>iso+'T00:00:00')){
-      if(seg.from!==null && seg.from>t) continue;
-      if(seg.to!==null && seg.to<=iso+'T00:00:00') continue;
-      return seg;
-    }
-  }
-  return null;
-}
+window.addEventListener('pegas:fleet',loadTrailerTl);
+setInterval(()=>{if(!document.hidden && !document.getElementById('schedKeeper')?.hidden) loadTrailerTl()},15000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)loadTrailerTl()});
 const mskDay = t => t ? new Date(Date.parse(t)+3*3.6e6).toISOString().slice(0,10) : '';
 function trailerSwitchAt(tyagach, iso){
   const lane = TRAILER_TL[Object.keys(TRAILER_TL).find(p=>canonPlate(p)===canonPlate(tyagach))||''];
   if(!lane) return null;
-  return lane.find(seg=>seg.from && mskDay(seg.from)===iso) || null;
+  return lane.find(seg=>!seg.observed && seg.from && mskDay(seg.from)===iso) || null;
 }
 fetch('/api/health').then(r=>r.json()).then(j=>{
   if(j.assetVersion){ const el=document.querySelector('.sub');
@@ -772,7 +788,7 @@ function renderGrid(){
           const hcls=hv? ' hand '+hv.kind : '';
           const title=hv? `пересмена ${dayLabel(r)}: ${hv.from.fio||'?'} → ${hv.to.fio||'?'}, ${hv.status}` : '';
           const hs = trailerSwitchAt(t.tyagach, `${r.mk}-${String(r.n).padStart(2,'0')}`);
-          const hMark = hs ? `<span class="hitch" title="с этого дня прицеп ${hs.trailer||'снят'}${hs.planned?' (план)':''}">🔗</span>` : '';
+          const hMark = hs ? `<span class="hitch" title="с этого дня прицеп ${safeFleet(hs.trailer||'снят')}${hs.planned?' (план)':''}">🔗</span>` : '';
           if(c && c.conflict) return `<td class="mday conflict${we}" title="двое: ${c.drv.fio} и ${c.second.fio}">!!${hMark}</td>`;
           if(c) return `<td class="mday v${we}${hcls}" title="${(c.drv.fio||'подмена')}${title?' · '+title:''}">${shortFio(c.drv.fio)||'—'}${hMark}</td>`;
           /* машина в ремонте по планеру — не «без водителя» (ТЗ 13.11) */
@@ -780,10 +796,10 @@ function renderGrid(){
           return `<td class="mday gap${we}" title="${dayLabel(r)}: машина без водителя">${hMark}</td>`;
         }).join('');
         h+=`<tr class="${first?'crew-top':''} machine">`+
-           `<td class="fix" style="left:${LEFT[0]}px" title="${t.filial} · прицеп ${t.pricep||'—'} · ${t.tip||'тип не указан'} · экипаж ${t.crew}${t.out?' · выведен из эксплуатации с '+outDate(t):''}${(()=>{
+           `<td class="fix" style="left:${LEFT[0]}px" title="${t.filial} · прицеп ${safeFleet(activeTrailer(t)||'—')} · ${safeFleet(activeType(t)||'тип не указан')} · экипаж ${t.crew}${t.out?' · выведен из эксплуатации с '+outDate(t):''}${(()=>{
               const sw=DAYS.map(r=>trailerSwitchAt(t.tyagach, r.mk+'-'+String(r.n).padStart(2,'0'))).filter(Boolean);
-              return sw.length? ' · перецепки: '+sw.map(x=>mskDay(x.from).slice(8,10)+'.'+mskDay(x.from).slice(5,7)+'→'+(x.trailer||'снят')+(x.planned?' (план)':'')).join(', ') : '';
-            })()}"><b>${t.tyagach}</b>${t.out?` <span class="tag out" title="выведен из эксплуатации с ${outDate(t)}">выведен</span>`:''}</td>`+
+              return sw.length? ' · перецепки: '+sw.map(x=>mskDay(x.from).slice(8,10)+'.'+mskDay(x.from).slice(5,7)+'→'+safeFleet(x.trailer||'снят')+(x.planned?' (план)':'')).join(', ') : '';
+            })()}"><b>${safeFleet(t.tyagach)}</b><small style="display:block">сейчас · ${safeFleet(activeTrailer(t)||'без прицепа')}</small>${t.out?` <span class="tag out" title="выведен из эксплуатации с ${outDate(t)}">выведен</span>`:''}</td>`+
            `<td class="fix" style="left:${LEFT[1]}px" title="дней с водителем: ${busy} из ${DAYS.length}">${busy}/${DAYS.length}
               ${outAll?'':`<button class="asgBtn" data-act="assign-btn" data-ts="${t.id}">назначить ▾</button><button class="asgBtn" data-act="hitch-btn" data-ts="${t.id}" title="Перецепка: сменить прицеп с даты (сегодня, задним числом или планово)">🔗</button>`}</td>`+
            `<td class="fix" style="left:${LEFT[2]}px"></td>`+
@@ -816,7 +832,7 @@ function renderGrid(){
         }else{
           const run=runAt(dr,DAYS,DAYS.length-1), lim=rezLimit(dr.rezhim);
           const ovp=overInfo(dr,'plan',DAYS).n, ovf=overInfo(dr,'fact',DAYS).n;
-          const drvTitle=[dr.tel||'', dr.filial, t?`прицеп ${t.pricep||'—'} · ${t.tip||''}`:'', `экипаж ${dr.crew}`,
+          const drvTitle=[dr.tel||'', dr.filial, t?`прицеп ${safeFleet(activeTrailer(t)||'—')} · ${safeFleet(activeType(t)||'')}`:'', `экипаж ${dr.crew}`,
             dr.lastBy? `изменил: ${dr.lastBy}, ${fullTime(dr.lastAt)}`:'правок не было'].filter(Boolean).join(' · ');
           info=[
             `<td class="fix" style="left:${LEFT[0]}px">${t?t.tyagach:'<span class="tag">подмена</span>'}</td>`,
@@ -976,12 +992,17 @@ async function openHitchPicker(tsId, btn){
   closeHitch(); closeAsgPicker();
   const t=tsById(tsId); if(!t) return;
   let cat={attached:[],detached:[]};
-  try{ cat=await (await fetch('/api/trailers')).json(); }catch(e){}
+  try{
+    await loadTrailerTl();
+    const r=await fetch('/api/trailers',{cache:'no-store'});
+    if(!r.ok) throw Error();
+    cat=await r.json();
+  }catch(e){document.getElementById('msg').textContent='Не удалось загрузить прицепы';return}
   const box=document.createElement('div');
   box.id='hitchPick'; box.className='asg-pop';
-  const today=new Date().toISOString().slice(0,10);
+  const today=mskDay(new Date().toISOString());
   box.innerHTML='<div style="margin-bottom:6px"><b>🔗 Перецепка · '+t.tyagach+'</b>'+
-    ' <span class="who">сейчас: '+(t.pricep||'без прицепа')+'</span></div>'+
+    ' <span class="who">сейчас: '+safeFleet(activeTrailer(t)||'без прицепа')+'</span></div>'+
     '<label style="display:block;margin-bottom:6px">с даты <input type="date" id="hitchDate" value="'+today+'"></label>'+
     '<input id="hitchQ" placeholder="прицеп — клик назначает" autocomplete="off">'+
     '<div class="asg-list" id="hitchList"></div>'+
@@ -992,15 +1013,20 @@ async function openHitchPicker(tsId, btn){
   box.style.top=Math.min(r.bottom+4, innerHeight-340)+'px';
   const list=box.querySelector('#hitchList'), q=box.querySelector('#hitchQ');
   const render=()=>{
-    const needle=q.value.trim().toLowerCase();
-    const row=(plate,extra,cls)=>'<div class="asg-row" data-plate="'+plate+'">'+plate+
-      (extra?' <span class="who '+(cls||'')+'">'+extra+'</span>':'')+'</div>';
-    const free=(cat.detached||[]).filter(x=>!needle||x.tp.toLowerCase().includes(needle))
+    const needle=canonPlate(q.value);
+    const row=(plate,extra,cls)=>'<div class="asg-row" data-plate="'+safeFleet(plate)+'">'+safeFleet(plate)+
+      (extra?' <span class="who '+(cls||'')+'">'+safeFleet(extra)+'</span>':'')+'</div>';
+    const free=(cat.detached||[]).filter(x=>!needle||canonPlate(x.tp).includes(needle))
       .map(x=>row(x.tp,'свободен','ok'));
-    const busyRows=(cat.attached||[]).filter(x=>x.plate!==t.tyagach)
-      .filter(x=>!needle||x.tp.toLowerCase().includes(needle))
+    const same=x=>canonPlate(x.plate)===canonPlate(t.tyagach);
+    const busyRows=(cat.attached||[]).filter(x=>!same(x))
+      .filter(x=>!needle||canonPlate(x.tp).includes(needle))
       .map(x=>row(x.tp,'на '+x.plate));
-    list.innerHTML=free.join('')+busyRows.join('') || '<div class="asg-row who">не найдено</div>';
+    const fixed=(cat.attached||[]).filter(x=>same(x)&&canonPlate(x.tp).includes(needle))
+      .map(x=>'<div class="who">'+safeFleet(x.tp)+' · уже закреплён</div>');
+    const conflicts=(cat.conflicts||[]).filter(x=>canonPlate(x.tp).includes(needle))
+      .map(x=>'<div class="who">'+safeFleet(x.tp)+' · '+safeFleet(x.problem)+'</div>');
+    list.innerHTML=fixed.join('')+free.join('')+busyRows.join('')+conflicts.join('') || '<div class="asg-row who">не найдено</div>';
   };
   list.addEventListener('mousedown',async e=>{
     const rw=e.target.closest('.asg-row[data-plate]'); if(!rw) return;
@@ -1010,14 +1036,14 @@ async function openHitchPicker(tsId, btn){
     try{
       const res=await fetch('/api/trailer-move',{method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({trailerPlate:plate, toVehiclePlate:t.tyagach, movedAt:when,
-          note:'из графика'})});
+        body:JSON.stringify({trailerPlate:plate, toVehiclePlate:t.tyagach, movedAt:when===today ? undefined : when,
+          note:'из графика',source:'schedule',revision:cat.revision})});
       const j=await res.json();
       if(!res.ok) throw new Error(j.error||'не удалось');
-      document.getElementById('msg').innerHTML='🔗 '+(j.moved||'перецепка оформлена');
-      if(when<=new Date().toISOString().slice(0,10)){ t.pricep=plate; save(); }
+      document.getElementById('msg').textContent='🔗 '+(j.moved||'перецепка оформлена');
+      window.plRefresh?.();
       loadTrailerTl();
-    }catch(err){ document.getElementById('msg').innerHTML='<b>Перецепка: '+err.message+'</b>'; }
+    }catch(err){ document.getElementById('msg').textContent='Перецепка: '+err.message; }
   });
   q.oninput=render;
   q.onkeydown=e=>{ if(e.key==='Escape') closeHitch(); };
@@ -1049,7 +1075,7 @@ function openAsgPicker(tsId, btn){
     const needle=q.value.trim().toLowerCase();
     const f=d=>!needle || d.fio.toLowerCase().includes(needle);
     const opt=(d,extra,cls)=>'<div class="asg-row" data-id="'+d.id+'">'+d.fio+
-      (extra?' <span class="who '+(cls||'')+'">'+extra+'</span>':'')+'</div>';
+      (extra?' <span class="who '+(cls||'')+'">'+safeFleet(extra)+'</span>':'')+'</div>';
     list.innerHTML=(free.filter(f).map(d=>opt(d,'свободен','ok')).join('')+
       busy.filter(f).map(d=>opt(d, (tsById(d.ts)||{}).tyagach||'')).join(''))
       || '<div class="asg-row who">никого не нашлось</div>';
@@ -1160,7 +1186,7 @@ function renderFix(){
     if(f!=='Все' && !c.ts.some(t=>t.filial===f) && !c.drv.some(d=>d.filial===f)) return;
     if(onlyFree && !c.ts.some(t=>!S.drv.some(d=>d.ts===t.id && alive(d)))) return;
     if(q){
-      const hay=(cid+' '+c.ts.map(t=>t.tyagach+' '+t.pricep).join(' ')+' '+
+      const hay=(cid+' '+c.ts.map(t=>t.tyagach+' '+activeTrailer(t)).join(' ')+' '+
         c.drv.map(d=>d.fio).join(' ')).toLowerCase();
       if(!hay.includes(q)) return;
     }
@@ -1174,7 +1200,7 @@ function renderFix(){
     c.ts.forEach(t=>{
       const pinned=S.drv.filter(d=>d.ts===t.id);
       h+=`<tr>
-        <td>${t.tyagach}${t.out?` <span class="tag out" title="выведен из эксплуатации с ${outDate(t)}">выведен</span>`:''}</td><td>${t.pricep}</td><td>${t.tip}</td>
+        <td>${t.tyagach}${t.out?` <span class="tag out" title="выведен из эксплуатации с ${outDate(t)}">выведен</span>`:''}</td><td>${safeFleet(activeTrailer(t))}</td><td>${safeFleet(activeType(t))}</td>
         <td><select class="inline" data-x="tsfil" data-id="${t.id}">
             ${['Пенза','Москва'].map(x=>`<option ${t.filial===x?'selected':''}>${x}</option>`).join('')}</select></td>
         <td>${pinned.length? pinned.map(d=>`${d.vac
@@ -1285,6 +1311,7 @@ document.getElementById('btnAddTs').onclick=async()=>{
     `<p class="hint" style="max-width:46ch">Борт заводится в общем справочнике ТС и сам
        появится здесь, в подборе ТС, ганте и отчётах. Продажа/списание — статус
        «Выведен» там же.</p>
+     <p><label>Ввод в эксплуатацию <input type="date" id="nvSince" value="${mskDay(new Date().toISOString())}" required></label></p>
      <p><label>Тягач <input id="nvPlate" size="14" placeholder="х000хх58"></label></p>
      <p><label>Прицеп <input id="nvTrailer" size="14" placeholder="можно пусто"></label></p>
      <p><label>Тип кузова <select id="nvType">${types.map(t=>`<option value="${t.id}">${t.name}</option>`).join('')}</select></label></p>
@@ -1298,16 +1325,16 @@ document.getElementById('btnAddTs').onclick=async()=>{
       (async()=>{
         try{
           const r=await fetch('/api/vehicles',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({plate, trailerPlate:box.querySelector('#nvTrailer').value.trim(),
+            body:JSON.stringify({plate, inSince:box.querySelector('#nvSince').value, trailerPlate:box.querySelector('#nvTrailer').value.trim(),
               typeId:box.querySelector('#nvType').value})});
           const j=await r.json().catch(()=>({}));
           if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
           const fl=box.querySelector('#nvFilial').value;
           const tp=types.find(t=>t.id===box.querySelector('#nvType').value)?.name||'';
-          S.ts.push({id:'T'+Date.now(), tyagach:plate, pricep:box.querySelector('#nvTrailer').value.trim(),
+          S.ts.push({id:'T'+Date.now(), vehicleId:j.id, tyagach:plate, pricep:box.querySelector('#nvTrailer').value.trim(),
             tip:String(tp).slice(0,12), filial:fl, crew:'X'+Date.now()});
           logAdd('добавлена сцепка '+plate+' ('+fl+') — заведена в справочник планера', []);
-          save(); renderFix(); fillZam(); renderGrid();
+          save(); await loadTrailerTl(); renderFix(); fillZam(); renderGrid();
           document.getElementById('dlg').hidden=true;
         }catch(e){ err.textContent='Справочник не принял: '+e.message; }
       })();
@@ -1460,15 +1487,15 @@ document.getElementById('btnLogCsv').onclick=()=>{
 /* ---------- сервис ---------- */
 document.getElementById('btnCsv').onclick=()=>{
   const days=daysSel();
-  const head=['Филиал','Тягач','Прицеп','Тип','Экипаж','Водитель','Телефон','Режим','Слой']
+  const head=['Филиал','Тягач','Прицеп на момент выгрузки','Тип','Экипаж','Водитель','Телефон','Режим','Слой']
     .concat(days.map(r=>dayLabel(r)));
   const out=[head];
   const occ=occupancy(days,S.drv);
-  S.ts.forEach(t=>out.push([t.filial,t.tyagach,t.pricep,t.tip,t.crew,'машина','','','кто за рулём']
+  S.ts.forEach(t=>out.push([t.filial,t.tyagach,activeTrailer(t),activeType(t),t.crew,'машина','','','кто за рулём']
     .concat(occ[t.id].map(c=>c? (c.conflict?'двое!':(c.drv.fio||'подмена')) : 'нет водителя'))));
   rowsFor().forEach(d=>{
     const t=tsById(d.ts);
-    ['plan','fact'].forEach(l=>out.push([d.filial,t?t.tyagach:'',t?t.pricep:'',t?t.tip:'',d.crew,
+    ['plan','fact'].forEach(l=>out.push([d.filial,t?t.tyagach:'',t?activeTrailer(t):'',t?activeType(t):'',d.crew,
       d.vac?'потребность':d.fio, d.tel, d.rezhim, l==='plan'?'план':'факт']
       .concat(days.map(r=>cget(d,l,r)))));
   });

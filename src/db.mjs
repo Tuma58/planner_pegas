@@ -1,3 +1,4 @@
+import { migrateFleet } from './fleet.mjs';
 import { migratePilotDays } from './pilot-days.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -478,6 +479,7 @@ export function openDatabase(databasePath, admin, options = {}) {
   // После сида: миграция читает settings.calculation (на свежей базе
   // настройки появляются только в seed).
   migrateGibdd(db);
+  migrateFleet(db);
   migrateBitrix(db);
   migrateToirImport(db);
   migrateWeightFrames(db);

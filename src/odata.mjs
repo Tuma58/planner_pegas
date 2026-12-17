@@ -1,5 +1,6 @@
+import { changePair, fleetTransaction } from './fleet.mjs';
 import { audit } from './db.mjs';
-import { checkTruck, plateKey, resolveTrailer } from './fleet-registration.mjs';
+import { checkTruck, plateKey } from './fleet-registration.mjs';
 import { randomUUID } from 'node:crypto';
 import { decryptSecret } from './security.mjs';
 
@@ -86,30 +87,28 @@ async function fetchCollection(config, secret, entitySet, filterQuery = '') {
 
 export function upsertPulled(db, entity, record) {
   if (entity === 'vehicles' && record.externalId && record.plate) {
-    const defaultType = db.prepare('SELECT id FROM vehicle_types ORDER BY name LIMIT 1').get();
-    const defaultZone = db.prepare('SELECT id FROM zones ORDER BY sort_order LIMIT 1').get();
-    const existing = db.prepare('SELECT id FROM vehicles WHERE external_id=? OR plate=? COLLATE NOCASE LIMIT 1')
-      .get(record.externalId, record.plate);
-    const invalid = checkTruck(db,record.plate,existing?.id);
-    const trailer = resolveTrailer(db,record.trailerPlate);
-    if (trailer.plate && db.prepare('SELECT trailer_plate FROM vehicles WHERE id<>?').all(existing?.id || '')
-      .some(v => plateKey(v.trailer_plate) === plateKey(trailer.plate))) throw Error('Прицеп занят другой сцепкой');
-    if (invalid || trailer.error) throw Error(invalid || trailer.error);
-    if (plateKey(record.plate) === plateKey(trailer.plate)) throw Error('Совпадают номера в сцепке');
-    if (existing) {
-      db.prepare(`UPDATE vehicles SET plate=?,driver_name=?,trailer_plate=?,external_id=?,
-        updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(
-        record.plate, record.driverName || '', trailer.plate, record.externalId, existing.id);
-    } else {
-      const vehicleId = randomUUID();
-      db.prepare(`INSERT INTO vehicles(
-        id,plate,type_id,driver_name,trailer_plate,zone_id,external_id,updated_at)
-        VALUES(?,?,?,?,?,?,?,CURRENT_TIMESTAMP)`).run(
-        vehicleId, record.plate, defaultType.id, record.driverName || '',
-        trailer.plate, defaultZone.id, record.externalId);
-      audit(db,null,'create','vehicle',vehicleId,{plate:record.plate,source:'1C'});
-    }
-    return 1;
+    return fleetTransaction(db,()=>{
+      const rows=db.prepare('SELECT id,plate,external_id,type_id FROM vehicles').all();
+      const matches=rows.filter(v=>v.external_id===record.externalId || plateKey(v.plate)===plateKey(record.plate));
+      if(matches.length>1 || (matches[0]?.external_id && matches[0].external_id!==record.externalId))
+        throw Error('Конфликт идентификаторов тягача в 1С');
+      const [existing]=matches;
+      const invalid=checkTruck(db,record.plate,existing?.id);
+      if(invalid) throw Error(invalid);
+      const id=existing?.id || randomUUID();
+      const typeId=existing?.type_id || db.prepare('SELECT id FROM vehicle_types ORDER BY name LIMIT 1').get().id;
+      if(existing) {
+        db.prepare(`UPDATE vehicles SET plate=?,driver_name=coalesce(?,driver_name),external_id=?,
+          updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(record.plate,record.driverName ?? null,record.externalId,id);
+      } else {
+        const zone=db.prepare('SELECT id FROM zones ORDER BY sort_order LIMIT 1').get();
+        db.prepare(`INSERT INTO vehicles(id,plate,type_id,driver_name,trailer_plate,zone_id,external_id,updated_at)
+          VALUES(?,?,?,?,'',?,?,CURRENT_TIMESTAMP)`).run(id,record.plate,typeId,record.driverName || '',zone.id,record.externalId);
+        audit(db,null,'create','vehicle',id,{plate:record.plate,source:'1C'});
+      }
+      if(record.trailerPlate!=null) changePair(db,{vehicleId:id,plate:record.trailerPlate,typeId,origin:'1С'});
+      return 1;
+    });
   }
   if (entity === 'customers' && record.externalId && record.name) {
     const existing = db.prepare('SELECT id FROM customers WHERE external_id=? OR name=? COLLATE NOCASE LIMIT 1')
