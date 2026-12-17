@@ -848,6 +848,8 @@ const MAIN_VIEWS = [
   { id: 'routes', title: 'Конструктор', show: () => can('orders:write') || can('trips:write') },
   { id: 'dispatcher', title: 'Диспетчер', show: () => true },
   { id: 'monitoring', title: 'Мониторинг', show: () => true },
+  { id: 'log-fleet', title: 'План парка', show: () => state.data.user.logisticsFleetViewer },
+  { id: 'log-resource', title: 'Гант ресурса', show: () => state.data.user.logisticsFleetViewer },
   { id: 'resource', title: 'Ресурс', show: () => can('fleet:write') },
   // Блок «Ремзона» — отдельная вкладка (НЕ часть Ресурса): этап
   // автономной конструкции, на подбор и гант пока не влияет.
@@ -862,7 +864,7 @@ const MAIN_VIEWS = [
   { id: 'prografik', title: 'Производственный график', show: () => true },
   { id: 'flows', title: 'Потоки', show: () => can('orders:write') || can('trips:write') || can('reports:read') },
   { id: 'delivery', title: 'План вывоза', show: () => can('orders:write') || can('trips:write') || can('reports:read') },
-  { id: 'fleetplan', title: 'План парка', show: () => can('trips:write') || can('fleet:write') || can('reports:read') },
+  { id: 'fleetplan', title: 'План парка', show: () => !state.data.user.logisticsFleetViewer && (can('trips:write') || can('fleet:write') || can('reports:read')) },
   { id: 'boss', title: 'Руководитель', show: () => can('reports:read') },
   // «💸 Затраты» (03.11, docs/costs-plan.md): доступ персональный —
   // admin и логины из настройки «Доступ к затратам» (решение 03.11).
@@ -945,7 +947,7 @@ const NAV_GROUPS = [
     { title: 'Работа Штаба', views: ['boss', 'staff', 'office-timesheet', 'payroll', 'payments', 'expenses', 'safety', 'gate'] }] },
   { dept: 'log', title: 'Логистика', coef: 'КИП', sub: [
     { title: 'Планирование и анализ', views: ['reports', 'logreports', 'crm', 'sales', 'routes', 'delivery', 'flows'] },
-    { title: 'Назначение', views: ['logist'] },
+    { title: 'Назначение', views: ['logist', 'log-fleet', 'log-resource'] },
     { title: 'Контроль', views: ['dispatcher', 'monitoring', 'incidents'] }] },
   { dept: 'drv', title: 'Эксплуатация', coef: 'КВЛ', sub: [
     // «ТО по парку» — экран ТОиР (решение руководителя 11.11).
@@ -987,6 +989,8 @@ const VIEW_META = {
   dispatcher: ['◎', 'Доска контроля рейсов: выход, погрузка, путь, выгрузка'],
   monitoring: ['⌁', 'Машины на карте по GPS'],
   resource: ['▣', 'Экипажи, график, недоступность ТС'],
+  'log-fleet': ['▧', 'План парка · только просмотр'],
+  'log-resource': ['▣', 'Гант ресурса · только просмотр'],
   fleetplan: ['▧', 'Закрепление парка по кругам'],
   incidents: ['⚠', 'Акты, возвраты, опоздания'],
   remzona: ['⚙', 'Заезды в ремонт: очередь, работы, выпуск']
@@ -1007,6 +1011,9 @@ function renderCascade() {
 const LEGACY_VIEWS = ['gantt', 'sales', 'logist', 'routes', 'dispatcher', 'monitoring', 'resource', 'remzona',
   'incidents', 'flows', 'delivery', 'fleetplan', 'prografik', 'boss', 'expenses', 'staff', 'dashboard'];
 function viewAllowed(id) {
+  if (id === 'log-fleet' || id === 'log-resource') {
+    return Boolean(state.data?.user?.logisticsFleetViewer) && viewAllowed('logist');
+  }
   // Мессенджер, дашборд и производственный график доступны всем без
   // оглядки на наборы (решения руководителя 12.11 и 16.11): общая
   // видимость достижения плана и единый экран планирования.
@@ -1325,7 +1332,7 @@ function renderMain() {
     state.renderedView = state.view + '/' + (state.resourceView || '');
   }
   const isResourceGantt = isResource && state.resourceView === 'gantt';
-  const timelineView = isGantt || isResourceGantt;
+  const timelineView = isGantt || isResourceGantt || state.view === 'log-resource';
   ['periodPrev', 'periodLabel', 'periodNext', 'scrollNav'].forEach(id =>
     byId(id).classList.toggle('hidden', !timelineView));
   byId('tbContext')?.classList.toggle('hidden', !timelineView);
@@ -1354,6 +1361,8 @@ function renderMain() {
       state, can, onReload: reload, showModal, closeModal, openTrip,
       openAssign: order => assignDialog(order, state.data, showModal, closeModal, reload)
     });
+  } else if (state.view === 'log-resource') {
+    renderResource(byId('timeline'), { state, readOnly: true });
   } else if (state.view === 'resource') {
     renderResource(byId('timeline'), {
       state, can, openDisposition, openFleet: openFleetDirectory,
@@ -1440,8 +1449,8 @@ function renderMain() {
     }
     deliveryPlanDialog({ state, can, showModal, closeModal, onReload: reload, planTarget: byId('timeline') },
       state.deliveryMonth || '', state.deliveryFlt || {});
-  } else if (state.view === 'fleetplan') {
-    if (!byId('timeline').querySelector('.fleet-plan')) {
+  } else if (state.view === 'fleetplan' || state.view === 'log-fleet') {
+    if (!byId('timeline').querySelector('.fp-page')) {
       byId('timeline').innerHTML = '<div class="empty-state">Загружаю план парка…</div>';
     }
     fleetPlanDialog({ state, can, showModal, closeModal, onReload: reload, openTrip,
@@ -1758,6 +1767,9 @@ document.addEventListener('click', event => {
   if (!link || !state.data) return;
   event.stopPropagation();
   // onReload нужен карточке для действий (перегон): без него кнопка скрыта.
+  if (link.closest('[data-fleet-preview]')) {
+    return vehicleInfoDialog(link.dataset.vinfo, state.data, { showModal, closeModal, readOnly: true });
+  }
   vehicleInfoDialog(link.dataset.vinfo, state.data, { showModal, closeModal, onReload: reload, state, can });
 });
 

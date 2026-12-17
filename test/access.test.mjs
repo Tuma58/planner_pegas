@@ -128,3 +128,27 @@ test('логистика управляет рейсами целиком, Ре�
   }
   assert.ok(permissionsForRoles(sets.get('drv_head').codes).includes('fleet:write'));
 });
+
+test('Логистика видит парк без права менять ресурс, назначение рейсов остаётся', async t => {
+  const { logisticsFleetViewer, canCreateDisposition, hasPermission } = await import('../src/permissions.mjs');
+  const db = freshDb(t);
+  const user = person(db, 5, ['log_assign']);
+  for (const id of ['log_assign','log_plan','log_ctrl','log_head','drv_head','drv_column','drv_acc']) {
+    assert.ok(assignRoleSets(db, user.id, [id]).ok);
+    const actor = db.prepare('SELECT * FROM users WHERE id=?').get(user.id);
+    const logistics = id.startsWith('log_');
+    assert.equal(logisticsFleetViewer(actor), logistics, id);
+    assert.equal(hasPermission(actor, 'fleet:write'), !logistics, id);
+    assert.equal(canCreateDisposition(actor, {kind:'reserve'}), !logistics, id);
+    assert.equal(canCreateDisposition(actor, {kind:'repair',purpose:'прочее'}), !logistics, id);
+    assert.equal(canCreateDisposition(actor, {kind:'repair',purpose:'поломка на линии'}), true, id);
+    if (logistics) {
+      assert.ok(accessOf(db, actor).views.includes('logist'));
+      assert.ok(hasPermission(actor, 'trips:write'));
+    }
+  }
+  assert.ok(logisticsFleetViewer({active:1,role:'logist'}));
+  assert.ok(!logisticsFleetViewer({active:1,roles:['logist','resource']}));
+  assert.ok(!logisticsFleetViewer({active:1,role:'admin'}));
+  assert.ok(!canCreateDisposition({active:1,role:'logist'}, {kind:'repair',purpose:'поломка на линии'}));
+});
