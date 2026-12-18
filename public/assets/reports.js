@@ -78,29 +78,6 @@ const inRange = (trip, from, to) =>
   Date.parse(trip.ends_at) >= Date.parse(`${from}T00:00:00Z`) &&
   Date.parse(trip.ends_at) < Date.parse(`${to}T00:00:00Z`);
 
-// Экономика по клиентам — клиентская свёртка по правилам ТК 21 (НДС ИП 7%).
-function econByClient(data, from, to) {
-  const calculation = data.settings.calculation;
-  const map = new Map();
-  data.trips.filter(trip => trip.status !== 'rejected' && inRange(trip, from, to)).forEach(trip => {
-    const vat = trip.cash ? 0 : isLowVat(trip.customer_name, calculation)
-      ? Number(calculation.individualEntrepreneurVatRate ?? 0.07)
-      : Number(calculation.vatRate ?? 0.22);
-    const net = Number(trip.revenue_vat) / (1 + vat);
-    const days = Math.max(0, (Date.parse(trip.ends_at) - Date.parse(trip.starts_at)) / 86_400_000);
-    const variable = (Number(trip.distance_km) + Number(trip.empty_km || 0)) *
-      (Number(calculation.costPerKm || 0) + Number(calculation.insuranceAndRoadsPerKm || 0)) +
-      days * (Number(calculation.driverPerTripDay || 0) + Number(calculation.refrigerationPerTripDay || 0));
-    const item = map.get(trip.customer_name) || { customer: trip.customer_name, trips: 0, revenue: 0, profit: 0 };
-    item.trips += 1;
-    item.revenue += net;
-    item.profit += net - variable;
-    map.set(trip.customer_name, item);
-  });
-  return [...map.values()].map(item => ({ ...item, margin: item.revenue ? item.profit / item.revenue : 0 }))
-    .sort((a, b) => b.revenue - a.revenue);
-}
-
 // Отклонения конвейера: несвоевременная обработка на каждом этапе.
 // Нормативы — из регламентов ролей; событие попадает в период по моменту,
 // когда норматив должен был быть выполнен. Чистая функция для тестов.
@@ -240,7 +217,7 @@ export async function buildReport(kind, from, to, data) {
         <span class="rsum">Авто-опоздания &gt;1 ч: <b>${inc.autoLate}</b></span>
         <span class="rsum">Возвратов открыто сейчас: <b>${inc.openReturns.length}</b></span></div>` : ''}`;
   }
-  const report = await api(`/api/reports?from=${from}&to=${to}`);
+  const report = await api(`/api/reports?from=${from}&to=${to}${kind === 'clients' ? '&breakdown=clients' : ''}`);
   const u = report.utilization;
   const md = u.machineDays;
   let body = '';
@@ -489,7 +466,7 @@ export async function buildReport(kind, from, to, data) {
           <td class="num">${rub(report.fixed)}</td><td class="num">${rub(report.operationalProfit)}</td>
           <td class="num">${pct(report.operationalMargin)}</td></tr></tbody></table>`;
   } else if (kind === 'clients') {
-    const clients = econByClient(data, from, to);
+    const clients = report.clients;
     const ipCount = clients.filter(row => isLowVat(row.customer, data.settings.calculation)).length;
     const totals = clients.reduce((sum, row) =>
       ({ trips: sum.trips + row.trips, revenue: sum.revenue + row.revenue, profit: sum.profit + row.profit }),

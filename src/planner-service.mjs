@@ -1097,7 +1097,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
   // «2026-10-05T10:00Z» живут в базе вперемешку) — строковое сравнение с
   // ISO-границей теряло рейсы начала периода и ловила чужие в конце.
   // LEFT JOIN типов: рейс машины без типа не должен выпадать из денег.
-  const trips = db.prepare(`SELECT t.*,v.plate,COALESCE(vt.name,'без типа') vehicle_type
+  const trips = db.prepare(`SELECT t.*,date(t.unloaded_at,'+3 hours') unload_day_msk,v.plate,COALESCE(vt.name,'без типа') vehicle_type
     FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
     LEFT JOIN vehicle_types vt ON vt.id=v.type_id
     WHERE t.status IN ('unloaded','done','paid')
@@ -1133,7 +1133,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
       (Number(calculation.costPerKm || 0) + Number(calculation.insuranceAndRoadsPerKm || 0)) +
       tripDays * (Number(calculation.driverPerTripDay || 0) + Number(calculation.refrigerationPerTripDay || 0));
     const margin = net - variable;
-    detail?.trip(trip, net);
+    detail?.trip(trip, net, margin);
     netRevenue += net;
     if (trip.status === 'unloaded' || trip.status === 'done' || trip.status === 'paid') netRevenueDone += net;
     contribution += margin;

@@ -5,7 +5,7 @@ import { renderEfficiency } from './efficiency.js';
 // с планами и отклонениями, каскад-воронка КТГ→КВЛ→КИП с потерями по
 // владельцам, баланс машино-дней, экономика по типам ТС и топ клиентов.
 // Тема «панель приборов» (спидометры, лобовое стекло) выведена из продукта.
-// Данные — GET /api/reports (сервер) + рейсы bootstrap для кривой и клиентов.
+// Данные — GET /api/reports (сервер) для итогов, кривой и клиентов.
 import { directionGoals } from './goals-core.js';
 import { inventoryDialog } from './inventory.js';
 import { selfTuningDialog } from './self-tuning.js';
@@ -68,9 +68,6 @@ function cumChart(fact, plan, labels) {
 const lowVat = (name, calc) => (calc.vat7Customers || [])
   .includes(String(name || '').toLowerCase().replace(/\s+/g, ' ').trim())
   || /(?<![\p{L}\p{N}])ИП(?![\p{L}\p{N}])/iu.test(name || '');
-const tripNet = (trip, calc) => trip.revenue_vat / (1 + (trip.cash ? 0 : lowVat(trip.customer_name, calc)
-  ? Number(calc.individualEntrepreneurVatRate ?? 0.07) : Number(calc.vatRate ?? 0.22)));
-
 // Шапка трёх горизонтов (проект «Повышение эффективности», 09.10):
 // Сегодня (эксплуатация + «прямо сейчас») · Неделя (презентация) ·
 // Месяц (выпуски месяцев) · «⋯» — классическая консоль отчётов,
@@ -180,20 +177,13 @@ export async function renderBoss(container, context) {
     return;
   }
   const monthIso = state.month.toISOString().slice(0, 10);
-  // Дата «по» включительная: дефолт — ПОСЛЕДНИЙ день месяца, а не 1-е
-  // следующего (старый дефолт давал октябрю «32 дн», «оставшиеся 14» и
-  // «нужно/сут» ниже дашборда — замечание руководителя 19.10). Сохранённый
-  // период-пережиток «1-е…1-е следующего» тоже приводим к месяцу.
   const monthEnd = new Date(Date.UTC(state.month.getUTCFullYear(),
     state.month.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
-  const nextFirst = new Date(Date.UTC(state.month.getUTCFullYear(),
-    state.month.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
-  if (state.bossFrom === monthIso && state.bossTo === nextFirst) state.bossTo = monthEnd;
   const from = state.bossFrom || monthIso;
   const to = state.bossTo || monthEnd;
   let report;
   try {
-    report = await api(`/api/reports?from=${from}&to=${to}`);
+    report = await api(`/api/reports?from=${from}&to=${to}&breakdown=boss`);
   } catch (error) {
     container.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
     return;
@@ -209,16 +199,11 @@ export async function renderBoss(container, context) {
   const md = Object.fromEntries(Object.entries(u.hours).map(([k, v]) => [k, v / 24]));
   md.work += md.transfer;
   md.idle += md.reserve;
-  const calc = state.data.settings.calculation;
   const planPeriod = monthOf(from);
   const periodLabel = new Intl.DateTimeFormat('ru-RU', { month: 'long', year: 'numeric', timeZone: 'UTC' })
     .format(new Date(`${planPeriod}T00:00:00Z`));
   const revenuePlan = Number((state.data.revenuePlans || [])
     .find(item => item.period_start === planPeriod)?.target_net || 0);
-
-  // Рейсы периода по дате выполнения — для кривой и клиентов.
-  const periodTrips = state.data.trips.filter(trip => trip.status !== 'rejected' &&
-    trip.ends_at >= `${from}T00:00:00` && trip.ends_at < `${to}T00:00:00`);
 
   // ── KPI-полоса ──
   const planDev = revenuePlan ? (report.netRevenue - revenuePlan) / revenuePlan * 100 : null;
@@ -255,15 +240,13 @@ export async function renderBoss(container, context) {
   </div>`).join('');
 
   // ── 01 Период: план/факт + кривая нарастающим итогом ──
-  const dayCount = Math.max(1, Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000));
+  const dayCount = Math.max(1, Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000) + 1);
   const dayLabels = [];
-  const dailyNet = Array(dayCount).fill(0);
+  const dailyNet = [];
   for (let day = 0; day < dayCount; day += 1) {
-    dayLabels.push(fmtDay(new Date(Date.parse(from) + day * 86_400_000).toISOString().slice(0, 10)));
-  }
-  for (const trip of periodTrips) {
-    const idx = Math.floor((Date.parse(trip.ends_at) - Date.parse(from)) / 86_400_000);
-    if (idx >= 0 && idx < dayCount) dailyNet[idx] += tripNet(trip, calc);
+    const iso = new Date(Date.parse(from) + day * 86_400_000).toISOString().slice(0, 10);
+    dayLabels.push(fmtDay(iso));
+    dailyNet.push(report.dailyNet?.[iso] ?? 0);
   }
   let acc = 0;
   const cumFact = dailyNet.map(value => (acc += value));
@@ -438,20 +421,12 @@ export async function renderBoss(container, context) {
   </section>`;
 
   // ── 05 Топ клиентов периода ──
-  const byClient = new Map();
-  for (const trip of periodTrips) {
-    const item = byClient.get(trip.customer_name) || { name: trip.customer_name, trips: 0, net: 0 };
-    item.trips += 1;
-    item.net += tripNet(trip, calc);
-    byClient.set(trip.customer_name, item);
-  }
-  const clients = [...byClient.values()].sort((a, b) => b.net - a.net);
-  const top = clients.slice(0, 10);
-  const totalNet = clients.reduce((sum, client) => sum + client.net, 0);
+  const top = report.topClients || [];
+  const totalNet = report.rawNetRevenue;
   const topShare = totalNet ? top.reduce((sum, client) => sum + client.net, 0) / totalNet : 0;
   const maxClient = top[0]?.net || 1;
   const clientsSection = `<section id="brep-s5" class="section">
-    ${secHead('05', 'Топ-10 клиентов', `${clients.length} заказчиков за период · топ-10 дают ${pct(topShare, 0)} выручки`)}
+    ${secHead('05', 'Топ-10 клиентов', `${report.clientCount ?? 0} заказчиков за период · топ-10 дают ${pct(topShare, 0)} выручки`)}
     <div class="sec-b flush">
       <table class="bi-table rtable"><thead><tr><th>Заказчик</th><th class="num">Рейсов</th>
         <th class="num">Выручка б.НДС</th><th class="num">Доля</th><th class="num">Средний чек</th></tr></thead><tbody>
