@@ -31,6 +31,11 @@ const pctGoal = value => `${String(+(value * 100).toFixed(1)).replace('.', ',')}
 let PLAN = { ktg: 0.97, kvl: 0.99, kip: 0.99 };
 const devPP = (fact, plan) => (fact - plan) * 100;
 const pillCls = d => d >= 0 ? 'g' : (d >= -3 ? 'w' : 'b');
+const cascadeKpi = (fact, plan) => {
+  if (fact == null) return {pill: null, pc: null, g: null};
+  const d = devPP(fact, plan);
+  return {pill: `${d >= 0 ? '+' : ''}${d.toFixed(1)} п.п.`, pc: pillCls(d), g: fact / plan};
+};
 
 const monthOf = iso => `${String(iso).slice(0, 7)}-01`;
 const fmtDay = iso => new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', timeZone: 'UTC' })
@@ -225,14 +230,11 @@ export async function renderBoss(container, context) {
       pc: planDev == null ? 'w' : (planDev >= 0 ? 'g' : 'b'),
       g: revenuePlan ? report.netRevenue / revenuePlan : 0, c: 'var(--ok)', cls: 'dept-staff hero' },
     { k: 'КТГ — техготовность', v: pct(u.ktg), p: `план ${pctGoal(PLAN.ktg)}`,
-      pill: `${devPP(u.ktg, PLAN.ktg) >= 0 ? '+' : ''}${devPP(u.ktg, PLAN.ktg).toFixed(1)} п.п.`,
-      pc: pillCls(devPP(u.ktg, PLAN.ktg)), g: u.ktg / PLAN.ktg, c: 'var(--toir)', cls: 'dept-toir' },
+      ...cascadeKpi(u.ktg, PLAN.ktg), c: 'var(--toir)', cls: 'dept-toir' },
     { k: 'КВЛ — укомплектованность', v: pct(u.kvl, 2), p: `план ${pctGoal(PLAN.kvl)}`,
-      pill: u.kvl == null ? '—' : `${devPP(u.kvl, PLAN.kvl) >= 0 ? '+' : ''}${devPP(u.kvl, PLAN.kvl).toFixed(1)} п.п.`,
-      pc: pillCls(devPP(u.kvl, PLAN.kvl)), g: u.kvl / PLAN.kvl, c: 'var(--drv)', cls: 'dept-drv' },
+      ...cascadeKpi(u.kvl, PLAN.kvl), c: 'var(--drv)', cls: 'dept-drv' },
     { k: 'КИП — с заданием', v: pct(u.kip), p: `с заданием ${n1(u.workDays / Math.max(1, u.days))} ед. из ${n1(u.vehicles)}`,
-      pill: `${devPP(u.kip, PLAN.kip) >= 0 ? '+' : ''}${devPP(u.kip, PLAN.kip).toFixed(1)} п.п.`,
-      pc: pillCls(devPP(u.kip, PLAN.kip)), g: u.kip / PLAN.kip, c: 'var(--log)', cls: 'dept-log' },
+      ...cascadeKpi(u.kip, PLAN.kip), c: 'var(--log)', cls: 'dept-log' },
     { k: 'Использование парка — итог каскада', v: pct(fondUse), p: `${n0(u.workDays)} из ${n0(u.calendarDays)} машино-дней`,
       pill: `${devPP(fondUse, u.utilizationTarget) >= 0 ? '+' : ''}${devPP(fondUse, u.utilizationTarget).toFixed(1)} п.п.`,
       pc: pillCls(devPP(fondUse, u.utilizationTarget)), g: u.utilizationTarget ? fondUse / u.utilizationTarget : 0, c: 'var(--staff)', cls: 'dept-staff' }
@@ -326,13 +328,15 @@ export async function renderBoss(container, context) {
     const wv = u.vehicles ? s.v / u.vehicles * 100 : 0;
     const wl = s.loss ? s.loss / u.vehicles * 100 : 0;
     const d = s.k != null ? devPP(s.k, s.pl) : null;
+    const deviationTag = d == null ? '' :
+      ` <span class="bi-tag ${({ g: 'pos', w: 'warn', b: 'neg' })[pillCls(d)]}">${d >= 0 ? '+' : ''}${d.toFixed(1)}</span>`;
     return `<div class="brep-step">
       <div class="t"><span class="n">${i === 3 ? `<b>${s.n}</b>` : s.n}</span>
         <span class="val">${n1(s.v)}<small> ед.</small></span></div>
       <div class="bar"><i style="width:${wv.toFixed(1)}%;background:${s.c}"></i>
         <em style="width:${Math.max(0, wl).toFixed(1)}%"></em></div>
       <div class="m"><span>${s.kn
-        ? `${s.kn} <b>${pct(s.k)}</b> · план ${pct(s.pl, 0)} <span class="bi-tag ${({ g: 'pos', w: 'warn', b: 'neg' })[pillCls(d)]}">${d >= 0 ? '+' : ''}${d.toFixed(1)}</span>`
+        ? `${s.kn} <b>${pct(s.k)}</b> · план ${pct(s.pl, 0)}${deviationTag}`
         : `база каскада · ${pct(u.overall)} парка доходит до работы`}</span>
         <span>${s.own ? `${s.own} <b class="bad">−${n1(s.loss)}</b>` : ''}</span></div>
     </div>`;
