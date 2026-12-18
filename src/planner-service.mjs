@@ -1,6 +1,6 @@
 import { fleetTimeline, trailerAt } from './fleet.mjs';
 import { checkTruck, plateKey } from './fleet-registration.mjs';
-import {vehicleHours,ratios} from './report-hours.mjs';
+import {vehicleHours,ratios,hourTotals,emptyHours} from './report-hours.mjs';
 import {mileageReport} from './mileage-report.mjs';
 import { randomUUID } from 'node:crypto';
 import { calcSettings, tripNet } from './money.mjs';
@@ -1027,6 +1027,64 @@ function reportBoundary(value,field) {
   return isoDate(/^\d{4}-\d{2}-\d{2}$/.test(value)?value+'T00:00:00+03:00':value,field);
 }
 
+function fleetEvents(db, from, to) {
+  const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
+    FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
+  // Рейсы — с запасом по датам (вывод на линию раньше плана, опоздание позже).
+  const tripRows = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
+    WHERE status<>'rejected' AND datetime(coalesce(on_line_at,starts_at))<datetime(?) AND (status='run' OR datetime(coalesce(unloaded_at,ends_at))>datetime(?))`).all(to, from);
+  const byVehicleDispositions = Map.groupBy(dispositionRows, row => row.vehicle_id);
+  const byVehicleTrips = Map.groupBy(tripRows, row => row.vehicle_id);
+  return {byVehicleDispositions, byVehicleTrips};
+}
+
+const DAY_MS = 86400000;
+export function moscowTomorrowMs(now = Date.now()) {
+  const offset = 3 * 3600000;
+  return (Math.floor((now + offset) / DAY_MS) + 1) * DAY_MS - offset;
+}
+
+// События читаем один раз. Разбиваем уже разрешённые интервалы по полуночи МСК.
+export function fleetHourDays(db, fromDay, toExclusive) {
+  const from = reportBoundary(fromDay, 'from');
+  const to = reportBoundary(toExclusive, 'to');
+  const start = Date.parse(from);
+  const end = Math.min(Date.parse(to), moscowTomorrowMs());
+  if (end <= start) return [];
+  const days = Array.from({length: (end - start) / DAY_MS}, emptyHours);
+  const {byVehicleDispositions, byVehicleTrips} = fleetEvents(db, from, to);
+  const now = Date.now();
+  for (const v of db.prepare("SELECT id,in_since FROM vehicles WHERE status<>'out'").all()) {
+    const first = start + firstFleetDay(v, start) * DAY_MS;
+    if (first >= end) continue;
+    const {intervals} = vehicleHours(byVehicleTrips.get(v.id) || [],
+      byVehicleDispositions.get(v.id) || [], first, end, now);
+    for (const interval of intervals) {
+      let a = Date.parse(interval.from);
+      const b = Date.parse(interval.to);
+      while (a < b) {
+        const index = Math.floor((a - start) / DAY_MS);
+        const stop = Math.min(b, start + (index + 1) * DAY_MS);
+        days[index][interval.kind] += (stop - a) / 3600000;
+        a = stop;
+      }
+    }
+  }
+  return days;
+}
+
+export function resourceCoverage(db, from, toExclusive) {
+  const days = fleetHourDays(db, from, toExclusive);
+  const {tech, kvl} = hourTotals(days).basis;
+  let present = 0;
+  for (let i = 0; i < days.length; i++) {
+    const date = new Date(Date.parse(from) + i * DAY_MS).toISOString().slice(0, 10);
+    present += attendanceSummary(db, date).present;
+  }
+  const techDays = tech / 24;
+  return {present, techDays, kvl, coverage: techDays > 0 ? present / techDays : null, days: days.length};
+}
+
 export function reportSnapshot(db, fromValue, toValue, detail = null) {
   const from = reportBoundary(fromValue, 'from');
   const to = reportBoundary(toValue, 'to');
@@ -1053,8 +1111,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
   // Будущие дни периода (открытый месяц до его конца) в машино-дни не входят:
   // по ним ещё нет ни рейсов, ни фактов — они считались бы простоем всего
   // парка и занижали КИП (за 1–31 августа 21-го числа КИП был 66% вместо 94%).
-  const tomorrowIso = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(),
-    new Date().getUTCDate() + 1)).toISOString();
+  const tomorrowIso = new Date(moscowTomorrowMs()).toISOString();
   const effectiveTo = Date.parse(to) < Date.parse(tomorrowIso) ? to : tomorrowIso;
   const countedDays = Math.max(0, Math.round((Date.parse(effectiveTo) - Date.parse(from)) / 86_400_000));
   const byType = new Map();
@@ -1118,16 +1175,10 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
   // КТГ — техническая готовность (без ремонта), КВЛ — выход на линию (есть водитель),
   // КИП — использование (в рейсе). День относится к состоянию по своей середине.
 
-  const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
-    FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
-  // Рейсы — с запасом по датам (вывод на линию раньше плана, опоздание позже).
-  const tripRows = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
-    WHERE status<>'rejected' AND datetime(coalesce(on_line_at,starts_at))<datetime(?) AND (status='run' OR datetime(coalesce(unloaded_at,ends_at))>datetime(?))`).all(to, from);
-  const byVehicleDispositions = Map.groupBy(dispositionRows, row => row.vehicle_id);
-  const byVehicleTrips = Map.groupBy(tripRows, row => row.vehicle_id);
+  const {byVehicleDispositions, byVehicleTrips} = fleetEvents(db, from, to);
   const dayCount = countedDays;
   const fromMs = Date.parse(from);
-  const hours=vehicleHours([],[],fromMs,fromMs).hours;
+  const hours = emptyHours();
   const breakdown=[];
   const onlineByDay=Array(dayCount).fill(0);
   const machineDays = { work: 0, transfer: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
@@ -1166,19 +1217,13 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
     vehicles: fleet.length, days: dayCount, periodDays: Math.round(days),
     futureDays: Math.max(0, Math.round(days) - dayCount), calendarDays, machineDays,
     techDays, lineDays, workDays: workAndTransfer, idleDays: machineDays.idle,
-    ktg: calendarDays ? techDays / calendarDays : 0,
-    kvl: techDays ? lineDays / techDays : 0,
-    kip: lineDays ? workAndTransfer / lineDays : 0,
-    overall: calendarDays ? workAndTransfer / calendarDays : 0,
     utilizationTarget, normDays: Math.round(normDays),
     marginPerTripDay: Math.round(marginPerTripDay),
     lostProfit: Math.round(lostProfit)
   };
 
-  if(dayCount) {
-    const {ktg,kvl,kip,overall}=utilization.hourBasis;
-    Object.assign(utilization,{ktg,kvl,kip,overall});
-  }
+  const {ktg,kvl,kip,overall} = utilization.hourBasis;
+  Object.assign(utilization, {ktg,kvl,kip,overall});
   // Доверие автоподбору за период: сколько рекомендаций принято, сколько
   // заменено и почему — причины замен обязательны и копятся здесь.
   const trustRow = db.prepare(`SELECT
@@ -1262,7 +1307,7 @@ export function vehicleUtilization(db, fromValue, toValue) {
   }
   const calculation = calcSettings(db); // канон: включает vat7Customers
   // Будущие дни периода не учитываются (см. reportSnapshot).
-  const tomorrowMs = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1);
+  const tomorrowMs = moscowTomorrowMs();
   const dayCount = Math.max(0, Math.round((Math.min(Date.parse(to), tomorrowMs) - Date.parse(from)) / 86_400_000));
   const fromMs = Date.parse(from);
   const fleet = db.prepare(`SELECT v.id,v.plate,v.in_since,v.driver_name,vt.name type_name FROM vehicles v

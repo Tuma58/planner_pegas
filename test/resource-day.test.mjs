@@ -136,3 +136,37 @@ test('перегон — рабочая категория (18.11): видна �
   assert.equal(d.md.work, d.md.sum.line + d.md.sum.transfer);
   assert.equal(d.md.lost, d.md.plan - d.md.work, 'перегон не в потерях');
 });
+
+test('КВЛ и явки независимы, часы не дублируются, выход за 100% разрешён только обеспеченности', async t => {
+  const {resourceCoverage, reportSnapshot, markAttendance, fleetHourDays} = await import('../src/planner-service.mjs');
+  const {hourTotals} = await import('../src/report-hours.mjs');
+  const db = openDatabase(':memory:', {username:'test-admin', password:'Temporary-password-2026', fullName:'Тест'});
+  t.after(() => db.close());
+  const [a,b] = db.prepare('SELECT id FROM vehicles LIMIT 2').all();
+  db.prepare("UPDATE vehicles SET status='out'").run();
+  db.prepare("UPDATE vehicles SET in_since=NULL,status='work' WHERE id IN (?,?)").run(a.id,b.id);
+  const drivers = db.prepare("SELECT id FROM drivers WHERE status<>'fired' LIMIT 3").all();
+  assert.equal(drivers.length,3);
+  const day = '2025-03-10', end = '2025-03-11';
+  for (const driver of drivers) markAttendance(db,{day, driverId:driver.id, status:'present'});
+  const add = db.prepare('INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at) VALUES(?,?,?,?,?)');
+  const start='2025-03-09T21:00:00Z',stop='2025-03-10T21:00:00Z';
+  add.run('r',a.id,'repair',start,stop);
+  add.run('s',a.id,'shift',start,stop);
+  add.run('n',b.id,'no_driver',start,'2025-03-10T03:00:00Z');
+  add.run('s2',b.id,'shift',start,'2025-03-10T00:00:00Z');
+  const coverage = resourceCoverage(db, day, end);
+  assert.equal(coverage.kvl,0.75);
+  assert.equal(coverage.techDays,1);
+  assert.ok(coverage.coverage>=3);
+  assert.equal(coverage.coverage,coverage.present);
+  const u = reportSnapshot(db,day,end).utilization;
+  assert.equal(u.kvl,coverage.kvl);
+  assert.equal(u.ktg*u.kvl*u.kip,u.overall);
+  const week = hourTotals(fleetHourDays(db,day,'2025-03-12')).basis;
+  assert.equal(week.kvl,66/72);
+  add.run('o',b.id,'out',start,stop);
+  const empty=resourceCoverage(db,day,end);
+  assert.equal(empty.kvl,null);
+  assert.equal(empty.coverage,null);
+});

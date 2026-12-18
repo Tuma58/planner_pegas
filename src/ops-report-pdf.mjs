@@ -73,8 +73,18 @@ export function renderOpsReportPdf(data) {
     const xAt = i => ML + PL + i * dx;
     const labelStep = labels.length > 16 ? step : 1;
     series.forEach((vals, si) => {
-      pdf.poly(vals.map((v, i) => [xAt(i), top + CH - CH * v / mx]), { color: colors[si], width: 1.3, dash: colors[si] === C.kvl ? [4, 2.5] : null });
+      let segment = [];
+      const flush = () => {
+        if (segment.length > 1) pdf.poly(segment, {color: colors[si], width: 1.3, dash: colors[si] === C.kvl ? [4, 2.5] : null});
+        segment = [];
+      };
       vals.forEach((v, i) => {
+        if (v == null) { flush(); return; }
+        segment.push([xAt(i), top + CH - CH * v / mx]);
+      });
+      flush();
+      vals.forEach((v, i) => {
+        if (v == null) return;
         const py = top + CH - CH * v / mx;
         pdf.circle(xAt(i), py, 1.6, { fill: colors[si] });
         if (i % labelStep === 0) {
@@ -152,9 +162,9 @@ export function renderOpsReportPdf(data) {
   const onD = late.D.n ? Math.round((late.D.n - late.D.late1) / late.D.n * 100) : 100;
   const tiles = [
     ['Выручка без НДС', `${(T.rev / 1e6).toFixed(1)} млн`, `${T.trips} рейсов за ${T.days} дн`],
-    ['Техготовность · КТГ', `${(T.fleet - downtime.repair.avg).toFixed(1)} маш`, `КТГ ${T.ktg}% из ${T.fleet} списочных`],
-    ['Укомплектовано · КВЛ', `${(T.fundH / 24 / T.days).toFixed(1)} маш`, `КВЛ ${T.kvl}% от исправных`],
-    ['С заданием · КИП', `${data.avgOnline} маш`, `КИП ${T.kip}% от укомплектованных`],
+    ['Техготовность · КТГ', `${((T.basis?.tech ?? (T.fleet - downtime.repair.avg) * 24 * T.days) / 24 / T.days).toFixed(1)} маш`, `КТГ ${T.ktg == null ? '—' : T.ktg + '%'} из ${T.fleet} списочных`],
+    ['Укомплектовано · КВЛ', `${((T.basis?.line ?? T.fundH) / 24 / T.days).toFixed(1)} маш`, `КВЛ ${T.kvl == null ? '—' : T.kvl + '%'} от исправных`],
+    ['С заданием · КИП', `${data.avgOnline} маш`, `КИП ${T.kip == null ? '—' : T.kip + '%'} от укомплектованных`],
     ['Погрузка вовремя', `${onP}%`, `${late.P.late1} опозд. >1 ч из ${late.P.n}`],
     ['Выгрузка вовремя', `${onD}%`, `${late.D.late1} опозд. >1 ч из ${late.D.n}`]
   ];

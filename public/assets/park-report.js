@@ -323,7 +323,7 @@ export async function buildReport(context, files, periodSel) {
   const scenarios = [
     ['текущий каскад', scenario(null, null, null)],
     ['КИП до 70% (стыковка + локалки)', scenario(null, null, Math.max(kip, 0.7))],
-    ['КВЛ до 90% (водители + выпуск)', scenario(null, Math.max(kvl, 0.9), null)],
+    ['Выход по 1С до 90%', scenario(null, Math.max(kvl, 0.9), null)],
     repairs ? ['КТГ до 95% (запчасти ≤ 1 дня)', scenario(Math.max(ktg, 0.95), null, null)] : null,
     ['целевой каскад 95 / 90 / 70',
       scenario(repairs ? Math.max(ktg, 0.95) : null, Math.max(kvl, 0.9), Math.max(kip, 0.7))]
@@ -371,10 +371,10 @@ export async function buildReport(context, files, periodSel) {
         <span class="d">≈ без НДС: ${money(Math.round(rev / 1.22))} · факт выгрузки из планера: ${enrichedIn} из ${loaded.length}</span></div>
       <div class="metric dept-toir"><span class="l">КТГ (ремонты)</span>
         <span class="v ${repairs ? '' : 'boss-v-sm'}">${repairs ? pct(ktg) : '— загрузите «Ремонты»'}</span></div>
-      <div class="metric dept-drv"><span class="l">КВЛ (на линии)</span><span class="v">${pct(kvl)}${sheetHours ? '' : ' *'}</span></div>
+      <div class="metric dept-drv"><span class="l">Выход на линию по 1С</span><span class="v">${pct(kvl)}${sheetHours ? '' : ' *'}</span></div>
       <div class="metric dept-log"><span class="l">КИП по часам под грузом</span><span class="v">${pct(kip)}</span></div>
     </div>
-    ${sheetHours ? '' : '<p class="muted" style="margin:0">* без «Путевых листов» линия оценена как «груз + ожидание между заказами» — КВЛ ориентировочный.</p>'}
+    ${sheetHours ? '' : '<p class="muted" style="margin:0">* без «Путевых листов» линия оценена как «груз + ожидание между заказами» — выход рассчитан ориентировочно.</p>'}
     <p class="muted" style="margin:0">Каскад здесь — по ЧАСАМ рейсов из выгрузки 1С (линия = часы с заданием): укомплектованность
       в данных 1С не видна, поэтому с КВЛ/КИП опер-отчёта планера (формулы «Рабочей среды СТ»:
       укомплектованные/исправные и с заданием/укомплектованные) напрямую не сравнивать.</p>

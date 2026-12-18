@@ -110,6 +110,35 @@ test('Сводка · проверка прав и выбранных дат в�
     const login=await request('/api/auth/login','',JSON.stringify({username:process.env.ADMIN_USERNAME,password:process.env.ADMIN_PASSWORD}));
     assert.equal(login.status,200);
     const cookie=login.headers['Set-Cookie'].map(v=>v.split(';')[0]).join('; ');
+    const {DatabaseSync}=await import('node:sqlite');
+    const fixture=new DatabaseSync(process.env.DATABASE_PATH);
+    const vehicle=fixture.prepare('SELECT id FROM vehicles LIMIT 1').get();
+    fixture.prepare("UPDATE vehicles SET status='out'").run();
+    fixture.prepare("UPDATE vehicles SET status='work',in_since=NULL WHERE id=?").run(vehicle.id);
+    const add=fixture.prepare('INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at) VALUES(?,?,?,?,?)');
+    for (const kind of ['shift','repair']) add.run(kind,vehicle.id,kind,'2025-12-29T21:00:00Z','2025-12-30T21:00:00Z');
+    add.run('no',vehicle.id,'no_driver','2025-12-30T21:00:00Z','2025-12-31T03:00:00Z');
+    const period='?from=2025-12-30&to=2025-12-31';
+    const coverage='/api/resource-coverage'+period;
+    assert.equal((await request(coverage)).status,401);
+    assert.equal((await request('/api/resource-coverage?from=2025-02-29&to=2025-03-01',cookie)).status,422);
+    const read=async url=>{
+      const res=await request(url,cookie);
+      assert.equal(res.status,200,url+' '+String(res.data).slice(0,120));
+      return JSON.parse(res.data);
+    };
+    const resource=await read(coverage);
+    assert.deepEqual(resource,await read(coverage));
+    const snap=await read('/api/reports'+period);
+    const ops=await read('/api/ops-report'+period);
+    assert.equal(resource.kvl,0.75);
+    assert.equal(resource.kvl,snap.utilization.kvl);
+    assert.equal(ops.trend.day.kvl[0],null);
+    assert.equal(ops.trend.day.kvl[1],75);
+    assert.equal(ops.park.total.fundH,18);
+    assert.equal(ops.park.total.noDrvH,6);
+    assert.equal(ops.park.total.kvl,+(resource.kvl*100).toFixed(2));
+    assert.equal(ops.trend.week.kvl[0],ops.park.total.kvl);
     for(const route of ['brief-report','brief-report.pdf','brief-report.xlsx','brief-deck.pdf']){
       const path='/api/'+route+'?from=2025-12-31&to=2025-12-31&base=month';
       assert.equal((await request(path)).status,401);
@@ -122,6 +151,9 @@ test('Сводка · проверка прав и выбранных дат в�
         assert.equal(data.prevTo,'2025-11-30');
       }else assert.ok(response.data.subarray(0,5).toString().startsWith(route.endsWith('pdf')?'%PDF':'PK'));
     }
+    fixture.prepare("UPDATE users SET role='logist',roles=json_array('logist') WHERE username=?").run(process.env.ADMIN_USERNAME);
+    assert.equal((await request(coverage,cookie)).status,403);
+    fixture.close();
     await closeServer();
     process.exit(0);
   `],{cwd:new URL('../',import.meta.url),encoding:'utf8',timeout:20000,

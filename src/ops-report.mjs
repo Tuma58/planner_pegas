@@ -1,3 +1,5 @@
+import {cascadePercent, hourTotals, ratios} from './report-hours.mjs';
+import {fleetHourDays, moscowTomorrowMs} from './planner-service.mjs';
 import {mileageReport} from './mileage-report.mjs';
 // Отчёт эксплуатации руководителя (заказ 21.09.2026): за произвольный
 // период, показатели КОЛИЧЕСТВЕННО в машинах рядом с процентами, простой
@@ -58,11 +60,15 @@ export function opsReportData(db, from, to, parkFn) {
   // Будущие дни — не машино-дни: период обрезается по «завтра» (сегодня
   // входит целиком), иначе нулевой хвост будущего занижает линию и
   // раздувает «без причины». Полностью будущий период не трогаем.
-  const cap = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  const cap = new Date(moscowTomorrowMs() + 10800000).toISOString().slice(0, 10);
   if (to > cap && cap > from) to = cap;
   const park = parkFn(from, to);
   const days = dayList(from, to);
   const T = park.total;
+  const hourDays = park.hourDays ?? fleetHourDays(db, from, to);
+  const daily = hourDays.map(ratios);
+  const totals = hourTotals(hourDays);
+  const rates = days.map((_, i) => cascadePercent(daily[i] ?? hourTotals([]).basis));
 
   // Ряды по дням: выручка без НДС и рейсы — КАНОН денег (money.mjs):
   // только фактически выгруженные (раньше в день попадало забитое
@@ -97,27 +103,15 @@ export function opsReportData(db, from, to, parkFn) {
       WHERE kind='transfer' AND starts_at < ? AND ends_at > ?`).all(to, from)) {
     spans.push({ v: d.vehicle_id, a: Date.parse(d.starts_at), b: Date.parse(d.ends_at) });
   }
-  const online = days.map(d => onlineDayAvg(spans, d));
-
-  // Простой по причинам, машино-часы за период → среднесуточно машин.
-  const clamp = `SUM((julianday(MIN(ends_at, :b)) - julianday(MAX(starts_at, :a))) * 24)`;
-  const kinds = { repair: 'ремонт', shift: 'пересменка', no_driver: 'без водителя',
-    reserve: 'резерв', out: 'выведена' };
+  const online = days.map((_, i) => (daily[i]?.work ?? 0) / 24);
+  const divisor = 24 * Math.max(1, hourDays.length);
+  const avgOnline = +(totals.basis.work / divisor).toFixed(1);
   const downtime = {};
-  for (const [kind, label] of Object.entries(kinds)) {
-    const h = db.prepare(`SELECT COALESCE(${clamp},0) h FROM vehicle_dispositions
-        WHERE kind=? AND starts_at < :b AND ends_at > :a`)
-      .get({ a: from, b: to }, kind).h;
-    downtime[kind] = { label, hours: Math.round(h), avg: +(h / 24 / T.days).toFixed(1) };
+  for (const [kind, label] of Object.entries({repair: 'ремонт', shift: 'пересменка',
+    no_driver: 'без водителя', reserve: 'резерв', out: 'выведена', no_reason: 'без причины (ждёт заказ)'})) {
+    const h = totals.hours[({no_driver: 'noDriver', no_reason: 'idle'})[kind] || kind];
+    downtime[kind] = {label, hours: Math.round(h), avg: +(h / divisor).toFixed(1)};
   }
-  // «Без причины» считаем от ЖИВОЙ линии (ряд online включает идущие
-  // рейсы) — канонная lineH знает только закрытые и на свежем хвосте
-  // периода занижает линию, раздувая «без причины» в разы.
-  const avgOnline = +(online.reduce((s, v) => s + v, 0) / Math.max(1, online.length)).toFixed(1);
-  const explainedAvg = Object.values(downtime).reduce((s, x) => s + x.avg, 0);
-  const noReasonAvg = Math.max(0, +(T.fleet - avgOnline - explainedAvg).toFixed(1));
-  downtime.no_reason = { label: 'без причины (ждёт заказ)',
-    hours: Math.round(noReasonAvg * 24 * T.days), avg: noReasonAvg };
 
   // Кто в простое прямо сейчас — поимённо, с причиной.
   const zones = new Map(db.prepare('SELECT id, name FROM zones').all().map(z => [z.id, z.name]));
@@ -183,39 +177,13 @@ export function opsReportData(db, from, to, parkFn) {
   }
 
   // Динамика КТГ/КВЛ/КИП и выручки: по дням и понедельно (пн–вс).
-  // Методика та же, что в плитках: техготовность, «без водителя» и
-  // «выведена» — из диспозиций, «с заданием» — живой ряд рейсов.
-  const dayMs = days.map(d => Date.parse(`${d}T00:00:00Z`));
-  const perDayHours = rows => {
-    const out = days.map(() => 0);
-    for (const r of rows) {
-      const a = Date.parse(String(r.starts_at).replace(' ', 'T'));
-      const b = Date.parse(String(r.ends_at).replace(' ', 'T'));
-      days.forEach((d, i) => {
-        out[i] += Math.max(0, Math.min(b, dayMs[i] + 86_400_000) - Math.max(a, dayMs[i])) / 3.6e6;
-      });
-    }
-    return out;
-  };
-  const remDayH = perDayHours(db.prepare(`SELECT starts_at,ends_at FROM vehicle_dispositions
-      WHERE kind='repair' AND starts_at < ? AND ends_at > ?`).all(to, from));
-  const outDayH = perDayHours(db.prepare(`SELECT starts_at,ends_at FROM vehicle_dispositions
-      WHERE kind='out' AND starts_at < ? AND ends_at > ?`).all(to, from));
-  const techDay = days.map((d, i) => Math.max(0, T.fleet - remDayH[i] / 24 - outDayH[i] / 24));
-  // Каскад по «Рабочей среде СТ» (05.11): КВЛ = укомплектованные от
-  // исправных (вычет «без водителя» и пересменки), КИП = машины с
-  // заданием (живой ряд линии) от укомплектованных.
-  const noDrvDayH = perDayHours(db.prepare(`SELECT starts_at,ends_at FROM vehicle_dispositions
-      WHERE kind IN ('no_driver','shift') AND starts_at < ? AND ends_at > ?`).all(to, from));
-  const crewDay = days.map((d, i) => Math.max(0, techDay[i] - noDrvDayH[i] / 24));
-  const pct1 = v => +Math.min(100, Math.max(0, v * 100)).toFixed(1);
   const trendDay = {
     labels: days.map(d => d.slice(8)),
     tips: days.map(d => `${d.slice(8)}.${d.slice(5, 7)}`),
     rev: revDays,
-    ktg: techDay.map(v => pct1(v / Math.max(1, T.fleet))),
-    kvl: techDay.map((v, i) => pct1(crewDay[i] / Math.max(0.001, v))),
-    kip: days.map((d, i) => pct1(online[i] / Math.max(0.001, crewDay[i])))
+    ktg: rates.map(r => r.ktg),
+    kvl: rates.map(r => r.kvl),
+    kip: rates.map(r => r.kip)
   };
   const wkKey = d => {
     const t = Date.parse(`${d}T00:00:00Z`);
@@ -227,7 +195,6 @@ export function opsReportData(db, from, to, parkFn) {
     if (!wMap.has(k)) { wMap.set(k, []); wOrder.push(k); }
     wMap.get(k).push(i);
   });
-  const avg = arr => arr.reduce((s, v) => s + v, 0) / Math.max(1, arr.length);
   const trendWeek = { labels: [], tips: [], rev: [], ktg: [], kvl: [], kip: [] };
   for (const k of wOrder) {
     const idx = wMap.get(k);
@@ -235,11 +202,8 @@ export function opsReportData(db, from, to, parkFn) {
     trendWeek.labels.push(`${d1.slice(8)}–${d2.slice(8)}`);
     trendWeek.tips.push(`${d1.slice(8)}.${d1.slice(5, 7)}–${d2.slice(8)}.${d2.slice(5, 7)}`);
     trendWeek.rev.push(+idx.reduce((s, i) => s + revDays[i], 0).toFixed(2));
-    const tech = avg(idx.map(i => techDay[i]));
-    const crew = avg(idx.map(i => crewDay[i]));
-    trendWeek.ktg.push(pct1(tech / Math.max(1, T.fleet)));
-    trendWeek.kvl.push(pct1(crew / Math.max(0.001, tech)));
-    trendWeek.kip.push(pct1(avg(idx.map(i => online[i])) / Math.max(0.001, crew)));
+    const week = cascadePercent(hourTotals(idx.map(i => hourDays[i]).filter(Boolean)).basis);
+    for (const key of ['ktg', 'kvl', 'kip']) trendWeek[key].push(week[key]);
   }
   const trend = { day: trendDay, week: trendWeek };
 
@@ -314,11 +278,11 @@ export function dailyOpsText(db, parkFn) {
     (() => {
       // Каскад по «Рабочей среде СТ» (05.11): КВЛ — укомплектованность
       // исправных, КИП — машины с заданием от укомплектованных.
-      const ktgCars = T.fleet - day.downtime.repair.avg;
-      const crewCars = Math.max(0, ktgCars - day.downtime.no_driver.avg - day.downtime.shift.avg);
-      const kvlDay = ktgCars ? Math.round(crewCars / ktgCars * 100) : 0;
-      const kipDay = crewCars ? Math.round(day.avgOnline / crewCars * 100) : 0;
-      return `Парк ${T.fleet}: техготовность ${ktgCars.toFixed(0)} маш (КТГ ${Math.round(ktgCars / T.fleet * 100)}%) · укомплектовано ${crewCars.toFixed(0)} маш (КВЛ ${kvlDay}%) · с заданием ${day.avgOnline} маш (КИП ${kipDay}%)`;
+      const ktgCars = T.basis.tech / 24;
+      const crewCars = T.basis.line / 24;
+      const kvlDay = T.kvl ?? '—';
+      const kipDay = T.kip ?? '—';
+      return `Парк ${T.fleet}: техготовность ${ktgCars.toFixed(0)} маш (КТГ ${T.ktg ?? '—'}%) · укомплектовано ${crewCars.toFixed(0)} маш (КВЛ ${kvlDay}%) · с заданием ${day.avgOnline} маш (КИП ${kipDay}%)`;
     })(),
     `Простой: ремонт ${day.downtime.repair.avg} · без водителя ${day.downtime.no_driver.avg} · пересменка ${day.downtime.shift.avg} · без причины ${day.downtime.no_reason.avg} маш/сут`,
     `Опоздания >1ч: погрузка ${day.late.P.late1}/${day.late.P.n} · выгрузка ${day.late.D.late1}/${day.late.D.n}` +
@@ -429,9 +393,11 @@ export function renderOpsReportHtml(data, theme = '') {
     const labelStep = n > 16 ? step : 1;
     let s = grid(mx);
     series.forEach((vals, si) => {
-      const pts = vals.map((v, i) => `${(PL + i * dx).toFixed(1)},${(H - PB - plotH * v / mx).toFixed(1)}`).join(' ');
-      s += `<polyline points="${pts}" fill="none" stroke="${colors[si]}" stroke-width="2"${colors[si] === 'var(--kvl)' ? ' stroke-dasharray="6 4"' : ''}/>`;
+      const pts = vals.map((v, i) => v == null ? '' :
+        `${i && vals[i - 1] != null ? 'L' : 'M'}${(PL + i * dx).toFixed(1)},${(H - PB - plotH * v / mx).toFixed(1)}`).join(' ');
+      s += `<path d="${pts}" fill="none" stroke="${colors[si]}" stroke-width="2"${colors[si] === 'var(--kvl)' ? ' stroke-dasharray="6 4"' : ''}/>`;
       vals.forEach((v, i) => {
+        if (v == null) return;
         const cx = (PL + i * dx).toFixed(1);
         const cy = (H - PB - plotH * v / mx).toFixed(1);
         s += `<circle cx="${cx}" cy="${cy}" r="8" fill="transparent" data-tip="${tips[i]} · ${names[si]}: ${v}${unit}"/>` +
@@ -496,7 +462,7 @@ export function renderOpsReportHtml(data, theme = '') {
   const idleRows = idleNow.map(x =>
     `<tr><td>${esc(x.plate)}</td><td>${esc(x.driver)}</td><td>${esc(x.reason)}</td><td>${esc(x.where)}</td><td>${x.since}</td></tr>`).join('');
   const weeksRows = park.weeks.map(w =>
-    `<tr><td>${w.from.slice(8)}–${w.to.slice(8)}.${w.to.slice(5, 7)}</td><td>${(w.rev / 1e6).toFixed(1)}</td><td>${w.trips}</td><td>${w.ktg}</td><td>${w.kvl}</td><td>${w.kip}</td></tr>`).join('');
+    `<tr><td>${w.from.slice(8)}–${w.to.slice(8)}.${w.to.slice(5, 7)}</td><td>${(w.rev / 1e6).toFixed(1)}</td><td>${w.trips}</td><td>${w.ktg ?? '—'}</td><td>${w.kvl ?? '—'}</td><td>${w.kip ?? '—'}</td></tr>`).join('');
   const clientRows = park.clients.map(c =>
     `<tr><td>${esc(c.name)}</td><td>${c.n}</td><td>${(c.rev / 1e6).toFixed(1)}</td></tr>`).join('');
 
@@ -602,9 +568,9 @@ details{margin:2px 0 10px}summary{font-size:11.5px;color:var(--muted);cursor:poi
 </form>
 <div class="tiles">
 <div class="tile"><span>Выручка без НДС</span><b>${(T.rev / 1e6).toFixed(1)} млн</b><small>${T.trips} рейсов за ${T.days} дн</small></div>
-<div class="tile"><span>Техготовность · КТГ</span><b>${(T.fleet - data.downtime.repair.avg).toFixed(1)} маш</b><small>КТГ ${T.ktg}% из ${T.fleet} списочных</small></div>
-<div class="tile"><span>Укомплектовано · КВЛ</span><b>${(T.fundH / 24 / T.days).toFixed(1)} маш</b><small>фонд экипажа / 24 · КВЛ ${T.kvl}% от исправных (потери — без водителя, пересменка)</small></div>
-<div class="tile"><span>С заданием · КИП</span><b>${data.avgOnline} маш</b><small>машино-часы линии / 24 · КИП ${T.kip}% от укомплектованных — простой укомплектованной машины без задания бьёт сюда</small></div>
+<div class="tile"><span>Техготовность · КТГ</span><b>${(T.basis.tech / 24 / T.days).toFixed(1)} маш</b><small>КТГ ${T.ktg == null ? '—' : T.ktg + '%'} из ${T.fleet} списочных</small></div>
+<div class="tile"><span>Укомплектовано · КВЛ</span><b>${(T.basis.line / 24 / T.days).toFixed(1)} маш</b><small>фонд экипажа / 24 · КВЛ ${T.kvl == null ? '—' : T.kvl + '%'} от исправных (потери — без водителя, пересменка)</small></div>
+<div class="tile"><span>С заданием · КИП</span><b>${data.avgOnline} маш</b><small>машино-часы линии / 24 · КИП ${T.kip == null ? '—' : T.kip + '%'} от укомплектованных — простой укомплектованной машины без задания бьёт сюда</small></div>
 <div class="tile"><span>Прибытия на погрузку вовремя</span><b>${onP}%</b><small>${late.P.late1} опозд. &gt;1 ч из ${late.P.n}</small></div>
 <div class="tile"><span>Прибытия на выгрузку вовремя</span><b>${onD}%</b><small>${late.D.late1} опозд. &gt;1 ч из ${late.D.n}</small></div>
 </div>
@@ -626,7 +592,7 @@ ${T.fundWaterfall ? `<h2>Куда уходит фонд экипажа</h2>
 <div class="chart">${fundBars()}</div>
 <p class="note">фонд экипажа = ${Math.round(T.fundH / 24)} м-д (время с водителем, минус ремонты/пересменки/выведенные);
  работа = дорога (км рейса / живая Vтех ${T.vtech} км/ч по CAN) + норматив ворот ${T.gateNormH} ч на операцию (живой из транзита, первая погрузка и финальная выгрузка включены); перегоны без груза не мерятся нормативом и в работу не входят;
- справочный измеритель «работа/фонд» = ${T.kipRaw}% (норма-потолок ${T.kipCeiling ?? 67}%; это НЕ КИП каскада — тот считается «с заданием/укомплектованные»); закладка на отдых ${100 - (T.kipCeiling ?? 67)}% = ${Math.round(T.fundH * (100 - (T.kipCeiling ?? 67)) / 100 / 24)} м-д.${T.fundOverlapH > 24 ? ` ⚠ ${Math.round(T.fundOverlapH / 24)} м-д рейсов шли поверх закрытых ремонтов/пересменок — время возвращено в фонд, диспозиции стоит подчистить.` : ''}</p>` : ''}
+ справочный измеритель «работа/фонд» = ${T.kipRaw}% (норма-потолок ${T.kipCeiling ?? 67}%; это НЕ КИП каскада — тот считается «с заданием/укомплектованные»); закладка на отдых ${100 - (T.kipCeiling ?? 67)}% = ${Math.round(T.fundH * (100 - (T.kipCeiling ?? 67)) / 100 / 24)} м-д.${T.fundOverlapH > 24 ? ` ⚠ ${Math.round(T.fundOverlapH / 24)} м-д рейсов шли поверх закрытых ремонтов/пересменок — проверьте интервалы. В фонде каждый час учтён один раз.` : ''}</p>` : ''}
 
 <h2>Выручка, млн ₽ без НДС</h2>
 <div class="crow"><div class="legend"><span><i style="background:var(--s1)"></i>по дате выгрузки</span></div>${granSeg('rev')}</div>
