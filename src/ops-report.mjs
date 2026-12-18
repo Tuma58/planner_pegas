@@ -129,7 +129,7 @@ export function opsReportData(db, from, to, parkFn) {
     const last = db.prepare(`SELECT unloaded_at, to_zone_id FROM trips
         WHERE vehicle_id=? AND unloaded_at IS NOT NULL ORDER BY unloaded_at DESC LIMIT 1`).get(v.id);
     idleNow.push({ plate: v.plate, driver: (v.driver_name || 'без водителя').split(' ')[0],
-      reason: disp ? (kinds[disp.kind] || disp.kind) : 'без причины',
+      reason: disp ? (downtime[disp.kind]?.label || disp.kind) : 'без причины',
       since: last ? String(last.unloaded_at).slice(5, 10) : '—',
       where: last ? (zones.get(last.to_zone_id) || '?') : '?' });
   }
