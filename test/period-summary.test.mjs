@@ -151,6 +151,26 @@ test('Сводка · проверка прав и выбранных дат в�
         assert.equal(data.prevTo,'2025-11-30');
       }else assert.ok(response.data.subarray(0,5).toString().startsWith(route.endsWith('pdf')?'%PDF':'PK'));
     }
+    // Текущий простой выводится даже при запросе за прошлый период.
+    const expected = {repair:'ремонт', shift:'пересменка', no_driver:'без водителя',
+      reserve:'резерв', out:'выведена', none:'без причины'};
+    const insertVehicle=fixture.prepare("INSERT INTO vehicles(id,plate,type_id) SELECT ?,?,type_id FROM vehicles WHERE id=?");
+    const now=Date.now();
+    for(const kind of Object.keys(expected)){
+      const id='idle-'+kind;
+      insertVehicle.run(id,id,vehicle.id);
+      if(kind!=='none') add.run(id,id,kind,new Date(now-3600000).toISOString(),new Date(now+3600000).toISOString());
+    }
+    const current=await read('/api/ops-report'+period);
+    for(const [kind,label] of Object.entries(expected)){
+      assert.equal(current.idleNow.find(row=>row.plate==='idle-'+kind)?.reason,label,kind);
+    }
+    const page=await request('/ops-report'+period,cookie);
+    assert.equal(page.status,200);
+    assert.match(page.data.toString(),/idle-repair/);
+    const pdf=await request('/ops-report/pdf'+period,cookie);
+    assert.equal(pdf.status,200);
+    assert.equal(pdf.data.subarray(0,5).toString(),'%PDF-');
     fixture.prepare("UPDATE users SET role='logist',roles=json_array('logist') WHERE username=?").run(process.env.ADMIN_USERNAME);
     assert.equal((await request(coverage,cookie)).status,403);
     fixture.close();
