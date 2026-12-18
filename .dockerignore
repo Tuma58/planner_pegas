@@ -19,3 +19,6 @@ node_modules/
 
 # Только для сборки локального поискового индекса.
 !docs/**/*.md
+
+# Local native builds and certificate tooling are outside the server image.
+desktop/
