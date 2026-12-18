@@ -91,7 +91,7 @@ export async function renderEfficiency(container, context, { issueId = null } = 
       ${kpi(`${mln(P.rev)}<small>млн</small>`, delta(P.rev, B?.rev), `выручка бНДС за ${P.days} дн${B ? ` (база: ${mln(B.rev)})` : ''}`, 'dept-staff', 'Выручка бНДС')}
       ${kpi(P.koef != null ? `${P.koef}<small>%</small>` : '—', delta(P.koef, B?.koef, { pp: true }), `КТГ ${P.ktg ?? '—'} × КВЛ ${P.kvl ?? '—'} × КИП ${P.kip ?? '—'}`, 'dept-staff', 'КОЭФ')}
       ${kpi(`${P.ktg ?? '—'}<small>%</small>`, delta(P.ktg, B?.ktg, { pp: true }), `техготовность${B ? ` (база: ${B.ktg ?? '—'}%)` : ''}`, 'dept-toir', 'КТГ')}
-      ${kpi(`${P.kvl ?? '—'}<small>%</small>`, delta(P.kvl, B?.kvl, { pp: true }), `выход на линию${B ? ` (база: ${B.kvl ?? '—'}%)` : ''}`, 'dept-drv', 'КВЛ')}
+      ${kpi(`${P.kvl ?? '—'}<small>%</small>`, delta(P.kvl, B?.kvl, { pp: true }), `укомплектованность${B ? ` (база: ${B.kvl ?? '—'}%)` : ''}`, 'dept-drv', 'КВЛ')}
       ${kpi(`${P.kip ?? '—'}<small>%</small>`, delta(P.kip, B?.kip, { pp: true }), `работа экипажа, от потолка${B ? ` (база: ${B.kip ?? '—'}%)` : ''}`, 'dept-log', 'КИП')}
       ${kpi(`${num(P.downtime.no_driver || 0)}<small>м-д</small>`, delta(P.downtime.no_driver || 0, B?.downtime?.no_driver, { invert: true }), 'простой «без водителя» за период', (P.downtime.no_driver || 0) > 0 ? 'warn' : '', 'Без водителя')}
       ${kpi(weShare != null ? `${weShare}<small>%</small>` : '—', delta(weShare, weShareB, { pp: true }), `выходной к буднему: ${mln(P.weekendAvg)}/${mln(P.weekdayAvg)} млн`, '', 'Выходной к буднему')}

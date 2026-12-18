@@ -20,7 +20,7 @@ import { parkReportDialog } from './park-report.js';
 
 const rub = value => `${Math.round(Number(value || 0)).toLocaleString('ru-RU')} ₽`;
 const mln = value => `${(Number(value || 0) / 1e6).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} млн`;
-const pct = (value, digits = 1) => `${(value * 100).toFixed(digits)}%`;
+const pct = (value, digits = 1) => value == null ? '—' : `${(value * 100).toFixed(digits)}%`;
 const n1 = value => Number(value || 0).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
 const n0 = value => Math.round(Number(value || 0)).toLocaleString('ru-RU');
 
@@ -194,38 +194,16 @@ export async function renderBoss(container, context) {
     return;
   }
   const u = report.utilization;
-  // Канон (решение руководителя 22.09): каскад, состав машино-дней и
-  // средние — те же цифры, что «Отчёт эксплуатации» и утренние сводки.
-  // Переопределяем поля до использования — все формулы ниже наследуют.
-  if (report.canon) {
-    const C = report.canon;
-    const fleetN = C.total.fleet || u.vehicles;
-    const days = C.total.days || u.days || 1;
-    const techAvg = Math.max(0, fleetN - C.downtime.repair.avg - C.downtime.out.avg);
-    // Каскад по «Рабочей среде СТ» (05.11): КВЛ — укомплектованность
-    // исправных (вычет без водителя/пересменки), КИП — с заданием от
-    // укомплектованных; произведение = доля календаря с заданием.
-    const crewAvg = Math.max(0, techAvg - C.downtime.no_driver.avg - C.downtime.shift.avg);
-    u.vehicles = fleetN;
-    u.days = days;
-    u.futureDays = Math.max(0, (u.periodDays || days) - days);
-    u.calendarDays = fleetN * days;
-    u.techDays = techAvg * days;
-    u.lineDays = crewAvg * days;
-    u.workDays = C.avgOnline * days;
-    u.ktg = fleetN ? techAvg / fleetN : 0;
-    u.kvl = techAvg ? crewAvg / techAvg : 0;
-    u.kip = crewAvg ? Math.min(1, C.avgOnline / crewAvg) : 0;
-    u.machineDays = {
-      work: Math.round(u.workDays),
-      idle: Math.round(C.downtime.no_reason.avg * days),
-      noDriver: Math.round(C.downtime.no_driver.avg * days),
-      shift: Math.round(C.downtime.shift.avg * days),
-      repair: Math.round(C.downtime.repair.avg * days),
-      out: Math.round(C.downtime.out.avg * days)
-    };
-  }
-  const md = u.machineDays;
+  // Среднесуточные значения из тех же часов, что и коэффициенты отчёта.
+  const h = u.hourBasis;
+  u.calendarDays = h.fund / 24;
+  u.techDays = h.tech / 24;
+  u.lineDays = h.line / 24;
+  u.workDays = h.work / 24;
+  u.vehicles = u.days ? u.calendarDays / u.days : 0;
+  const md = Object.fromEntries(Object.entries(u.hours).map(([k, v]) => [k, v / 24]));
+  md.work += md.transfer;
+  md.idle += md.reserve;
   const calc = state.data.settings.calculation;
   const planPeriod = monthOf(from);
   const periodLabel = new Intl.DateTimeFormat('ru-RU', { month: 'long', year: 'numeric', timeZone: 'UTC' })
@@ -249,10 +227,10 @@ export async function renderBoss(container, context) {
     { k: 'КТГ — техготовность', v: pct(u.ktg), p: `план ${pctGoal(PLAN.ktg)}`,
       pill: `${devPP(u.ktg, PLAN.ktg) >= 0 ? '+' : ''}${devPP(u.ktg, PLAN.ktg).toFixed(1)} п.п.`,
       pc: pillCls(devPP(u.ktg, PLAN.ktg)), g: u.ktg / PLAN.ktg, c: 'var(--toir)', cls: 'dept-toir' },
-    { k: 'КВЛ — укомплектованность', v: pct(u.kvl), p: `план ${pctGoal(PLAN.kvl)}`,
-      pill: `${devPP(u.kvl, PLAN.kvl) >= 0 ? '+' : ''}${devPP(u.kvl, PLAN.kvl).toFixed(1)} п.п.`,
+    { k: 'КВЛ — укомплектованность', v: pct(u.kvl, 2), p: `план ${pctGoal(PLAN.kvl)}`,
+      pill: u.kvl == null ? '—' : `${devPP(u.kvl, PLAN.kvl) >= 0 ? '+' : ''}${devPP(u.kvl, PLAN.kvl).toFixed(1)} п.п.`,
       pc: pillCls(devPP(u.kvl, PLAN.kvl)), g: u.kvl / PLAN.kvl, c: 'var(--drv)', cls: 'dept-drv' },
-    { k: 'КИП — с заданием', v: pct(u.kip), p: `с заданием ${n1(u.workDays / Math.max(1, u.days))} ед. из ${u.vehicles}`,
+    { k: 'КИП — с заданием', v: pct(u.kip), p: `с заданием ${n1(u.workDays / Math.max(1, u.days))} ед. из ${n1(u.vehicles)}`,
       pill: `${devPP(u.kip, PLAN.kip) >= 0 ? '+' : ''}${devPP(u.kip, PLAN.kip).toFixed(1)} п.п.`,
       pc: pillCls(devPP(u.kip, PLAN.kip)), g: u.kip / PLAN.kip, c: 'var(--log)', cls: 'dept-log' },
     { k: 'Использование парка — итог каскада', v: pct(fondUse), p: `${n0(u.workDays)} из ${n0(u.calendarDays)} машино-дней`,
@@ -339,13 +317,13 @@ export async function renderBoss(container, context) {
     { n: 'Списочный парк', v: u.vehicles, loss: null, c: 'var(--faint)' },
     { n: 'Технически исправны', v: perDay(u.techDays), loss: u.vehicles - perDay(u.techDays),
       c: 'var(--toir)', own: 'ТОиР', kn: 'КТГ', k: u.ktg, pl: PLAN.ktg },
-    { n: 'Выпущены на линию', v: perDay(u.lineDays), loss: perDay(u.techDays) - perDay(u.lineDays),
+    { n: 'Укомплектованы', v: perDay(u.lineDays), loss: perDay(u.techDays) - perDay(u.lineDays),
       c: 'var(--drv)', own: 'Водители', kn: 'КВЛ', k: u.kvl, pl: PLAN.kvl },
     { n: 'В работе', v: perDay(u.workDays), loss: perDay(u.lineDays) - perDay(u.workDays),
       c: 'var(--log)', own: 'Логистика', kn: 'КИП', k: u.kip, pl: PLAN.kip }
   ];
   const cascadeHtml = steps.map((s, i) => {
-    const wv = s.v / u.vehicles * 100;
+    const wv = u.vehicles ? s.v / u.vehicles * 100 : 0;
     const wl = s.loss ? s.loss / u.vehicles * 100 : 0;
     const d = s.k != null ? devPP(s.k, s.pl) : null;
     return `<div class="brep-step">
@@ -355,7 +333,7 @@ export async function renderBoss(container, context) {
         <em style="width:${Math.max(0, wl).toFixed(1)}%"></em></div>
       <div class="m"><span>${s.kn
         ? `${s.kn} <b>${pct(s.k)}</b> · план ${pct(s.pl, 0)} <span class="bi-tag ${({ g: 'pos', w: 'warn', b: 'neg' })[pillCls(d)]}">${d >= 0 ? '+' : ''}${d.toFixed(1)}</span>`
-        : `база каскада · ${pct(perDay(u.workDays) / u.vehicles)} парка доходит до работы`}</span>
+        : `база каскада · ${pct(u.overall)} парка доходит до работы`}</span>
         <span>${s.own ? `${s.own} <b class="bad">−${n1(s.loss)}</b>` : ''}</span></div>
     </div>`;
   }).join('');
@@ -400,7 +378,7 @@ export async function renderBoss(container, context) {
       title="${part.n}: ${n0(part.v)} м-дн">${part.v / u.calendarDays > 0.045 ? pct(part.v / u.calendarDays, 1) : ''}</div>`).join('');
   const lostVsNorm = Math.max(0, u.normDays - u.workDays);
   const mdSection = `<section id="brep-s3" class="section">
-    ${secHead('03', 'Машино-дни', `${u.vehicles} сцепок × ${u.days} дн = ${n0(u.calendarDays)} машино-дней · норма ${pct(u.utilizationTarget, 1)}`)}
+    ${secHead('03', 'Машино-дни', `${n1(u.vehicles)} сцепок × ${u.days} дн = ${n0(u.calendarDays)} машино-дней · норма ${pct(u.utilizationTarget, 1)}`)}
     <div class="sec-b">
       <div class="brep-stack">${stackHtml}</div>
       <div class="brep-slegend">${fondParts.map(part =>
@@ -431,7 +409,7 @@ export async function renderBoss(container, context) {
         <div class="bi-row"><span class="k">Выручка без НДС</span><span class="v">${rub(report.netRevenue)}</span></div>
         <div class="bi-row"><span class="k">− Переменные (путевые, страх./дороги, водитель, ХОУ)</span><span class="v">${rub(report.netRevenue - report.contribution)}</span></div>
         <div class="bi-row"><span class="k">= Маржинальный доход</span><span class="v">${rub(report.contribution)}</span></div>
-        <div class="bi-row"><span class="k">− Постоянные (лизинг + накладные · ${u.vehicles}×${u.days} маш-дней)</span><span class="v">${rub(report.fixed)}</span></div>
+        <div class="bi-row"><span class="k">− Постоянные (лизинг + накладные · ${n1(u.vehicles)}×${u.days} маш-дней)</span><span class="v">${rub(report.fixed)}</span></div>
         <div class="bi-row boss-big"><span class="k">= Операционная прибыль</span><span class="v ${report.operationalProfit < 0 ? 'bad' : ''}">${rub(report.operationalProfit)}</span></div>
         <div class="bi-row"><span class="k">Операционная маржа</span><span class="v">${pct(report.operationalMargin)}</span></div>
         <div class="bi-row"><span class="k">Марж. доход на машино-день</span><span class="v">${rub(u.marginPerTripDay)}</span></div>
@@ -489,7 +467,7 @@ export async function renderBoss(container, context) {
   container.dataset.bossTab = 'classic';
   container.innerHTML = `${bossTabs(state, 'classic')}<div class="bi-page bosswrap boss-bi">
     <div class="bi-sub"><h2>Операционный отчёт</h2>
-      <p>${fmtDay(from)} – ${fmtDay(to)} · ${u.periodDays || u.days} дн · парк ${u.vehicles} сцепок
+      <p>${fmtDay(from)} – ${fmtDay(to)} · ${u.periodDays || u.days} дн · парк ${n1(u.vehicles)} сцепок
         · НДС 22%, ИП 7% · рейс по дате выгрузки</p></div>
     <section class="section boss-cabin">
       ${secHead('', 'Кабина руководителя', 'период, план выручки, печатные отчёты и инструменты')}
@@ -597,7 +575,7 @@ export async function renderBoss(container, context) {
         const days = Math.floor((dayEnd - last) / 86_400_000);
         return days > 0 ? ` · ${days} дн` : '';
       };
-      const pctOf = value => `${Math.round((value || 0) * 100)}%`;
+      const pctOf = value => pct(value, 2);
       // Активность смены: внесено и назначено заявок, средний чек внесённого.
       const tsMs = value => value ? Date.parse(String(value).replace(' ', 'T') +
         (String(value).includes('Z') || String(value).includes('+') ? '' : 'Z')) : NaN;

@@ -231,7 +231,7 @@ export function buildPeriod(db,{from,to,base,calc={},categories,now=Date.now()})
     ...(categories?['Прямые — переменные или с привязкой к ТС, водителю либо рейсу, один раз. Результат — выручка минус весь журнал.']:[])
   ];
   r.text=[r.caption,r.notice,...r.rows.filter(a=>a.primary).map(a=>a.name+' · '+fmt(a.value)+' '+a.unit+(a.unit==='₽'?' · '+fmt(a.rate)+' ₽/км':'')),
-    'КТГ / КВЛ / КИП / общий · '+['ktg','kvl','kip','overall'].map(k=>r.hourBasis[k]==null?'—':fmt(100*r.hourBasis[k],1)+'%').join(' / '),
+    'КТГ / КВЛ / КИП / общий · '+['ktg','kvl','kip','overall'].map(k=>r.hourBasis[k]==null?'—':fmt(100*r.hourBasis[k],2)+'%').join(' / '),
     'Нарушения / проверено · погрузка '+r.latePick+'/'+r.pickFacts+', выгрузка '+r.lateUnload+'/'+r.lateFacts+', транзит '+r.slow+'/'+r.transitFacts,
     r.outlook,...r.notes].filter(Boolean).join('\n');
   return r;

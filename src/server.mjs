@@ -1,3 +1,4 @@
+import {hourTotals, cascadePercent} from './report-hours.mjs';
 import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
@@ -129,7 +130,7 @@ import { rncardExpenseRows } from './rncard.mjs';
 import { processOutbox, runPull, startIntegrationScheduler, testConnection } from './odata.mjs';
 import {
   ABSENCE_REASONS, activeDriverFor, attendanceEffective, attendanceSummary, attendanceTimesheet, chatGroups, chatMessages, createDriverAssignment, syncVehicleDriverNames, customerCard, demurrageCases, demurrageSettings, demurrageSummary, driverCardData, driverPeriodMetrics, driverScheduleData, importTelematics, importTripsFrom1C, markAttendance,
-  gapStats, nextAssignedShare, relayTripSegments, reportSnapshot, resolveZone, staffReport, transitHours, tripBusyRange, tripsWithoutNext, upcomingCustomerDates, vehicleUtilization, zoneLegHours, zoneLegKm,
+  fleetHourDays, resourceCoverage, gapStats, nextAssignedShare, relayTripSegments, reportSnapshot, resolveZone, staffReport, transitHours, tripBusyRange, tripsWithoutNext, upcomingCustomerDates, vehicleUtilization, zoneLegHours, zoneLegKm,
   currentShift, shiftReport, deliveryPlan, seedDeliverySlots, myShiftStats, driverRatings
 } from './planner-service.mjs';
 import { applyScheduleSync, augmentScheduleFromPlanner, muteFiredInSchedule, projectPlanToTable, pushAbsenceToSchedule, pushAttendanceBatch, pushAttendanceToSchedule, runScheduleAutoFact, scheduleConflicts, scheduleHolderMap, syncAssignBridge, syncCardsFromSchedule, syncShiftBridge } from './schedule.mjs';
@@ -8316,6 +8317,7 @@ function defaultThemeFor(userId) {
 // Канон эксплуатации за период — вынесен из /api/park-report, чтобы теми же
 // цифрами жили отчёт руководителя /ops-report и ежедневная сводка в ТГ.
 function parkReportData(from, to) {
+  const hourDays = fleetHourDays(db, from, to);
   const fleet = db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='work'`).get().c;
   // Живые нормативы работы экипажа (crew-fund.mjs): Vтех по CAN и
   // закладка ворот из транзита — общая точка с профилем водителей.
@@ -8328,7 +8330,9 @@ function parkReportData(from, to) {
     (Math.min(Date.parse(b), Date.parse(hi)) - Math.max(Date.parse(a), Date.parse(lo))) / 3.6e6);
   const period = (a, b) => {
     const days = Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
-    const adi = fleet * 24 * days;
+    const offset = Math.round((Date.parse(a) - Date.parse(from)) / 864e5);
+    const {hours, basis} = hourTotals(hourDays.slice(offset, offset + days));
+    const {fund: adi, line: crewFund} = basis;
     const trips = db.prepare(`SELECT t.id, t.vehicle_id, t.on_line_at, t.arrived_at, t.unloaded_at,
         t.starts_at, t.ends_at, t.status, t.cash, t.customer_name, t.revenue_vat,
         COALESCE(t.actual_distance_km, t.distance_km) loaded_km,
@@ -8359,7 +8363,6 @@ function parkReportData(from, to) {
       return e > s ? [s, e] : null;
     };
     const lineIv = new Map();
-    const lineTripsIv = new Map(); // линия без перегонов — для водопада
     const prodIv = new Map();
     const push = (map, vid, span) => {
       if (!span) return;
@@ -8405,7 +8408,6 @@ function parkReportData(from, to) {
       const online = trip.on_line_at || trip.starts_at;
       const fin = String(trip.unloaded_at || trip.ends_at).replace(' ', 'T');
       push(lineIv, trip.vehicle_id, clampMs(online, fin));
-      push(lineTripsIv, trip.vehicle_id, clampMs(online, fin));
       const effFin = trip.eff_fin || fin;
       if (trip.dep) push(prodIv, trip.vehicle_id, clampMs(trip.dep, trip.eff_arrived || effFin));
       if (trip.eff_arrived && trip.unloaded_at) cust += clampH(trip.eff_arrived, effFin, a, b);
@@ -8421,27 +8423,9 @@ function parkReportData(from, to) {
       WHERE kind='transfer' AND starts_at < ? AND ends_at > ?`).all(b, a)) {
       push(lineIv, move.vehicle_id, clampMs(move.s, move.e));
     }
-    const line = unionH(lineIv);
-    // Перегоны без груза — чистая добавка к линии поверх рейсов. В числитель
-    // КИП НЕ входят: км у перегона нет, норматива дороги нет, а факт
-    // многодневных перегонов несёт в себе отдых — считать его работой
-    // значило бы вернуть отдых в числитель. В водопаде — своей строкой.
-    const transferNetH = Math.max(0, line - unionH(lineTripsIv));
+    const transferNetH = hours.transfer;
     const prod = unionH(prodIv);
-    const rem = db.prepare(`SELECT COALESCE(SUM((julianday(MIN(ends_at, ?)) -
-        julianday(MAX(starts_at, ?))) * 24), 0) h
-      FROM vehicle_dispositions WHERE kind='repair' AND starts_at < ? AND ends_at > ?`).get(b, a, b, a).h;
-    const noDrv = db.prepare(`SELECT COALESCE(SUM((julianday(MIN(ends_at, ?)) -
-        julianday(MAX(starts_at, ?))) * 24), 0) h
-      FROM vehicle_dispositions WHERE kind IN ('no_driver','shift') AND starts_at < ? AND ends_at > ?`).get(b, a, b, a).h;
-    const outH = db.prepare(`SELECT COALESCE(SUM((julianday(MIN(ends_at, ?)) -
-        julianday(MAX(starts_at, ?))) * 24), 0) h
-      FROM vehicle_dispositions WHERE kind='out' AND starts_at < ? AND ends_at > ?`).get(b, a, b, a).h;
-    // Рейсы поверх закрытых «недоступностей» (ремонт/пересменка/без
-    // водителя/выведена одновременно с документированным рейсом) —
-    // грязь диспозиций: машина фактически была с водителем и работала.
-    // Это время возвращается в фонд, иначе водопад не сходится, а КИП
-    // завышается заниженным знаменателем.
+    // Пересечения сохраняются только для диагностики, не увеличивают фонд.
     const downIv = new Map();
     for (const d of db.prepare(`SELECT vehicle_id vid, starts_at s, ends_at e
         FROM vehicle_dispositions WHERE kind IN ('repair','no_driver','shift','out')
@@ -8456,39 +8440,17 @@ function parkReportData(from, to) {
       const line = lineIv.get(vid);
       if (line) ghostH += intervalOverlapH(line, downs);
     }
-    const ktg = Math.max(0, 1 - rem / adi);
-    // ФОНД ЭКИПАЖА: время, пока машина укомплектована водителем (от выхода
-    // на линию до пересменки), минус ТОЛЬКО ремонты; через диспозиции:
-    // календарь − «без водителя» − «пересменка» − «выведена» − ремонт.
-    const crewFund = Math.max(1, adi - rem - noDrv - outH + ghostH);
-    // Каскад по «Рабочей среде СТ» (решение руководителя 05.11, сверка с
-    // формулами структуры): КВЛ = укомплектованность исправного парка
-    // (фонд экипажа / исправные часы) — потери КВЛ: без водителя,
-    // пересменка, выведена; КИП = часы С ЗАДАНИЕМ (линия рейсов и
-    // перегонов) от укомплектованных — потеря КИП: простой
-    // укомплектованной машины без задания. Тождество: КТГ×КВЛ×КИП =
-    // линия/календарь. Прежний КИП «работа экипажа от потолка 67%»
-    // остался полем kipRaw/kipCeiling и в водопаде фонда.
-    const kvl = Math.min(1, crewFund / Math.max(1, adi - rem));
-    // Числитель — РАБОТА ЭКИПАЖА (уточнение руководителя 09.10,
-    // вариант «последовательно определению»): в 67% входят вождение,
-    // погрузки/выгрузки (включая крайние — нормативом), перегоны;
-    // 33% — только отдых. Сверхнормативы ворот и ночёвки в пути — в
-    // водопаде фонда, из КИП исключены (иначе отдых считался бы
-    // дважды: тут и в 33% потолка).
     const workH = fund.work;
     // kipRaw — прежний измеритель «работа экипажа от фонда» (норма — потолок
     // kipCeilingPct): остаётся справочным для водопада и профиля водителей.
-    const kipRaw = Math.min(1, workH / crewFund);
+    const kipRaw = crewFund ? Math.min(1, workH / crewFund) : 0;
     const fundWait = Math.max(0, crewFund - fund.work - fund.restRoad
       - fund.loadOver - fund.unloadOver - transferNetH);
     const ceiling = Number(settingsObject(db).calculation?.kipCeilingPct ?? 67) / 100;
-    // КИП каскада — по структуре: часы с заданием от укомплектованных.
-    const kip = Math.min(1, line / crewFund);
-    return { from: a, to: b, days, fleet, adi,
+    return { from: a, to: b, days, fleet, adi, hours, basis,
       rev: Math.round(rev), trips: n,
-      lineH: Math.round(line), prodH: Math.round(prod), custH: Math.round(cust),
-      remH: Math.round(rem), noDrvH: Math.round(noDrv),
+      lineH: Math.round(basis.work), prodH: Math.round(prod), custH: Math.round(cust),
+      remH: Math.round(hours.repair), noDrvH: Math.round(hours.noDriver + hours.shift),
       workH: Math.round(workH), restH: Math.round(fund.restRoad),
       fundH: Math.round(crewFund),
       fundWaterfall: {
@@ -8502,10 +8464,8 @@ function parkReportData(from, to) {
       fundOverlapH: Math.round(ghostH),
       gateNormH: +gateNormH.toFixed(1),
       vtech: +vtech.toFixed(1),
-      ktg: +(ktg * 100).toFixed(1), kvl: +(kvl * 100).toFixed(1),
-      kip: +(kip * 100).toFixed(1), kipRaw: +(kipRaw * 100).toFixed(1),
-      kipCeiling: Math.round(ceiling * 100),
-      koef: +(ktg * kvl * kip * 100).toFixed(1) };
+      ...cascadePercent(basis),
+      kipRaw: +(kipRaw * 100).toFixed(1), kipCeiling: Math.round(ceiling * 100) };
   };
   const total = period(from, to);
   // Недели внутри периода (по понедельникам) — динамика каскада.
@@ -8535,8 +8495,8 @@ function parkReportData(from, to) {
   const clients = [...clientAgg.values()]
     .map(row => ({ ...row, rev: Math.round(row.rev) }))
     .sort((a, b) => b.rev - a.rev).slice(0, 12);
-  return { total, weeks, clients,
-    canon: 'на линии = «на линию»→выгрузка (+перегоны); под грузом = убытие с погрузки→прибытие на выгрузку; КИП = работа экипажа (дорога км/Vтех + норматив ворот на каждую операцию вкл. крайние) / фонд экипажа (время с водителем минус ремонты), потолок 67% = 100%; сверхнормативы ворот, отдых в пути и перегоны — строками водопада фонда' };
+  return { total, weeks, clients, hourDays,
+    canon: 'КТГ = исправные часы / фонд, КВЛ = укомплектованные / исправные, КИП = рейсы и перегоны / укомплектованные. Пересечения учитываются один раз.' };
 }
 
 const assistantListeners = new Map();
@@ -16191,6 +16151,18 @@ async function api(request, response, url) {
     opsJson.from = from; opsJson.to = to;
     return json(response, 200, opsJson);
   }
+  if (request.method === 'GET' && pathname === '/api/resource-coverage') {
+    const user = requirePermission(request, response, 'planner:read');
+    if (!user) return;
+    const access = accessOf(db, user);
+    if (access.legacy ? !hasPermission(user, 'fleet:write') : !access.views.includes('resource')) return errorJson(response, 403, 'Ресурс вне вашей роли');
+    const from = url.searchParams.get('from'), to = url.searchParams.get('to');
+    const valid = day => /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))
+      && new Date(day).toISOString().slice(0, 10) === day;
+    if (!valid(from) || !valid(to) || to < from || Date.parse(to) - Date.parse(from) >= 62 * 864e5)
+      return errorJson(response, 422, 'Укажите период от 1 до 62 дней');
+    return json(response, 200, resourceCoverage(db, from, addDayIso(to)));
+  }
   if (request.method === 'GET' && pathname === '/api/resource-stats') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
@@ -16527,7 +16499,11 @@ async function api(request, response, url) {
     if (!user) return;
     return json(response, 200, {
       items: db.prepare('SELECT * FROM period_snapshots ORDER BY period_start DESC').all()
-        .map(item => ({ ...item, metrics: JSON.parse(item.metrics_json) }))
+        .map(item => {
+          // Исторические суммы и сохранённый снимок остаются прежними.
+          const currentBasis = hourTotals(fleetHourDays(db, item.period_start, item.period_end)).basis;
+          return {...item, metrics: JSON.parse(item.metrics_json), currentBasis};
+        })
     });
   }
   match = route(/^\/api\/revenue-plans\/(\d{4}-\d{2}-\d{2})$/, pathname);

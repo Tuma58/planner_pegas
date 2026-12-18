@@ -64,7 +64,7 @@ export function wireReport(kind, { reopen }) {
       }
     }));
 }
-const pct = value => `${(value * 100).toFixed(1)}%`;
+const pct = (value, digits = 1) => value == null ? '—' : `${(value * 100).toFixed(digits)}%`;
 const isIP = name => /(?<![\p{L}\p{N}])ИП(?![\p{L}\p{N}])/iu.test(String(name || ''));
 // Льготная ставка: ИП по имени или галочка «НДС 7% по договору» в карточке
 // клиента (список в settings.calculation.vat7Customers).
@@ -252,7 +252,7 @@ export async function buildReport(kind, from, to, data) {
 
   if (kind === 'summary') {
     body = `<div class="rsums">
-        <span class="rsum">КТГ: <b>${pct(u.ktg)}</b></span><span class="rsum">КВЛ: <b>${pct(u.kvl)}</b></span>
+        <span class="rsum">КТГ: <b>${pct(u.ktg)}</b></span><span class="rsum">КВЛ: <b>${pct(u.kvl, 2)}</b></span>
         <span class="rsum">КИП: <b>${pct(u.kip)}</b></span><span class="rsum">В работе: <b>${pct(u.overall)}</b></span></div>
       <div class="rsums">
         <span class="rsum">Выручка б.НДС: <b>${rub(report.netRevenue)}</b></span>
@@ -966,11 +966,11 @@ export async function buildReport(kind, from, to, data) {
     const rows = [{
       label: liveLabel, live: true, revenuePlan: livePlan, metrics: report
     }, ...history.items.map(item => ({
-      label: item.label, live: false,
+      label: item.label, live: false, currentBasis: item.currentBasis,
       revenuePlan: Number(item.metrics.revenuePlan || 0), metrics: item.metrics
     }))].map(row => {
       const m = row.metrics;
-      const util = m.utilization || { ktg: 0, kvl: 0, kip: 0 };
+      const util = row.currentBasis || m.utilization || {};
       const execution = row.revenuePlan ? Math.round(m.netRevenue / row.revenuePlan * 100) : null;
       return `<tr><td>${escapeHtml(row.label)}${row.live ? ' <span class="badge ok">текущий</span>' : ''}</td>
         <td class="num">${row.revenuePlan ? rub(row.revenuePlan) : '—'}</td>
@@ -978,11 +978,11 @@ export async function buildReport(kind, from, to, data) {
         <td class="num ${execution != null && execution < 90 ? 'danger' : ''}">${execution != null ? `${execution}%` : '—'}</td>
         <td class="num ${m.operationalProfit < 0 ? 'danger' : ''}">${rub(m.operationalProfit)}</td>
         <td class="num">${pct(m.operationalMargin)}</td>
-        <td class="num">${pct(util.ktg)}/${pct(util.kvl)}/${pct(util.kip)}</td>
+        <td class="num">${pct(util.ktg)}/${pct(util.kvl, 2)}/${pct(util.kip)}</td>
         <td class="num">${m.trips}</td></tr>`;
     }).join('');
     body = `<div class="geohint">Завершённые периоды фиксируются кнопкой «🏁 Закрыть период» в кабине руководителя.
-      «Заработано» — вся выручка без НДС по дате выгрузки; «Выполнено» — уже выгружено. Текущий период показан живым.</div>
+      «Заработано» — вся выручка без НДС по дате выгрузки; «Выполнено» — уже выгружено. Коэффициенты за все периоды рассчитаны по актуальным часам, суммы закрытых периодов взяты из снимков.</div>
       <table class="rtable bi-table"><thead><tr><th>Период</th><th class="num">План</th><th class="num">Выполнено</th><th class="num">Заработано</th><th class="num">Вып. плана</th><th class="num">Опер. прибыль</th><th class="num">Опер. маржа</th><th class="num">КТГ/КВЛ/КИП</th><th class="num">Рейсов</th></tr></thead>
         <tbody>${rows}</tbody></table>
       ${history.items.length ? '' : '<div class="geohint" style="margin-top:8px">Завершённых периодов пока нет.</div>'}`;

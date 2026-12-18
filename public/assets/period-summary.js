@@ -35,7 +35,7 @@ function display(box,r){
   const query=new URLSearchParams({from:r.from,to:r.requestedTo,base:r.base});
   const links=[['brief-report.xlsx','Excel'],['brief-report.pdf','PDF · 1 стр.'],['brief-deck.pdf','Презентация PDF']];
   const body=r.rows.filter(a=>a.primary);
-  const kpis=r.rows.filter(a=>['КТГ','КВЛ','КИП','Общий коэффициент'].includes(a.name)).map(a=>a.name+' '+fmt(a.value,1)+'%');
+  const kpis=r.rows.filter(a=>['КТГ','КВЛ','КИП','Общий коэффициент'].includes(a.name)).map(a=>a.name+' '+fmt(a.value,2)+'%');
   box.innerHTML=`<p><b>${esc(r.caption)}</b></p>
     ${r.notice?'<p>'+esc(r.notice)+'</p>':''}
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">

@@ -1387,6 +1387,65 @@ export function parkScheduleKeeper() {
     if (keeper.parentElement !== document.body) document.body.appendChild(keeper);
   }
 }
+// Период показателей независим от горизонта редактирования графика.
+function coveragePanel(container, state, defaultDay) {
+  const panel = container.querySelector('[data-resource-coverage]');
+  if (!panel) return;
+  if (!panel.childElementCount) {
+    panel.innerHTML = `<span class="resctl-group">
+      <label>С <input type="date" data-start></label>
+      <label>по <input type="date" data-end></label>
+      <button class="button small ghost" type="button">Рассчитать</button>
+    </span><output aria-live="polite"></output>`;
+    const a = panel.querySelector('[data-start]'), b = panel.querySelector('[data-end]');
+    for (const input of [a, b]) input.oninput = () => {
+      panel.dataset.editing = 'yes';
+      panel.currentCoverage = null;
+      panel.querySelector('output').textContent = 'Нажмите «Рассчитать» для выбранного периода';
+    };
+    panel.querySelector('button').onclick = () => {
+      delete panel.dataset.editing;
+      state.coverageFrom = a.value;
+      state.coverageTo = b.value;
+      loadCoverage(panel, a.value, b.value);
+    };
+  }
+  if (panel.dataset.editing) return;
+  const a = panel.querySelector('[data-start]'), b = panel.querySelector('[data-end]');
+  a.value = state.coverageFrom ?? defaultDay;
+  b.value = state.coverageTo ?? defaultDay;
+  loadCoverage(panel, a.value, b.value);
+}
+
+async function loadCoverage(panel, from, to) {
+  const out = panel.querySelector('output');
+  const request = Symbol();
+  panel.currentCoverage = request;
+  if (!from || !to || to < from || Date.parse(to) - Date.parse(from) >= 62 * 86400000) {
+    out.textContent = 'Выберите от 1 до 62 дней включительно';
+    return;
+  }
+  if (!out.childElementCount || panel.dataset.period !== from + to) out.textContent = 'Расчёт показателей…';
+  panel.dataset.period = from + to;
+  try {
+    const r = await api(`/api/resource-coverage?from=${from}&to=${to}`);
+    if (request !== panel.currentCoverage) return;
+    const pct = value => value == null ? '—' : (value * 100).toFixed(2).replace('.', ',') + '%';
+    if (!r.days) {
+      out.textContent = 'Нет прошедших или текущих дней в выбранном периоде';
+      return;
+    }
+    out.innerHTML = `<span title="Укомплектованные часы / исправные часы">КВЛ <b>${pct(r.kvl)}</b></span>
+      <span title="Оценка численности по табелю. Не показывает число свободных водителей.">Обеспеченность водителями <b>${pct(r.coverage)}</b></span>
+      <small>Я + РВ · ${r.present} / ${r.techDays.toFixed(2).replace('.', ',')} испр. машино-суток · ${r.days} дн. МСК</small>`;
+  } catch (error) {
+    if (request === panel.currentCoverage) out.textContent = error.message;
+  }
+}
+
+const coverageHtml = '<div class="sec-h resource-coverage" data-resource-coverage></div>';
+const moscowDay = () => new Date(Date.now() + 10800000).toISOString().slice(0, 10);
+
 function renderScheduleNative(container, context) {
   const { state } = context;
   const html = `<div class="resboard schedwrap res-bi-sched">
@@ -1403,6 +1462,7 @@ function renderScheduleNative(container, context) {
         title="Справочник водителей: добавить и уволить, отпуска и больничные, закрепление за сцепками">Водители</button>` : ''}
       <span class="hint schedhint">экипажи · план/факт · пересменки · сверхвахта к доплате — главный инструмент планирования людей</span>
     </div>
+    ${coverageHtml}
     <div id="schedSlot"><div class="muted" id="schedLoad">⏳ График загружается…</div></div>
   </div>`;
   if (renderInto(container, html)) {
@@ -1415,6 +1475,7 @@ function renderScheduleNative(container, context) {
     const driversButton = container.querySelector('#schedDrivers');
     if (driversButton) driversButton.onclick = () => context.openDrivers();
   }
+  coveragePanel(container, state, state.resourceDay || moscowDay());
   const slot = container.querySelector('#schedSlot');
   if (slot) {
     ensureScheduleKeeper().then(keeper => {
@@ -1451,7 +1512,7 @@ export async function renderResource(container, context) {
   document.documentElement.style.setProperty('--planner-day-width', `${dayWidth}px`);
   const monthEnd = new Date(Date.UTC(state.month.getUTCFullYear(), state.month.getUTCMonth() + 1, 1));
   const days = Math.round((monthEnd - state.month) / 86_400_000);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = moscowDay();
   const monthIso = state.month.toISOString().slice(0, 10);
   const inMonth = today >= monthIso && today < monthEnd.toISOString().slice(0, 10);
   const refDay = state.resourceDay || (inMonth ? today : monthIso);
@@ -1613,6 +1674,7 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
         <span class="v">${withState.length}<small>маш</small></span>
         <span class="d">${filter || query ? `показано ${visible.length}` : `на ${refDay.split('-').reverse().join('.')}`}</span></div>
       ${badges}${filter ? '<button class="dbadge clear" data-kind="">✕ сброс</button>' : ''}</div>
+    ${readOnly ? '' : coverageHtml}
     ${readOnly ? '' : questionsStripHtml(questions, { title: '📞 Вопросы водителей — ресурсу', compact: true, open: state.resourceQuestionsOpen })}
     ${transfersHtml}
     <section class="section dept-drv res-gantt">
@@ -1670,7 +1732,9 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
   </div>`;
 
   // Разметка не изменилась — DOM не трогаем: без мигания и прыжков.
-  if (!renderInto(container, html)) {
+  const changed = renderInto(container, html);
+  if (!readOnly) coveragePanel(container, state, refDay);
+  if (!changed) {
     restoreScrolls(container, savedScrolls);
     // Каркас тот же, но данные могли смениться (закрепление из окошка,
     // тихое автообновление): график дорисовывается всегда, иначе свежие

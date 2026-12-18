@@ -3564,27 +3564,28 @@ test('график: автофакт подтверждает факт по ре
 
 test('эксплуатация: динамика КТГ/КВЛ/КИП по дням и неделям', async t => {
   const { opsReportData } = await import('../src/ops-report.mjs');
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-trend-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const db = openDatabase(path.join(directory, 'planner.db'), {
+  const db = openDatabase(':memory:', {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
   t.after(() => db.close());
-  const vehicle = db.prepare('SELECT id FROM vehicles LIMIT 1').get();
+  // Реальный парк в тестовой БД должен соответствовать десяти машинам в parkFn.
+  db.prepare("UPDATE vehicles SET status='out'").run();
+  db.prepare("UPDATE vehicles SET status='work',in_since=NULL WHERE id IN (SELECT id FROM vehicles LIMIT 10)").run();
+  const vehicle = db.prepare("SELECT id FROM vehicles WHERE status='work' LIMIT 1").get();
   const zone = db.prepare('SELECT id FROM zones LIMIT 1').get();
   // День 1 (10.03): машина в ремонте сутки. День 2 (11.03): закрытый рейс
   // (машина с заданием). День 3 (12.03): сутки «без водителя» — по
   // формулам «Рабочей среды СТ» это потеря КВЛ (укомплектованность).
   db.prepare(`INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at)
-    VALUES('dTR1', ?, 'repair', '2025-03-10T00:00:00.000Z', '2025-03-11T00:00:00.000Z')`)
+    VALUES('dTR1', ?, 'repair', '2025-03-10T00:00:00.000+03:00', '2025-03-11T00:00:00.000+03:00')`)
     .run(vehicle.id);
   db.prepare(`INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at)
-    VALUES('dTR2', ?, 'no_driver', '2025-03-12T00:00:00.000Z', '2025-03-13T00:00:00.000Z')`)
+    VALUES('dTR2', ?, 'no_driver', '2025-03-12T00:00:00.000+03:00', '2025-03-13T00:00:00.000+03:00')`)
     .run(vehicle.id);
   db.prepare(`INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,status,starts_at,ends_at,
       on_line_at,unloaded_at,arrived_at,distance_km,revenue_vat,cash)
-    VALUES('trTR1', ?, ?, ?, 'unloaded', '2025-03-11T00:00:00.000Z', '2025-03-12T00:00:00.000Z',
-      '2025-03-11T00:00:00.000Z', '2025-03-12T00:00:00.000Z', '2025-03-11T18:00:00.000Z',
+    VALUES('trTR1', ?, ?, ?, 'unloaded', '2025-03-11T00:00:00.000+03:00', '2025-03-12T00:00:00.000+03:00',
+      '2025-03-11T00:00:00.000+03:00', '2025-03-12T00:00:00.000+03:00', '2025-03-11T18:00:00.000Z',
       500, 122000, 1)`).run(vehicle.id, zone.id, zone.id);
   db.prepare(`INSERT INTO trip_stops(id,trip_id,seq,kind,actual_departure)
     VALUES('tsTR1', 'trTR1', 1, 'P', '2025-03-11T06:00:00.000Z')`).run();
@@ -3603,7 +3604,7 @@ test('эксплуатация: динамика КТГ/КВЛ/КИП по дн�
   const sum = arr => arr.reduce((s, v) => s + v, 0);
   assert.ok(Math.abs(sum(W.rev) - sum(D.rev)) < 0.05, 'выручка недель = сумме дней');
   assert.equal(W.labels.length, 1, '10–14.03 — одна неделя (пн–вс)');
-  assert.equal(W.kip[0], 2.6, 'неделя: 0,25 машины с заданием от 9,5 укомплектованных');
+  assert.equal(W.kip[0], 2.63, 'неделя: 0,25 машины с заданием от 9,5 укомплектованных');
   // PDF-версия отчёта: валидная структура, кириллический шрифт встроен.
   const { renderOpsReportPdf } = await import('../src/ops-report-pdf.mjs');
   const pdf = renderOpsReportPdf(data);

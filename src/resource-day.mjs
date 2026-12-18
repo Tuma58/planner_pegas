@@ -184,9 +184,9 @@ export function opsPeriodData(db, from, to, { withMoney = false, nowMs = Date.no
   const goals = (() => {
     try {
       const safe = fn => { try { return fn(); } catch { return null; } };
-      const snap = safe(() => reportSnapshot(db, `${from}T00:00:00.000Z`, `${to}T00:00:00.000Z`));
+      const snap = safe(() => reportSnapshot(db, fromIso, toIso));
       const u = snap?.utilization || {};
-      const pct = v => v == null ? null : Math.round(v * 1000) / 10;
+      const pct = v => v == null ? null : +(v * 100).toFixed(2);
       const structure = safe(() => structureData(db));
       const toirDept = structure?.depts.find(dept => dept.key === 'toir');
       const repairs = db.prepare(`SELECT arrived_at, released_at FROM repair_orders
