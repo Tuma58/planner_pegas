@@ -10,7 +10,7 @@ import {mileageReport} from './mileage-report.mjs';
 // сводка в Telegram и ленту руководителя.
 
 import { readFileSync } from 'node:fs';
-import { DONE_STATUSES, calcSettings, tripNet } from './money.mjs';
+import { opsRevenueFacts } from './money.mjs';
 import { incidentsSummary } from './incidents.mjs';
 
 // Знак «Пегас-Авто» для шапки страницы: одноцветный SVG (currentColor)
@@ -62,7 +62,8 @@ export function opsReportData(db, from, to, parkFn) {
   // раздувает «без причины». Полностью будущий период не трогаем.
   const cap = new Date(moscowTomorrowMs() + 10800000).toISOString().slice(0, 10);
   if (to > cap && cap > from) to = cap;
-  const park = parkFn(from, to);
+  const facts = opsRevenueFacts(db, from, to);
+  const park = parkFn(from, to, facts);
   const days = dayList(from, to);
   const T = park.total;
   const hourDays = park.hourDays ?? fleetHourDays(db, from, to);
@@ -73,17 +74,12 @@ export function opsReportData(db, from, to, parkFn) {
   // Ряды по дням: выручка без НДС и рейсы — КАНОН денег (money.mjs):
   // только фактически выгруженные (раньше в день попадало забитое
   // невыгруженное — графики расходились с итогом и дашбордом).
-  const calc = calcSettings(db);
   const byDay = new Map();
-  for (const t of db.prepare(`SELECT status, cash, customer_name, revenue_vat,
-      date(unloaded_at,'+3 hours') day FROM trips t WHERE t.status<>'rejected'
-      AND date(t.unloaded_at,'+3 hours') >= ?
-      AND date(t.unloaded_at,'+3 hours') < ?`).all(from, to)) {
-    if (!DONE_STATUSES.has(t.status)) continue;
+  for (const t of facts) {
     const d = t.day;
     const row = byDay.get(d) || { n: 0, net: 0 };
     row.n += 1;
-    row.net += tripNet(t, calc);
+    row.net += t.net;
     byDay.set(d, row);
   }
   const revDays = days.map(d => +((byDay.get(d)?.net || 0) / 1e6).toFixed(2));
@@ -201,7 +197,7 @@ export function opsReportData(db, from, to, parkFn) {
     const d1 = days[idx[0]], d2 = days[idx[idx.length - 1]];
     trendWeek.labels.push(`${d1.slice(8)}–${d2.slice(8)}`);
     trendWeek.tips.push(`${d1.slice(8)}.${d1.slice(5, 7)}–${d2.slice(8)}.${d2.slice(5, 7)}`);
-    trendWeek.rev.push(+idx.reduce((s, i) => s + revDays[i], 0).toFixed(2));
+    trendWeek.rev.push(+(idx.reduce((s, i) => s + (byDay.get(days[i])?.net || 0), 0) / 1e6).toFixed(2));
     const week = cascadePercent(hourTotals(idx.map(i => hourDays[i]).filter(Boolean)).basis);
     for (const key of ['ktg', 'kvl', 'kip']) trendWeek[key].push(week[key]);
   }
@@ -215,18 +211,9 @@ export function opsReportData(db, from, to, parkFn) {
 // Дневные ряды для графиков «⚡ Сводки периода» (03.11): выручка каноном
 // (tripNet по дате выгрузки) и пробег парка из журнала одометров.
 export function dailySeries(db, fromIso, toExclIso) {
-  const calc = calcSettings(db);
-  const days = [];
-  for (let t = Date.parse(`${fromIso}T00:00:00Z`); t < Date.parse(`${toExclIso}T00:00:00Z`); t += 86_400_000) {
-    days.push(new Date(t).toISOString().slice(0, 10));
-  }
+  const days = dayList(fromIso, toExclIso);
   const net = Object.fromEntries(days.map(day => [day, 0]));
-  for (const trip of db.prepare(`SELECT revenue_vat,cash,customer_name,date(unloaded_at,'+3 hours') day
-      FROM trips WHERE status IN ('unloaded','done','paid')
-      AND datetime(unloaded_at)>=datetime(?,'-3 hours') AND datetime(unloaded_at)<datetime(?,'-3 hours')`).all(fromIso,toExclIso)) {
-    const day=trip.day;
-    if (day in net) net[day] += tripNet(trip, calc);
-  }
+  for (const trip of opsRevenueFacts(db, fromIso, toExclIso)) net[trip.day] += trip.net;
   const today=new Date(Date.now()+10800000).toISOString().slice(0,10);
   const end=toExclIso<today?toExclIso:today;
   const kmByDay=Object.fromEntries(fromIso<end?mileageReport(db,fromIso,end).daily.map(d=>[d.day,d.displayKm]):[]);
@@ -263,7 +250,7 @@ export function lateUnloadByDay(db, days) {
 }
 
 export function dailyOpsText(db, parkFn) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Date(Date.now() + 10800000).toISOString().slice(0, 10);
   const y = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
   const monthFrom = `${today.slice(0, 7)}-01`;
   const day = opsReportData(db, y, today, parkFn);
@@ -310,7 +297,7 @@ export function dailyOpsText(db, parkFn) {
 // в «Отчёте дня» нет: месяц к дате, опоздания, машины без заказа сейчас,
 // внештатки. money — строки с деньгами (уровень «все»), plain — без них.
 export function dailyOpsTail(db, parkFn) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = new Date(Date.now() + 10800000).toISOString().slice(0, 10);
   const y = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
   const monthFrom = `${today.slice(0, 7)}-01`;
   const day = opsReportData(db, y, today, parkFn);

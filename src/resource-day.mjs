@@ -10,7 +10,7 @@
 import { attendanceSummary, nextAssignedShare, reportSnapshot } from './planner-service.mjs';
 import { driverTurnover } from './turnover.mjs';
 import { incidentsSummary, lateCount } from './incidents.mjs';
-import { DONE_STATUSES, calcSettings, doneDayOf, tripNet } from './money.mjs';
+import { calcSettings, opsRevenueFacts } from './money.mjs';
 import { evalMetric } from './goals.mjs';
 import { structureData } from './structure.mjs';
 import { directionGoals } from '../public/assets/goals-core.js';
@@ -144,12 +144,8 @@ export function opsPeriodData(db, from, to, { withMoney = false, nowMs = Date.no
   // Деньги: живой норматив периода — нетто выгрузок на рабочий машино-день.
   let money = null;
   if (withMoney && mdWork > 0) {
-    const calc = calcSettings(db);
-    const net = db.prepare(`SELECT t.revenue_vat, t.cash, t.customer_name, t.unloaded_at, t.ends_at, t.status
-        FROM trips t WHERE t.status<>'rejected'`).all()
-      .filter(trip => DONE_STATUSES.has(trip.status) || trip.unloaded_at)
-      .filter(trip => { const day = doneDayOf(trip); return day >= from && day <= to; })
-      .reduce((sum, trip) => sum + tripNet(trip, calc), 0);
+    const end = new Date(Date.parse(to) + DAY_MS).toISOString().slice(0, 10);
+    const net = opsRevenueFacts(db, from, end).reduce((sum, trip) => sum + trip.net, 0);
     const perLineDay = net / mdWork;
     money = { net: Math.round(net), perLineDay: Math.round(perLineDay),
       lost: Math.round(mdLost * perLineDay) };

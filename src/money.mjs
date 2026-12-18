@@ -139,3 +139,16 @@ export function forecastMonth(db, nowMs = Date.now()) {
   return { date: new Date(dayStart).toISOString().slice(0, 10),
     forecast: Math.round(forecast), plannedPast: Math.round(plannedPast), recentDays };
 }
+
+// Для всех денежных итогов берём только факт выгрузки в полуинтервале суток МСК.
+// SQLite нормализует старые метки UTC и ISO со смещением до сравнения.
+export function opsRevenueFacts(db, from, to) {
+  const calc = calcSettings(db);
+  return db.prepare(`SELECT t.customer_name,t.cash,t.revenue_vat,
+      date(t.unloaded_at,'+3 hours') day FROM trips t
+      WHERE t.status IN ('unloaded','done','paid')
+        AND datetime(t.unloaded_at)>=datetime(?,'-3 hours')
+        AND datetime(t.unloaded_at)<datetime(?,'-3 hours')
+      ORDER BY t.unloaded_at`).all(from,to)
+    .map(t => ({day:t.day, name:t.customer_name, net:tripNet(t,calc)}));
+}

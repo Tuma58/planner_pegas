@@ -171,6 +171,39 @@ test('Сводка · проверка прав и выбранных дат в�
     const pdf=await request('/ops-report/pdf'+period,cookie);
     assert.equal(pdf.status,200);
     assert.equal(pdf.data.subarray(0,5).toString(),'%PDF-');
+    const single='?from=2025-12-31&to=2025-12-31';
+    const onePdf=await request('/ops-report/pdf'+single,cookie);
+    assert.equal(onePdf.status,200);
+    assert.match(onePdf.headers['Content-Disposition'],/ops-report_2025-12-31_2025-12-31/);
+    const zone=fixture.prepare('SELECT id FROM zones LIMIT 1').get().id;
+    const insert=fixture.prepare("INSERT INTO trips(id,vehicle_id,customer_name,from_zone_id,to_zone_id,starts_at,ends_at,distance_km,revenue_vat,status,unloaded_at) VALUES(?,?,'ООО Граница',?,?,'2025-12-30T15:00:00Z','2025-12-31T12:00:00Z',100,12200,?,?)");
+    for(const [id,status,time] of [
+      ['before','done','2025-12-30T20:59:59Z'],['start','unloaded','2025-12-30 21:00:00'],
+      ['last','paid','2025-12-31T23:59:59+03:00'],['after','done','2025-12-31T21:00:00Z'],
+      ['missing','done',null],['cancel','rejected','2025-12-31T02:00:00Z']
+    ]) insert.run('msk-'+id,vehicle.id,zone,zone,status,time);
+    const day=await read('/api/ops-report'+single);
+    const reference=await read('/api/reports'+single+'&breakdown=boss');
+    const clients=(await read('/api/reports'+single+'&breakdown=clients')).clients;
+    assert.equal(clients[0].trips,2);
+    assert.equal(clients[0].revenue,reference.rawNetRevenue);
+    assert.equal(Math.round(clients[0].profit),reference.contribution);
+    assert.equal(reference.topClients[0].trips,2);
+    assert.equal(reference.dailyNet['2025-12-31'],reference.rawNetRevenue);
+    assert.equal(reference.topClients[0].net,reference.rawNetRevenue);
+    assert.equal(day.park.total.trips,2);
+    assert.equal(day.park.total.trips,reference.trips);
+    assert.equal(day.park.total.rev,Math.round(reference.rawNetRevenue));
+    assert.deepEqual(day.tripDays,[2]);
+    assert.equal(day.park.clients[0].n,2);
+    assert.equal(day.park.clients[0].rev,day.park.total.rev);
+    const span=await read('/api/ops-report?from=2025-12-29&to=2026-01-05');
+    assert.equal(span.park.total.trips,4);
+    assert.equal(span.park.total.rawNetRevenue,(await read('/api/reports?from=2025-12-29&to=2026-01-05')).rawNetRevenue);
+    assert.equal(span.tripDays.reduce((n,count)=>n+count,0),4);
+    assert.equal(span.park.weeks.length,2);
+    assert.equal(span.park.weeks.reduce((n,w)=>n+w.trips,0),4);
+    assert.equal(span.park.weeks.reduce((n,w)=>n+w.rawNetRevenue,0),span.park.total.rawNetRevenue);
     fixture.prepare("UPDATE users SET role='logist',roles=json_array('logist') WHERE username=?").run(process.env.ADMIN_USERNAME);
     assert.equal((await request(coverage,cookie)).status,403);
     fixture.close();

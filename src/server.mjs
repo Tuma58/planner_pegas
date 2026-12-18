@@ -69,7 +69,7 @@ import { ROLE_LABELS, logisticsFleetViewer, canCreateDisposition, effectivePermi
 import { collectDockPauses, dockGapDays, ringLoadData } from './rings.mjs';
 import { QUESTION_TOPICS, applyWorkPhone, checkQuestionSla, driverServiceStatus, identifyCaller,
   listDriverQuestions, phoneDigits, phonePretty, questionStats, workPhoneRequired } from './telephony.mjs';
-import { DONE_STATUSES, calcSettings, forecastMonth, tripNet as tripNetCanon, vat7Customers } from './money.mjs';
+import { opsRevenueFacts, calcSettings, forecastMonth, tripNet as tripNetCanon, vat7Customers } from './money.mjs';
 import { createIssue, defaultBase, effReport, getIssue, listIssues, updateIssuePlan } from './efficiency.mjs';
 import { clientFleetData } from './client-fleet.mjs';
 import { crewNorms, effectiveArrival, effectiveFinish, intervalOverlapH, markOverlapCuts, tripFundBreakdown } from './crew-fund.mjs';
@@ -8316,16 +8316,12 @@ function defaultThemeFor(userId) {
 
 // Канон эксплуатации за период — вынесен из /api/park-report, чтобы теми же
 // цифрами жили отчёт руководителя /ops-report и ежедневная сводка в ТГ.
-function parkReportData(from, to) {
+function parkReportData(from, to, facts = opsRevenueFacts(db, from, to)) {
   const hourDays = fleetHourDays(db, from, to);
   const fleet = db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='work'`).get().c;
   // Живые нормативы работы экипажа (crew-fund.mjs): Vтех по CAN и
   // закладка ворот из транзита — общая точка с профилем водителей.
   const { vtech, gateNormH } = crewNorms(db);
-  // КАНОН денег (money.mjs, сведение 08.10): ставки из настроек, «ИП»
-  // по слову целиком — раньше тут были зашитые 1.22/1.07 и LIKE '%ИП%',
-  // ловивший «ИП» внутри фамилий; отчёты расходились с дашбордом.
-  const moneyCalc = calcSettings(db);
   const clampH = (a, b, lo, hi) => Math.max(0,
     (Math.min(Date.parse(b), Date.parse(hi)) - Math.max(Date.parse(a), Date.parse(lo))) / 3.6e6);
   const period = (a, b) => {
@@ -8347,7 +8343,7 @@ function parkReportData(from, to) {
         AND t.starts_at < ? AND COALESCE(t.unloaded_at, t.ends_at) > ?`).all(b, a)
       .map(t => {
         const effArrived = effectiveArrival(t.dep, t.arrived_at, t.arr_d);
-        return { ...t, net: tripNetCanon(t, moneyCalc), eff_arrived: effArrived,
+        return { ...t, eff_arrived: effArrived,
           eff_fin: effectiveFinish(effArrived || t.dep, t.unloaded_at, t.dep_d) };
       });
     // Часы линии/груза — ОБЪЕДИНЕНИЕ интервалов по машине, не сумма по
@@ -8384,6 +8380,9 @@ function parkReportData(from, to) {
       return total / 3.6e6;
     };
     let cust = 0, rev = 0, n = 0;
+    for (const fact of facts) {
+      if (fact.day >= a && fact.day < b) { rev += fact.net; n++; }
+    }
     // Водопад фонда экипажа (crew-fund.mjs, решение руководителя 09.10):
     // работа = дорога (км/Vтех) + норматив ворот на КАЖДУЮ операцию,
     // включая первую погрузку и финальную выгрузку; факт сверх закладок —
@@ -8411,12 +8410,6 @@ function parkReportData(from, to) {
       const effFin = trip.eff_fin || fin;
       if (trip.dep) push(prodIv, trip.vehicle_id, clampMs(trip.dep, trip.eff_arrived || effFin));
       if (trip.eff_arrived && trip.unloaded_at) cust += clampH(trip.eff_arrived, effFin, a, b);
-      // Выгрузка — как на дашборде: статус после выгрузки, дата = факт
-      // с фолбэком на расчётную (закрытые без отметки не выпадают).
-      if (DONE_STATUSES.has(trip.status)) {
-        const doneAt = String(trip.unloaded_at || trip.ends_at);
-        if (doneAt >= a && doneAt < b) { rev += trip.net; n += 1; }
-      }
     }
     for (const move of db.prepare(`SELECT vehicle_id, COALESCE(departed_at, starts_at) s,
         COALESCE(arrived_at, ends_at) e FROM vehicle_dispositions
@@ -8448,7 +8441,7 @@ function parkReportData(from, to) {
       - fund.loadOver - fund.unloadOver - transferNetH);
     const ceiling = Number(settingsObject(db).calculation?.kipCeilingPct ?? 67) / 100;
     return { from: a, to: b, days, fleet, adi, hours, basis,
-      rev: Math.round(rev), trips: n,
+      rev: Math.round(rev), rawNetRevenue: rev, trips: n,
       lineH: Math.round(basis.work), prodH: Math.round(prod), custH: Math.round(cust),
       remH: Math.round(hours.repair), noDrvH: Math.round(hours.noDriver + hours.shift),
       workH: Math.round(workH), restH: Math.round(fund.restRoad),
@@ -8479,18 +8472,12 @@ function parkReportData(from, to) {
     if (wb <= from) continue;
     weeks.push(period(wa < from ? from : wa, wb > to ? to : wb));
   }
-  // Клиенты — тем же каноном денег (ставки из настроек, «ИП» словом,
-  // дата выгрузки с фолбэком): хвост вчерашней канонизации — здесь
-  // оставался netExpr и ронял отчёт «Эксплуатация» (баг 09.10).
   const clientAgg = new Map();
-  for (const t of db.prepare(`SELECT t.customer_name, t.cash, t.revenue_vat FROM trips t
-      WHERE t.status IN ('unloaded','done','paid')
-        AND COALESCE(t.unloaded_at, t.ends_at) >= ? AND COALESCE(t.unloaded_at, t.ends_at) < ?`)
-    .all(from, to)) {
-    const row = clientAgg.get(t.customer_name) || { name: t.customer_name, n: 0, rev: 0 };
+  for (const {name,net} of facts) {
+    const row = clientAgg.get(name) || { name, n: 0, rev: 0 };
     row.n += 1;
-    row.rev += tripNetCanon(t, moneyCalc);
-    clientAgg.set(t.customer_name, row);
+    row.rev += net;
+    clientAgg.set(name, row);
   }
   const clients = [...clientAgg.values()]
     .map(row => ({ ...row, rev: Math.round(row.rev) }))
@@ -16342,7 +16329,30 @@ async function api(request, response, url) {
     const defaultTo = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + 1, 1)).toISOString();
     const toParam = url.searchParams.get('to');
     const toValue = toParam ? addDayIso(String(toParam).slice(0, 10)) : defaultTo;
-    const snap = reportSnapshot(db, from, toValue.slice(0,10));
+    const breakdown = url.searchParams.get('breakdown');
+    const dailyNet = {}, clients = new Map();
+    const snap = reportSnapshot(db, from, toValue.slice(0,10), ['clients','boss'].includes(breakdown) ? {
+      trip(t, net, margin) {
+        const day = t.unload_day_msk;
+        dailyNet[day] = (dailyNet[day] || 0) + net;
+        const row = clients.get(t.customer_name) || {name:t.customer_name, trips:0, net:0, profit:0};
+        row.trips++;
+        row.net += net;
+        row.profit += margin;
+        clients.set(row.name, row);
+      },
+      vehicle() {}
+    } : null);
+    if (breakdown === 'clients') {
+      snap.clients = [...clients.values()].map(({name, trips, net, profit}) => ({
+        customer:name, trips, revenue:net, profit, margin:net ? profit / net : 0
+      })).sort((a,b) => b.revenue - a.revenue);
+    }
+    if (breakdown === 'boss') {
+      snap.dailyNet = dailyNet;
+      snap.clientCount = clients.size;
+      snap.topClients = [...clients.values()].sort((a,b) => b.net - a.net).slice(0,10);
+    }
     snap.movement = movementSummary(from,toValue.slice(0,10));
     if (snap.days === 1) {
       const monthStart = from.slice(0, 7) + '-01';
@@ -18085,12 +18095,12 @@ export const server = http.createServer(async (request, response) => {
     else if (url.pathname === '/ops-report') {
       const user = currentUser(request);
       if (!user) { response.writeHead(302, { Location: '/' }); return response.end(); }
-      const today = new Date().toISOString().slice(0, 10);
+      const today = new Date(Date.now() + 10800000).toISOString().slice(0, 10);
       const monthFrom = `${today.slice(0, 7)}-01`;
       let from = String(url.searchParams.get('from') || (monthFrom < today ? monthFrom : today)).slice(0, 10);
       let to = String(url.searchParams.get('to') || today).slice(0, 10);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
-        from = monthFrom < today ? monthFrom : new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+        from = monthFrom;
         to = today;
       }
       const theme = ['light', 'dark'].includes(url.searchParams.get('theme'))
@@ -18149,12 +18159,12 @@ export const server = http.createServer(async (request, response) => {
     else if (url.pathname === '/ops-report/pdf') {
       const user = currentUser(request);
       if (!user) { response.writeHead(302, { Location: '/' }); return response.end(); }
-      const today = new Date().toISOString().slice(0, 10);
+      const today = new Date(Date.now() + 10800000).toISOString().slice(0, 10);
       const monthFrom = `${today.slice(0, 7)}-01`;
       let from = String(url.searchParams.get('from') || (monthFrom < today ? monthFrom : today)).slice(0, 10);
       let to = String(url.searchParams.get('to') || today).slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || to <= from) {
-        from = monthFrom < today ? monthFrom : new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
+        from = monthFrom;
         to = today;
       }
       const opsPdf = opsReportData(db, from, addDayIso(to), parkReportData);
