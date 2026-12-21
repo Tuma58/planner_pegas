@@ -145,7 +145,7 @@ test('Сводка · проверка прав и выбранных дат в�
     const book=await Zip.loadAsync(xlsx.data);
     assert.ok(book.file('xl/styles.xml'));
     assert.match(await book.file('xl/worksheets/sheet1.xml').async('string'),/autoFilter/);
-    assert.equal(f.version,3);
+    assert.equal(f.version,4);
     assert.equal((await request('/api/revenue-forecast.xlsx')).status,401);
     const resource=await read(coverage);
     assert.deepEqual(resource,await read(coverage));
@@ -232,6 +232,7 @@ test('Сводка · проверка прав и выбранных дат в�
     const exported=await Zip.loadAsync((await request('/api/revenue-forecast.xlsx',cookie)).data);
     const xml=await exported.file('xl/worksheets/sheet1.xml').async('string');
     assert.match(xml,/Example &amp; Co/);
+    for(const field of ['Категория','Отдел','Действие','Блокировка, ₽']) assert.ok(xml.includes(field));
     assert.ok(xml.includes('<v>'+updated.fact+'</v>'));
     fixture.prepare("UPDATE users SET role='logist',roles=json_array('logist') WHERE username=?").run(process.env.ADMIN_USERNAME);
     assert.equal((await request(coverage,cookie)).status,403);
@@ -318,11 +319,75 @@ test('Прогноз · задержки по плечу, цепочка и ок
   assert.equal(f.daily.at(-1).short,true);
   const moved=f.rows.find(r=>r.kind==='Перенос');
   assert.equal(moved.eta,'2027-01-01');
-  assert.equal(moved.shiftMinutes,60);
+  assert.equal(moved.shiftMinutes,90,'резерв транзита из калькуляции');
   assert.match(forecastBody(f),/18:00/);
   assert.deepEqual(run(),f);
   db.prepare("UPDATE trips SET status='unloaded',unloaded_at='2026-12-31 16:00:00' WHERE id='b'").run();
   const actual=forecastMonth(db,Date.parse('2026-12-31T17:00:00Z'),true);
   assert.equal(actual.fact,60000);
   assert.equal(actual.rows.filter(r=>r.kind==='Факт').length,6);
+});
+
+
+test('График · смена, ремонт на подаче, прогноз, история парка и явное отсутствие водителя',async t=>{
+  const {forecastMonth}=await import('../src/money.mjs');
+  const db=openDatabase(':memory:',{username:'tester',password:'Test-password-2026!',fullName:'Тест'});
+  t.after(()=>db.close());
+  const v=db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
+  const z=db.prepare('SELECT id FROM zones LIMIT 1').get().id;
+  db.prepare("UPDATE vehicles SET status='work',in_since=NULL,out_since=NULL WHERE id=?").run(v);
+  db.prepare(`INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,status,revenue_vat,distance_km,empty_km)
+    VALUES('trip',?,?,?,'2026-12-22 12:00:00','2026-12-23 13:00:00','plan',12200,100,100)`).run(v,z,z);
+  const run=()=>forecastMonth(db,now,true);
+  db.prepare(`INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at)
+    VALUES('slot',?,'shift','2026-12-22 10:00:00','2026-12-22 11:00:00')`).run(v);
+  const shift=run();
+  assert.equal(shift.expected,9000);
+  assert.equal(shift.rows[0].conflictType,'План');
+  assert.match(shift.rows[0].conflict,/Смена на порожнем подходе/);
+  db.prepare("UPDATE vehicle_dispositions SET kind='repair'").run();
+  assert.equal(run().expected,0);
+  assert.equal(run().blockedExpected,9000);
+  db.prepare("INSERT OR REPLACE INTO app_meta(key,value) VALUES('speed_norms',?)").run(JSON.stringify({live:{vroad:120}}));
+  assert.equal(run().conflicts,0);
+  db.prepare("INSERT INTO driver_assignments(id,vehicle_id,driver_id,starts_at,ends_at) VALUES('gap',?,NULL,'2026-12-23','2026-12-24')").run(v);
+  assert.equal(run().expected,0);
+  db.prepare("DELETE FROM driver_assignments WHERE id='gap'").run();
+  db.prepare("UPDATE vehicle_dispositions SET starts_at='2026-12-23 14:00:00',ends_at='2026-12-24 01:00:00'").run();
+  db.prepare("INSERT INTO trip_stops(id,trip_id,seq,kind,driver_eta) VALUES('d','trip',2,'D','2026-12-23 16:00:00')").run();
+  const predicted=run();
+  assert.equal(predicted.expected,9000);
+  assert.equal(predicted.conflictGroups['Прогноз'].count,1);
+  assert.equal(predicted.blockedExpected,0);
+  assert.equal(predicted.rows[0].team,'Эксплуатация');
+});
+
+test('График · отметка GPS следующей погрузки останавливает перенос, не создавая выручку',async t=>{
+  const {forecastMonth}=await import('../src/money.mjs');
+  const db=openDatabase(':memory:',{username:'tester',password:'Test-password-2026!',fullName:'Тест'});
+  t.after(()=>db.close());
+  const v=db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
+  const z=db.prepare('SELECT id FROM zones LIMIT 1').get().id;
+  db.prepare("UPDATE vehicles SET status='work',in_since=NULL,out_since=NULL WHERE id=?").run(v);
+  const trip=db.prepare(`INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,status,revenue_vat,distance_km)
+    VALUES(?,?,?,?,?,?,'run',12200,100)`);
+  trip.run('old',v,z,z,'2026-12-13','2026-12-15');
+  trip.run('next',v,z,z,'2026-12-16 12:00:00','2026-12-18');
+  const run=()=>forecastMonth(db,now,true);
+  assert.equal(run().rows[1].shiftMinutes,540);
+  db.prepare("INSERT INTO trip_stops(id,trip_id,kind,seq,actual_arrival,auto_source) VALUES('p','next','P',1,'2026-12-16 13:00:00','gps')").run();
+  const f=run();
+  assert.equal(f.rows[1].conflictType,'Оформление');
+  assert.equal(f.rows[1].shiftMinutes,0);
+  assert.equal(f.fact,0);
+  assert.equal(f.expected,9500);
+  assert.equal(f.overdue,10000);
+  assert.equal(f.conflictExpected,9500);
+  db.prepare("UPDATE trips SET status='unloaded',unloaded_at='2026-12-16 12:30:00' WHERE id='old'").run();
+  assert.equal(run().conflicts,0);
+  db.prepare("UPDATE trips SET unloaded_at='2026-12-16 13:30:00' WHERE id='old'").run();
+  assert.equal(run().rows[1].conflictType,'Подтверждено');
+  db.prepare("DELETE FROM trip_stops WHERE id='p'").run();
+  assert.equal(run().rows[1].shiftMinutes,0);
+  assert.equal(run().fact,10000);
 });

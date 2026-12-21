@@ -16129,18 +16129,18 @@ async function api(request, response, url) {
     const summary=[
       ['Прогноз без НДС',f.month,money(f.forecast),'План',f.monthPlan,'По темпу',f.pace==null?'':money(f.pace)],
       ['Факт',money(f.fact),'Ожидаем по заказам',money(f.expected),'Доп. загрузка',money(f.additional)],
-      ['Красный · конфликт или перенос','Жёлтый · риск','Синий · в работе','Зелёный · факт'],
+      ['Красный · блокировка или перенос','Жёлтый · проверить','Синий · в работе','Зелёный · факт'],
       ['Дата МСК','Факт','В работе','Ожидаем','Ориентир','Мощность, ₽','Доп. загрузка','Приёмка (модель)'],
       ...f.daily.map(d=>[d.date,...[d.done,d.work,d.expected,d.baseline,d.capacity,d.extra].map(money),d.short?'до 18:00':'до 24:00']),
-      ['Клиент','Заказ','ТС','Маршрут','Группа','Состояние','Подача МСК','План МСК','Оценка МСК','Факт МСК','Без НДС','Вес, %','В прогнозе','Риск, ₽','Перенос, %','История, шт.','Конфликт'],
+      ['Клиент','Заказ','ТС','Маршрут','Группа','Состояние','Подача МСК','План МСК','Оценка МСК','Факт МСК','Без НДС','Вес, %','В прогнозе','Риск, ₽','Перенос, %','История, шт.','Конфликт','Категория','Отдел','Действие','Выезд МСК','Блокировка, ₽'],
     ];
     const data=f.rows.map(r=>[r.customer,r.order,r.plate,r.route,r.kind,r.reason,msk(r.start),msk(r.plan),
       msk(r.etaAt||r.actual),msk(r.actual),money(r.net),money(r.probability*100),money(r.expected),
-      money(r.kind==='Перенос'?0:r.net-r.expected),r.kind==='Перенос'?100:r.sample>=5?money(r.transferRisk*100):'',r.sample??'',r.conflict]);
+      money(r.kind==='Перенос'?0:r.net-r.expected),r.kind==='Перенос'?100:r.sample>=5?money(r.transferRisk*100):'',r.sample??'',r.conflict,r.conflictType,r.team,r.action,msk(r.approachAt),money(r.blockedExpected||0)]);
     const file=await forecastSheet('Прогноз',[...summary,...data],{
       filterRow:summary.length,
       rowStyles:[1,0,0,1,...f.daily.map(d=>d.short?3:0),1,...f.rows.map(r=>
-        r.conflict||r.kind==='Перенос'?4:r.kind==='Факт'?5:r.transferRisk||r.kind==='Просрочено'||r.plate==='—'?3:2)]
+        r.blockedExpected||r.kind==='Перенос'?4:r.kind==='Факт'?5:r.conflict||r.transferRisk||r.kind==='Просрочено'||r.plate==='—'?3:2)]
     });
     response.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       'Content-Disposition':'attachment; filename="forecast-'+f.date+'.xlsx"'});

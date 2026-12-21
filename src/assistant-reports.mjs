@@ -94,6 +94,6 @@ export async function exportSheet(title,values,{rowStyles,filterRow}={}) {
     return '<row>'+row.map(value=>typeof value==='number' ? `<c${style}><v>${value}</v></c>` :
       `<c${style} t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>';
   }).join('');
-  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}">${view}<cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="18" width="21" customWidth="1"/></cols><sheetData>${rows}</sheetData>${filter}</worksheet>`);
+  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}">${view}<cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="${rowStyles?16:18}" width="21" customWidth="1"/>${rowStyles?'<col min="17" max="17" width="64" customWidth="1"/><col min="18" max="19" width="22" customWidth="1"/><col min="20" max="20" width="70" customWidth="1"/><col min="21" max="22" width="22" customWidth="1"/>':''}</cols><sheetData>${rows}</sheetData>${filter}</worksheet>`);
   return zip.generateAsync({type:'nodebuffer'});
 }
