@@ -1,3 +1,6 @@
+import {sheetTools} from './pl-controls.js';
+import {renderHub} from './resource-hub.js';
+import {mountPl,plCard} from './pl.js';
 // Диспетчерская доска ресурса — гант по аналогии с главным планером:
 // строки ТС с рейсами (тонкие полосы) и интервалами недоступности (цветные бары),
 // плашки-счётчики состояний, справа — панель заданий сотрудника.
@@ -729,11 +732,12 @@ export function vehicleDriversDialog(context, vehicleId) {
     ${past.length ? `<div class="vdrv-past muted">${past.map(item =>
     `${isoShort(item.starts_at)} → ${isoShort(isoAddDays(item.ends_at, -1))} · ${escapeHtml(item.driver_name)}`)
     .join(' · ')}</div>` : ''}
-    <div class="vdrv-list">${rows}</div>
+    <div id="plVehicle"></div><div class="vdrv-list">${rows}</div>
     ${canWrite ? `<div class="modal-actions" style="justify-content:space-between">
       <button type="button" class="button ghost small" data-vdrv-add>+ период</button>
       <button type="button" class="button ghost" data-close>Закрыть</button>
     </div>` : ''}`);
+  plCard(document.querySelector('#plVehicle'),'vehicleId',vehicleId);
   const reopen = () => vehicleDriversDialog(context, vehicleId);
   document.querySelectorAll('[data-vdrv-del]').forEach(button =>
     button.addEventListener('click', async () => {
@@ -833,9 +837,10 @@ export async function timesheetDialog(context) {
   const render = async () => {
     let payload;
     try {
-      payload = await api(`/api/attendance/timesheet?from=${fromIso}&to=${toIso}`);
+      payload = await api(`/api/attendance/timesheet?sources=1&from=${fromIso}&to=${toIso}`);
     } catch (error) { toast(error.message, 'error'); return; }
     const { days, rows, codes } = payload;
+    const tools=sheetTools(payload);
     const CODE_CLS = { 'Я': 'ts-ok', 'РВ': 'ts-over', 'В': 'ts-off', 'ОТ': 'ts-off',
       'Б': 'ts-bad', 'ПР': 'ts-bad', 'С': 'ts-ok', 'П': '', '·': 'ts-none' };
     const head = days.map(day => `<th>${day.slice(8)}.${day.slice(5, 7)}</th>`).join('');
@@ -844,7 +849,7 @@ export async function timesheetDialog(context) {
         <small class="muted" style="display:block">${escapeHtml(row.plate || '')}</small></th>
       ${days.map(day => {
         const code = row.days[day] || '·';
-        return `<td class="${CODE_CLS[code] || ''}" title="${escapeHtml(codes[code] || '')}">${code}</td>`;
+        return tools.cell(row,day,CODE_CLS[code]||'',code,codes[code]||code);
       }).join('')}
       <td class="num"><b>${row.totals['Я'] || 0}</b></td>
       <td class="num">${row.totals['РВ'] || 0}</td>
@@ -868,6 +873,8 @@ export async function timesheetDialog(context) {
         <span class="hint">${Object.entries(codes).map(([code, label]) => `<b>${code}</b> ${label}`).join(' · ')}</span>
         <div class="sec-actions">${rangePickerHtml('tsFrom', 'tsTo', fromIso, toIso, 'период')}</div>
       </div>
+      <p class="hint no-print">Нажмите день, чтобы открыть источник и ПЛ. ПЛ — путевой лист · Гр — график · Руч — вручную · Авт — карточка или интервал · ! — требуется проверка</p>
+      <section id="plDayDetail" class="no-print" hidden></section>
       <div class="sched-wrap" style="max-height:52vh"><table class="sched-table ts-table">
         <thead><tr><th class="sched-name">Водитель</th>${head}
           <th class="num">Я</th><th class="num">РВ</th><th class="num">ОТ+Б</th><th class="num">ПР</th></tr></thead>
@@ -877,6 +884,7 @@ export async function timesheetDialog(context) {
         <button type="button" class="button ghost" id="tsPrint">Печать / PDF</button>
         <button type="button" class="button" data-close>Закрыть</button>
       </div></div>`, 'wide printable');
+    tools.wire();
     document.getElementById('tsPrint').onclick = () => window.print();
     wireRangePicker(document, 'tsFrom', 'tsTo', (from, to) => {
       fromIso = from; toIso = to; render();
@@ -919,8 +927,8 @@ export async function attendanceDialog(context) {
           `<option value="${key}" ${item.source === 'manual' && item.reason === key ? 'selected' : ''}>${label}</option>`).join('')}
       </select></td>
     </tr>`).join('');
-    context.showModal(`<h2 style="margin-bottom:6px">Явка водителей
-      <small class="muted" style="font-weight:400;font-size:12px"> · рейсы, отпуска и межвахты проставляются сами — отмечайте только внештатное</small></h2>
+    context.showModal(`<h2 style="margin-bottom:6px">Контроль явки
+      <small class="muted" style="font-weight:400;font-size:12px"> · ПЛ подтверждает явку. Без ПЛ проверьте ремонт, ожидание машины и причины отсутствия.</small></h2>
       <div class="bi-page att-page">
       <div class="bi-kpis">
         <div class="metric pos"><span class="l">Вышли</span><span class="v">${summary.present}<small>вод</small></span></div>
@@ -938,8 +946,7 @@ export async function attendanceDialog(context) {
         <div class="sec-h"><span class="st">Отметки дня</span>
           <span class="hint">неотмеченные — сверху</span>
           <div class="sec-actions">${dayPickerHtml('attDay', day)}
-          ${summary.unmarked > 3 ? `<button class="button small" id="attBulkPresent"
-            title="Отметить всех неотмеченных как «вышел» одним нажатием — исключения (невыходы) отметьте после поштучно">✓ Все неотмеченные вышли (${summary.unmarked})</button>` : ''}</div></div>
+</div></div>
         <div class="sec-b flush"><div class="bi-scroll" style="max-height:50vh"><table class="bi-table att-table">
           <thead><tr><th>Водитель</th><th>Сцепка · примечание</th><th>Автоматика</th><th>Отметка</th></tr></thead>
           <tbody>${rows}</tbody></table></div></div>
@@ -953,18 +960,13 @@ export async function attendanceDialog(context) {
         render();
       } catch (error) { toast(error.message, 'error'); }
     };
-    document.getElementById('attBulkPresent')?.addEventListener('click', async () => {
-      const ids = sorted.filter(item => item.source === null).map(item => item.driver_id);
-      try {
-        const result = await api('/api/attendance/bulk', { method: 'POST',
-          body: JSON.stringify({ day, driverIds: ids }) });
-        toast(`Отмечено «вышел»: ${result.marked} — теперь отметьте только невыходы`);
-        render();
-      } catch (error) { toast(error.message, 'error'); }
-    });
     document.querySelectorAll('[data-att]').forEach(button => button.onclick = () => {
       const driverId = button.dataset.driver;
-      if (button.dataset.att === 'present') return mark({ driverId, status: 'present' });
+      if (button.dataset.att === 'present') {
+        const note=prompt('Причина ручной явки (ремонт, ожидание ТС, другая работа)', '');
+        if(note!==null)return mark({driverId,status:'present',note:note.trim()});
+        return;
+      }
       const reason = document.querySelector(`[data-att-reason="${driverId}"]`).value;
       if (!reason) {
         document.querySelector(`[data-att-reason="${driverId}"]`).disabled = false;
@@ -1053,8 +1055,7 @@ function renderResourceTasks(container, context, refDay, withState) {
   if (attGapDays === null || attGapDays > 1) {
     adminTasks.push(`<div class="list-item" style="padding:6px 9px">
       <span style="flex:1;min-width:0"><strong>📋 Явка не велась ${attGapDays === null ? 'ни разу' : `${attGapDays} дн`}</strong>
-        <small class="muted" style="display:block">Кнопка «✓ Все неотмеченные вышли» закрывает день
-          одним нажатием — руками отмечаются только невыходы.</small></span>
+        <small class="muted" style="display:block">Загрузите ПЛ из 1С и проверьте оставшиеся дни без отметок.</small></span>
       <button class="button small" id="taskAttendance">Отметить</button>
     </div>`);
   }
@@ -1450,7 +1451,7 @@ function renderScheduleNative(container, context) {
   const { state } = context;
   const html = `<div class="resboard schedwrap res-bi-sched">
     <div class="schedhead sec-h">
-      <span class="st">График работы</span>
+      <span class="st">График работы</span><button class="button ghost small" data-home>Обзор</button><span data-pl></span><button class="button small ghost" id="plAtt">Контроль явки</button><button class="button small ghost" id="plSheet">Табель</button>
       <span class="resctl-group">
         <button class="button small" id="resViewSchedule">📋 График</button>
         <button class="button small ghost" id="resViewGantt"
@@ -1471,6 +1472,10 @@ function renderScheduleNative(container, context) {
       state.resourceView = 'gantt';
       (context.rerenderMain || (() => renderResource(container, context)))();
     };
+    container.querySelector('[data-home]').onclick=()=>{state.resourceView='overview';context.rerenderMain()};
+    mountPl(container,context);
+    container.querySelector('#plAtt').onclick=()=>attendanceDialog(context);
+    container.querySelector('#plSheet').onclick=()=>timesheetDialog(context);
     container.querySelector('#schedFleet')?.addEventListener('click',()=>context.openFleet());
     const driversButton = container.querySelector('#schedDrivers');
     if (driversButton) driversButton.onclick = () => context.openDrivers();
@@ -1482,7 +1487,8 @@ function renderScheduleNative(container, context) {
       // Пока грузились, пользователь мог уйти с вида — не вытаскиваем.
       if (!document.body.contains(slot) || state.resourceView !== 'schedule') return;
       container.querySelector('#schedLoad')?.remove();
-      if (keeper.parentElement !== slot) slot.appendChild(keeper);
+      if (keeper.parentElement !== slot)       slot.appendChild(keeper);
+      if(container.plFacts)document.dispatchEvent(new CustomEvent('planner-pl',{detail:container.plFacts}));
       const wasHidden=keeper.hidden;
       keeper.hidden = false;
       if(wasHidden) window.dispatchEvent(new Event('pegas:fleet'));
@@ -1498,14 +1504,18 @@ export async function renderResource(container, context) {
   const { state, readOnly = false } = context;
   const data = state.data;
   // Этап 4 перестройки (04.10): старая сетка «По ТС/По водителям»
-  // выведена; главный вид вкладки — «📋 График», гант — вторым видом.
+  // выведена; вкладка открывается с обзора парка.
   // Код сетки остаётся в файле страховкой до стабилизации.
-  if (!readOnly && !['gantt', 'schedule'].includes(state.resourceView)) {
-    state.resourceView = 'schedule';
+  if (!readOnly && !['overview','bills','gantt','schedule'].includes(state.resourceView)) {
+    state.resourceView = 'overview';
   }
   const view = readOnly ? 'gantt' : state.resourceView;
   if (view === 'schedule') return renderScheduleNative(container, context);
   parkScheduleKeeper();
+  if (view==='overview'||view==='bills') return renderHub(container,context,{
+    shiftStateAt,attendance:()=>attendanceDialog(context),sheet:()=>timesheetDialog(context),
+    inventory:()=>inventoryDialog(context,'resource')
+  });
   // Разметка и метрики главного ганта: та же ширина дня, sticky-шапка и колонка,
   // выходные и маркер «сегодня» — ресурс выглядит и ведёт себя как гант.
   const dayWidth = Number(data.settings.general.plannerCellWidth || 44);
@@ -1694,8 +1704,8 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
         ${readOnly ? '' : `<span class="resctl-group">
           ${context.openStats ? '<button class="button ghost small" id="resourceStats" title="Машино-дни, КТГ и выручка по каждой сцепке за месяц">Аналитика</button>' : ''}
           ${context.openDrivers ? '<button class="button ghost small" id="resourceDrivers" title="Справочник водителей: закрепление, отпуска, кто без машины">Водители</button>' : ''}
-          <button class="button ghost small" id="resourceAttendance"
-            title="Явка водителей на день: невыход — только с причиной из классификатора">Явка</button>
+          <button class="button ghost small" data-home>Обзор</button><span data-pl></span><button class="button ghost small" id="resourceAttendance"
+            title="Явка водителей на день: невыход — только с причиной из классификатора">Контроль явки</button>
           <button class="button ghost small" id="resourceTimesheet"
             title="Табель явки за период: Я/РВ/В/ОТ/Б/ПР по каждому водителю, печать">📋 Табель</button>
           <button class="button ghost small" id="resourceDemurrage"
@@ -1780,6 +1790,9 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
   if (readOnly) return;
   if (context.openStats) container.querySelector('#resourceStats').onclick = () => context.openStats();
   if (context.openDrivers) container.querySelector('#resourceDrivers').onclick = () => context.openDrivers();
+  const home=container.querySelector('[data-home]');
+  if(home)home.onclick=()=>{state.resourceView='overview';context.rerenderMain()};
+  if (!readOnly) mountPl(container,context,false,{monthIso,dayWidth});
   container.querySelector('#resourceAttendance').onclick = () => attendanceDialog(context);
   container.querySelector('#resourceTimesheet').onclick = () => timesheetDialog(context);
   container.querySelector('#resourceDemurrage').onclick = () => demurrageDialog(context);
@@ -1927,7 +1940,7 @@ async function trailerMoveDialog(context) {
     ...pool.detached.map(item => ({ value: item.tp, label: `${item.tp} · без тягача` }))
   ];
   context.showModal(`<form id="trailerMoveForm">
-    <h2>🔗 Перецепка прицепа</h2>
+    <h2>🔗 Перецепка прицепа</h2><div id="plTrailer"></div>
     <p class="muted">Прицеп числится ровно за одной сцепкой. Перестановка снимает его со
       старого тягача и вешает на новый; журнал сохраняет историю.</p>
     <label class="field">Прицеп
@@ -1953,6 +1966,8 @@ async function trailerMoveDialog(context) {
       <button type="button" class="button ghost" data-close>Отмена</button>
       <button class="button">🔗 Перецепить</button>
     </div></form>`);
+  document.querySelector('#trailerMoveForm [name=trailerPlate]').addEventListener('change',event=>
+    plCard(document.querySelector('#plTrailer'),'trailer',event.target.value));
   document.getElementById('trailerMoveForm').onsubmit = async event => {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.currentTarget));

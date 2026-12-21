@@ -1,3 +1,4 @@
+import {plSchema} from './pl.mjs';
 import { migrateFleet } from './fleet.mjs';
 import { migratePilotDays } from './pilot-days.mjs';
 import fs from 'node:fs';
@@ -474,6 +475,7 @@ export function openDatabase(databasePath, admin, options = {}) {
   const db = new DatabaseSync(databasePath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  db.exec(plSchema);
   migrateColumns(db);
   seed(db, admin, options);
   // После сида: миграция читает settings.calculation (на свежей базе

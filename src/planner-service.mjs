@@ -1,3 +1,4 @@
+import {plDay,plAttendance} from './pl.mjs';
 import { fleetTimeline, trailerAt } from './fleet.mjs';
 import { checkTruck, plateKey } from './fleet-registration.mjs';
 import {vehicleHours,ratios,hourTotals,emptyHours} from './report-hours.mjs';
@@ -805,17 +806,19 @@ export function driverScheduleData(db, fromIso, toIso) {
 }
 
 // Сводка явки за день + укомплектованность (норматив 1,45 водителя на ТС).
-// Эффективная явка дня: ручная отметка приоритетна, остальное система
+// Для сопоставленных ПЛ сначала применяются правила plAttendance.
+// В остальных случаях ручная отметка приоритетна, остальное система
 // выводит сама — цель: начальник автоколонны отмечает только внештатное.
 // Авто-правила: машина водителя в рейсе в этот день → «вышел» (если по
 // графику у него отдых — это работа в выходной, overwork/↑ФОТ);
 // отпуск/больничный по карточке → невыход с той причиной; межвахта по
 // вахте или интервал «без водителя» на его машине → «выходной по графику».
 // Периодная подмена уводит машину у постоянного на эти дни.
-export function attendanceEffective(db, day) {
+export function attendanceEffective(db, day, explain=false) {
   const dayStartIso = `${day}T00:00:00.000Z`;
   const dayEndIso = `${day}T23:59:59.999Z`;
   const midIso = `${day}T12:00:00.000Z`;
+  const bills = plDay(db,day);
   const manual = new Map(db.prepare(`SELECT * FROM driver_attendance WHERE day=?`).all(day)
     .map(row => [row.driver_id, row]));
   const drivers = db.prepare(`SELECT d.*, v.plate vehicle_plate FROM drivers d
@@ -836,6 +839,20 @@ export function attendanceEffective(db, day) {
     const base = { driver_id: driver.id, full_name: driver.full_name,
       vehicle_plate: driver.vehicle_plate || '', note: manual.get(driver.id)?.note || '' };
     const hand = manual.get(driver.id);
+    const matches = bills.get(driver.id);
+    if (matches) {
+      const decision = plAttendance(db,driver,day,hand,matches);
+      if (!decision.review) {
+        const shiftRest = !decision.planned && !shiftIsWorkday(driver.shift_on,driver.shift_off,driver.shift_anchor,day);
+        return {...base,status:'present',reason:'',source:'auto',
+          vehicle_plate:[...new Set(matches.map(d=>d.truck))].join(', '),
+          auto:'ПЛ № '+matches.map(d=>d.number).join(', ')+(decision.sick?' · сдача в первый день больничного':''),
+          overwork:Boolean(decision.rest || shiftRest)};
+      }
+      if (decision.sick && hand?.status!=='present') {
+        return {...base,status:'absent',reason:'sick',source:hand?.reason==='sick'?'manual':'auto',auto:decision.review};
+      }
+    }
     if (hand) return { ...base, status: hand.status, reason: hand.reason, source: 'manual' };
     // Машина водителя на этот день: периодная подмена приоритетнее.
     const vehicleId = plannedByDriver.get(driver.id) ||
@@ -884,7 +901,9 @@ export function attendanceEffective(db, day) {
       }
       // Незнакомый код — вниз по прежнему каскаду.
     }
-    const inTrip = vehicleId && tripOn.get(vehicleId, dayEndIso, dayStartIso);
+    const trip = (!bills.size || explain) && vehicleId && tripOn.get(vehicleId, dayEndIso, dayStartIso);
+    if (explain && bills.size && !matches && trip) base.checkTrip=true;
+    const inTrip = !bills.size && trip;
     if (inTrip) {
       return { ...base, status: 'present', reason: '', source: 'auto',
         auto: 'в рейсе', overwork: Boolean(restByShift || absentCard) };
@@ -904,7 +923,7 @@ export function attendanceEffective(db, day) {
     }
     if (restByShift) return { ...base, status: 'absent', reason: 'dayoff',
       source: 'auto', auto: 'межвахта по графику' };
-    if (vehicleId && noDriverOn.get(vehicleId, dayEndIso, dayStartIso)) {
+    if (!bills.size && vehicleId && noDriverOn.get(vehicleId, dayEndIso, dayStartIso)) {
       return { ...base, status: 'absent', reason: 'dayoff', source: 'auto',
         auto: 'выходной (интервал)' };
     }
@@ -928,7 +947,7 @@ const timesheetCode = item => {
   }
   return '·';
 };
-export function attendanceTimesheet(db, fromDay, toDay) {
+export function attendanceTimesheet(db, fromDay, toDay, withSources=false) {
   const days = [];
   for (let ms = Date.parse(`${fromDay}T00:00:00Z`);
        ms < Date.parse(`${toDay}T00:00:00Z`); ms += 86_400_000) {
@@ -937,7 +956,7 @@ export function attendanceTimesheet(db, fromDay, toDay) {
   }
   const rows = new Map();
   for (const day of days) {
-    for (const item of attendanceEffective(db, day)) {
+    for (const item of attendanceEffective(db, day, withSources)) {
       if (!rows.has(item.driver_id)) {
         rows.set(item.driver_id, { driverId: item.driver_id, name: item.full_name,
           plate: item.vehicle_plate, days: {}, totals: {} });
@@ -945,6 +964,11 @@ export function attendanceTimesheet(db, fromDay, toDay) {
       const row = rows.get(item.driver_id);
       const code = timesheetCode(item);
       row.days[day] = code;
+      if(withSources){
+        if(item.checkTrip)(row.checkDays??=[]).push(day);
+        row.sources??={};
+        row.sources[day]=item.source==='manual'?'Вручную':item.auto?.startsWith('ПЛ №')?'ПЛ':item.auto||'Нет отметки';
+      }
       row.totals[code] = (row.totals[code] || 0) + 1;
     }
   }
@@ -1073,16 +1097,28 @@ export function fleetHourDays(db, fromDay, toExclusive) {
   return days;
 }
 
+export function resourceSnapshot(db, now = Date.now()) {
+  const at = new Date(now).toISOString();
+  const {byVehicleTrips, byVehicleDispositions} = fleetEvents(db, at, new Date(now + 1000).toISOString());
+  const fleet = db.prepare("SELECT id,plate,status,trailer_plate,in_since FROM vehicles ORDER BY plate").all();
+  for (const v of fleet) {
+    v.events = (byVehicleDispositions.get(v.id) || []).filter(d => Date.parse(d.starts_at) <= now);
+    v.kind = vehicleHours(byVehicleTrips.get(v.id) || [], v.events, now-1, now, now).intervals[0].kind;
+  }
+  return {at, fleet};
+}
+
 export function resourceCoverage(db, from, toExclusive) {
   const days = fleetHourDays(db, from, toExclusive);
-  const {tech, kvl} = hourTotals(days).basis;
+  const basis = hourTotals(days).basis;
+  const {tech, kvl} = basis;
   let present = 0;
   for (let i = 0; i < days.length; i++) {
     const date = new Date(Date.parse(from) + i * DAY_MS).toISOString().slice(0, 10);
     present += attendanceSummary(db, date).present;
   }
   const techDays = tech / 24;
-  return {present, techDays, kvl, coverage: techDays > 0 ? present / techDays : null, days: days.length};
+  return {...basis, present, techDays, kvl, coverage: techDays > 0 ? present / techDays : null, days: days.length};
 }
 
 export function reportSnapshot(db, fromValue, toValue, detail = null) {

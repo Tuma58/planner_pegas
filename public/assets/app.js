@@ -1,3 +1,4 @@
+import {plCard} from './pl.js';
 import { editFleetVehicle } from './fleet-editor.js';
 import { api, attachSearch, escapeHtml, formatDate, formatDateTime, formValues, logout, money, routeLabel, setTimeZone, setupTheme, timeZone, toLocalInput, toast, transitHours, wireSelectSearch, tripBusyUntilMs, tripBusyFromMs, captureViewScroll, restoreViewScroll, windowWarningModal, setMoneyHidden } from './api.js';
 import { renderGeoMap } from './map.js';
@@ -1316,7 +1317,7 @@ function renderMain() {
   const isResource = state.view === 'resource';
   // Нативный график (сессия 4): перед перерисовкой любого другого вида
   // живой узел графика паркуется в body, иначе innerHTML его снесёт.
-  if (!(isResource && (state.resourceView || 'schedule') === 'schedule')) parkScheduleKeeper();
+  if (!(isResource && (state.resourceView || 'overview') === 'schedule')) parkScheduleKeeper();
   // Мессенджер — живой узел чата: перед рендером другого вида узел
   // возвращается в body, иначе innerHTML его уничтожит (как у графика).
   if (state.view !== 'messenger') unmountChatPage();
@@ -1326,7 +1327,7 @@ function renderMain() {
   // Главный вид Ресурса — встроенный «📋 График» (04.10): навигация
   // месяца, фильтры и правая панель относятся к гантам — при Графике
   // они прячутся, страница графика несёт свои контролы сама.
-  if (isResource && !state.resourceView) state.resourceView = 'schedule';
+  if (isResource && !state.resourceView) state.resourceView = 'overview';
   // Отпечаток дифф-рендера живёт на #timeline: при смене вкладки его
   // надо сбросить, иначе возврат на вкладку с неизменными данными
   // оставил бы на экране разметку предыдущей (гант пишет напрямую).
@@ -2175,7 +2176,7 @@ async function driverCardDialog(driver, after) {
       · ${actionLabel[item.action] || item.action} ${escapeHtml(extra)}
       ${item.by_name ? `<small class="muted"> · ${escapeHtml(item.by_name)}</small>` : ''}</div>`;
   }).join('') || '<p class="muted">Событий в журнале нет.</p>';
-  showModal(`<h2>👤 ${escapeHtml(d.full_name)} <span class="badge ${statusTone}">${statusLabel}</span></h2>
+  showModal(`<h2>👤 ${escapeHtml(d.full_name)} <span class="badge ${statusTone}">${statusLabel}</span></h2><div id="plDriver"></div>
     <p class="muted">${escapeHtml(d.phone || 'телефон не указан')}${d.note ? ` · ${escapeHtml(d.note)}` : ''}
       · принят ${formatDate(d.created_at)}</p>
     <div class="vinfo-state">
@@ -2215,6 +2216,7 @@ async function driverCardDialog(driver, after) {
         ? '<button type="button" class="button ghost small danger" id="dcFire" title="Мягкое увольнение: сцепка открепится, история сохранится; вернуть можно через «Водители → Уволенные»">✕ Уволить</button>' : ''}
       <button type="button" class="button ghost" data-close>Закрыть</button>
     </div>`, 'wide');
+  plCard(byId('plDriver'),'driverId',driver.id);
   const dcFire = byId('dcFire');
   if (dcFire) dcFire.onclick = () => fireReasonDialog({ showModal, closeModal }, d.full_name,
     'Сцепка будет откреплена, история сохранится; вернуть можно через «Водители → Уволенные».',

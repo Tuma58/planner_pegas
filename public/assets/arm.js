@@ -1,3 +1,4 @@
+import {mountPl} from './pl.js';
 // «🧭 Моё рабочее место» (АРМ, проект «Слияние», план docs/merger/08-arm.md).
 // Каркас один для всех: шапка + четыре зоны в одном порядке — Анализ,
 // План, Выполнение, Задачи. Наполнение приходит с сервера по реестру
@@ -182,9 +183,12 @@ export async function renderArm(container, context) {
         .catch(() => null);
     }
   } catch (error) {
+    if(state.view!=='arm')return;
     container.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
     return;
   }
+  // Запоздалый ответ АРМ не должен подменять уже открытый обзор парка.
+  if(state.view!=='arm')return;
   const p = data.person;
   const rerender = () => renderArm(container, context);
   if (!renderInto(container, `<div class="bi-page arm-page">
@@ -199,8 +203,9 @@ export async function renderArm(container, context) {
     </div>
     ${data.tz ? tzPlaque(data.tz) : ''}
     ${data.pendingNote ? `<div class="muted arm-pending">${escapeHtml(data.pendingNote)}</div>` : ''}
-    <div class="arm-grid">${Object.keys(data.zones).map(zone => zoneHtml(zone, data.zoneTitles[zone], data.zones[zone], data, field)).join('')}</div>
+    <div data-pl></div><div class="arm-grid">${Object.keys(data.zones).map(zone => zoneHtml(zone, data.zoneTitles[zone], data.zones[zone], data, field)).join('')}</div>
   </div>`)) return;
+  if (!data.readOnly) mountPl(container,context,true);
   container.querySelector('#armWho')?.addEventListener('change', event => { state.armUser = event.currentTarget.value; rerender(); });
   container.querySelector('#armMonth')?.addEventListener('change', event => { state.fieldMonth = event.currentTarget.value || null; rerender(); });
   container.onclick = event => {
