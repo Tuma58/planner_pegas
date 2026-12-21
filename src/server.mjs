@@ -1,3 +1,4 @@
+import {exportSheet as forecastSheet} from './assistant-reports.mjs';
 import {hourTotals, cascadePercent} from './report-hours.mjs';
 import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
@@ -1773,12 +1774,8 @@ function transferGapsLine() {
 // ── Ежедневный отчёт по автопарку: каждое утро после 07:00 МСК сводка
 // за вчера уходит в чат руководителю (роль manager; чат видят все).
 // Флаг в app_meta защищает от дублей при перезапусках контейнера.
-// Утренний СНИМОК прогноза месяца (решение руководителя 08.10): живой
-// прогноз дышит от поздних отметок выгрузки — руководителю на дашборде
-// показывается цифра, зафиксированная в 07:00 МСК, неизменная весь
-// день. Заодно меряем «дооформлено задним числом»: вчерашние дни в
-// новом снимке против тех же дней в старом — зеркало дисциплины
-// отметок, при заметной разнице руководителю уходит сообщение.
+// Утренний снимок с 07:00 МСК нужен для истории и проверки поздних
+// отметок. На экранах используется текущий расчёт.
 function runForecastSnapshot() {
   try {
     const mskNow = new Date(Date.now() + 3 * 3_600_000);
@@ -1789,6 +1786,8 @@ function runForecastSnapshot() {
     try { prev = prevRaw ? JSON.parse(prevRaw) : null; } catch { prev = null; }
     if (prev?.date === todayIso) return;
     const snapshot = forecastMonth(db);
+    db.prepare('INSERT OR IGNORE INTO app_meta(key,value) VALUES(?,?)')
+      .run('revenue_forecast:'+snapshot.date,JSON.stringify(snapshot));
     db.prepare(`INSERT INTO app_meta(key,value) VALUES('dashboard_forecast',?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify(snapshot));
     bootstrapCache.at = 0; heavyCache.at = 0; // снимок едет в bootstrap — сбросить кэш
@@ -1843,14 +1842,7 @@ function runDailyFleetReport() {
       WHERE status<>'rejected' AND order_id IS NOT NULL AND source_system<>'1c'
         AND datetime(created_at)>=datetime(?,'-3 hours') AND datetime(created_at)<datetime(?,'-3 hours')`)
       .get(`${dayIso} 00:00:00`, `${todayIso} 00:00:00`).c;
-    const monthKey = `${dayIso.slice(0, 7)}-01`;
-    const monthPlan = Number(db.prepare(`SELECT target_net FROM revenue_plans WHERE period_start=?`)
-      .get(monthKey)?.target_net || 0) || 160_000_000;
-    const factBefore = monthKey === dayIso ? 0 : reportSnapshot(db, monthKey, dayIso).netRevenue;
-    const dayDate = new Date(`${dayIso}T00:00:00Z`);
-    const daysInMonth = new Date(Date.UTC(dayDate.getUTCFullYear(), dayDate.getUTCMonth() + 1, 0)).getUTCDate();
-    const remainingFromDay = daysInMonth - dayDate.getUTCDate() + 1;
-    const dayPlan = Math.max(0, (monthPlan - factBefore) / Math.max(1, remainingFromDay));
+    const revenue = forecastMonth(db);
     const avgCheck = snap.trips ? rubShort(snap.netRevenue / snap.trips) : '—';
     // Версия без денег (поле управления, 07.11) — ролям «ставки» и «без
     // денег»: только парк, каскад, простои и явка; выручка, план дня, чек,
@@ -1876,7 +1868,8 @@ function runDailyFleetReport() {
       ` · движение ${movement.totalKm} км · по выгрузкам ${Math.round(snap.loadedKm || 0)} км` +
       ` + ${Math.round(snap.emptyKm || 0)} порожних (${pctShort(snap.emptyRatio)})` +
       ` · КТГ ${pctShort(snap.utilization.ktg)} · КВЛ ${pctShort(snap.utilization.kvl)} · КИП ${pctShort(snap.utilization.kip)}` +
-      ` · равномерный план ${rubShort(monthPlan / daysInMonth)} · необходимый темп ${dayPlan ? rubShort(dayPlan) : 'план выполнен'}` +
+      ` · прогноз ${revenue.month} без НДС ${rubShort(revenue.forecast)}` +
+      (revenue.monthPlan ? ` · нужно ${rubShort(revenue.needPerDay)}/сут` : ' · план не задан') +
       ` · ср. чек ${avgCheck} · смена: внесено ${created.c} заявок на ${rubShort(created.s)}, назначено ${assignedCount}` +
       (() => {
         // Явка водителей за вчера: вышло/невыход по причинам/не отмечено.
@@ -8255,7 +8248,8 @@ function rebuildSmallCache() {
       LEFT JOIN vehicles v ON v.id=d.vehicle_id
       WHERE d.status<>'fired' ORDER BY d.full_name`).all(),
     revenuePlans: db.prepare('SELECT * FROM revenue_plans ORDER BY period_start').all(),
-    // Утренний снимок прогноза (07:00 МСК) — устойчивая цифра дашборда.
+    revenueForecast: forecastMonth(db),
+    // Утренний снимок хранится отдельно от актуального расчёта.
     forecastSnapshot: (() => {
       try {
         const row = db.prepare(`SELECT value FROM app_meta WHERE key='dashboard_forecast'`).get();
@@ -8295,7 +8289,8 @@ function rebuildSmallCache() {
     roundPlans: db.prepare('SELECT vehicle_id, round_key FROM vehicle_round_plans').all()
   });
   bootstrapCache = { at: Date.now(), shared, sharedBuf: Buffer.from(shared),
-    rev: createHash('sha1').update(shared).digest('hex').slice(0, 16) };
+    // Время вычисления само по себе не требует повторной загрузки данных.
+    rev: createHash('sha1').update(shared.replace(/"computedAt":"[^"]+"/g,'')).digest('hex').slice(0, 16) };
 }
 let smallRebuildTimer = null;
 function scheduleSmallRebuild() {
@@ -9074,6 +9069,7 @@ async function api(request, response, url) {
         LEFT JOIN vehicles v ON v.id=d.vehicle_id
         WHERE d.status<>'fired' ORDER BY d.full_name`).all(),
       revenuePlans: db.prepare('SELECT * FROM revenue_plans ORDER BY period_start').all(),
+      revenueForecast: forecastMonth(db),
       driverAssignments: db.prepare(`SELECT a.*,d.full_name driver_name,v.plate vehicle_plate
         FROM driver_assignments a
         LEFT JOIN drivers d ON d.id=a.driver_id JOIN vehicles v ON v.id=a.vehicle_id
@@ -16103,6 +16099,52 @@ async function api(request, response, url) {
   }
   function mileageData(fromDay, toDayExcl) {
     return mileageReport(db, fromDay, toDayExcl);
+  }
+  if(request.method==='GET' && ['/api/revenue-forecast','/api/revenue-forecast.xlsx'].includes(pathname)){
+    const user=requireUser(request,response);
+    if(!user) return;
+    if(!dashboardMoneyFull(user)) return errorJson(response,403,'Недостаточно прав');
+    response.setHeader('Cache-Control','private, no-store');
+    const historyDay=url.searchParams.get('date');
+    if(historyDay&&pathname.endsWith('.xlsx'))return errorJson(response,422,'Выгрузка доступна только для текущего расчёта');
+    if(historyDay){
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(historyDay)||!Number.isFinite(Date.parse(historyDay))||new Date(historyDay).toISOString().slice(0,10)!==historyDay) return errorJson(response,422,'Некорректная дата');
+      const saved=db.prepare('SELECT value FROM app_meta WHERE key=?').get('revenue_forecast:'+historyDay);
+      if(!saved) return errorJson(response,404,'Снимок за этот день отсутствует');
+      const snapshot=JSON.parse(saved.value);
+      const nextMonth=new Date(Date.UTC(+historyDay.slice(0,4),+historyDay.slice(5,7),1)).toISOString().slice(0,10);
+      if(nextMonth<=new Date(Date.now()+10800000).toISOString().slice(0,10)){
+        snapshot.finalFact=opsRevenueFacts(db,snapshot.month+'-01',nextMonth).reduce((sum,r)=>sum+r.net,0);
+      }
+      return json(response,200,snapshot);
+    }
+    const excel=pathname.endsWith('.xlsx');
+    const detail=excel||url.searchParams.get('details')==='1';
+    if(detail && !requireReports(request,response))return;
+    const f=forecastMonth(db,Date.now(),detail);
+    if(!excel) return json(response,200,f);
+    const msk=value=>value?new Date(value.replace(' ','T')+(/(Z|[+-]\d\d:\d\d)$/.test(value)?'':'Z'))
+      .toLocaleString('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'short',timeStyle:'short'}):'';
+    const money=n=>Math.round(n*100)/100;
+    const summary=[
+      ['Прогноз без НДС',f.month,money(f.forecast),'План',f.monthPlan,'По темпу',f.pace==null?'':money(f.pace)],
+      ['Факт',money(f.fact),'Ожидаем по заказам',money(f.expected),'Доп. загрузка',money(f.additional)],
+      ['Красный · конфликт или перенос','Жёлтый · риск','Синий · в работе','Зелёный · факт'],
+      ['Дата МСК','Факт','В работе','Ожидаем','Ориентир','Мощность, ₽','Доп. загрузка','Приёмка (модель)'],
+      ...f.daily.map(d=>[d.date,...[d.done,d.work,d.expected,d.baseline,d.capacity,d.extra].map(money),d.short?'до 18:00':'до 24:00']),
+      ['Клиент','Заказ','ТС','Маршрут','Группа','Состояние','Подача МСК','План МСК','Оценка МСК','Факт МСК','Без НДС','Вес, %','В прогнозе','Риск, ₽','Перенос, %','История, шт.','Конфликт'],
+    ];
+    const data=f.rows.map(r=>[r.customer,r.order,r.plate,r.route,r.kind,r.reason,msk(r.start),msk(r.plan),
+      msk(r.etaAt||r.actual),msk(r.actual),money(r.net),money(r.probability*100),money(r.expected),
+      money(r.kind==='Перенос'?0:r.net-r.expected),r.kind==='Перенос'?100:r.sample>=5?money(r.transferRisk*100):'',r.sample??'',r.conflict]);
+    const file=await forecastSheet('Прогноз',[...summary,...data],{
+      filterRow:summary.length,
+      rowStyles:[1,0,0,1,...f.daily.map(d=>d.short?3:0),1,...f.rows.map(r=>
+        r.conflict||r.kind==='Перенос'?4:r.kind==='Факт'?5:r.transferRisk||r.kind==='Просрочено'||r.plate==='—'?3:2)]
+    });
+    response.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition':'attachment; filename="forecast-'+f.date+'.xlsx"'});
+    return response.end(file);
   }
   if (request.method==='GET' && ['/api/brief-report','/api/brief-deck.pdf','/api/brief-report.pdf','/api/brief-report.xlsx'].includes(pathname)) {
     const deck=pathname==='/api/brief-deck.pdf';

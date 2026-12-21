@@ -62,8 +62,9 @@ test('деньги режутся по уровню набора', t => {
   assert.equal(stripTrips(trips, 'none')[0].customer_name, 'К');
   assert.equal(stripTrips(trips, 'rates')[0].revenue_vat, 100000);
   assert.equal(stripOrders([{ rate_vat: 90000 }], 'none')[0].rate_vat, null);
-  const small = { revenuePlans: [{ target_net: 1 }], forecastSnapshot: { x: 1 }, demurrage: { openAmount: 9 },
+  const small = { revenueForecast:{forecast:123}, revenuePlans: [{ target_net: 1 }], forecastSnapshot: { x: 1 }, demurrage: { openAmount: 9 },
     routes: [{ target_per_day: 50000 }], vehicles: [{ run_rate: { km: 500 } }] };
+  for(const role of ['rates','none'])assert.equal(stripSmall(small,role).revenueForecast,null);
   assert.deepEqual(stripSmall(small, 'rates').revenuePlans, []);
   assert.ok(stripSmall(small, 'rates').demurrage);
   assert.equal(stripSmall(small, 'none').demurrage, null);

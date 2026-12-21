@@ -59,7 +59,7 @@ export async function exportTaskReport(snapshot, format) {
   return exportSheet('Задачи',[[snapshot.period],[snapshot.source],[snapshot.at],headings,...data]);
 }
 
-export async function exportSheet(title,values) {
+export async function exportSheet(title,values,{rowStyles,filterRow}={}) {
   const escape = value => String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
     .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
   const zip = new Zip();
@@ -71,9 +71,29 @@ export async function exportSheet(title,values) {
   zip.file('xl/_rels/workbook.xml.rels',relationship('worksheet','worksheets/sheet1.xml'));
   zip.file('[Content_Types].xml',`<Types xmlns="${pkg}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
   zip.file('xl/workbook.xml',`<workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="${escape(title)}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
-  const rows = values.map(row =>
-    '<row>'+row.map(value => typeof value==='number' ? `<c><v>${value}</v></c>` :
-      `<c t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>').join('');
-  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}"><cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="16" width="21" customWidth="1"/></cols><sheetData>${rows}</sheetData></worksheet>`);
+  let view='',filter='';
+  if(rowStyles){
+    const colors=['23405B','DDEEFF','FFF0C2','FFDAD6','D9F0E7'];
+    const styles='application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml';
+    const extend=async(path,tag,item)=>zip.file(path,(await zip.file(path).async('string')).replace('</'+tag+'>',item+'</'+tag+'>'));
+    await extend('xl/_rels/workbook.xml.rels','Relationships',`<Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/>`);
+    await extend('[Content_Types].xml','Types',`<Override PartName="/xl/styles.xml" ContentType="${styles}"/>`);
+    zip.file('xl/styles.xml',`<styleSheet xmlns="${main}">
+      <fonts count="2"><font><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Calibri"/></font></fonts>
+      <fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
+      ${colors.map(c=>'<fill><patternFill patternType="solid"><fgColor rgb="FF'+c+'"/><bgColor indexed="64"/></patternFill></fill>').join('')}</fills>
+      <borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+      <cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+      ${colors.map((_,i)=>'<xf numFmtId="0" fontId="'+(i===0?1:0)+'" fillId="'+(i+2)+'" borderId="0" xfId="0" applyFill="1" applyFont="1"/>').join('')}</cellXfs>
+      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`);
+    view='<sheetViews><sheetView workbookViewId="0"><pane xSplit="3" topLeftCell="D1" activePane="topRight" state="frozen"/></sheetView></sheetViews>';
+    if(filterRow) filter=`<autoFilter ref="A${filterRow}:${String.fromCharCode(64+values[filterRow-1].length)}${values.length}"/>`;
+  }
+  const rows=values.map((row,i)=>{
+    const style=rowStyles?.[i]?` s="${rowStyles[i]}"`:'';
+    return '<row>'+row.map(value=>typeof value==='number' ? `<c${style}><v>${value}</v></c>` :
+      `<c${style} t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>';
+  }).join('');
+  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}">${view}<cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="18" width="21" customWidth="1"/></cols><sheetData>${rows}</sheetData>${filter}</worksheet>`);
   return zip.generateAsync({type:'nodebuffer'});
 }

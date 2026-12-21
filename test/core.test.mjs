@@ -478,6 +478,9 @@ test('потребность от логистики: ремонт и «без �
         order_id: 'O1', starts_at: '2026-08-21T00:00:00.000Z', ends_at: '2026-08-21T09:00:00.000Z',
         created_at: '2026-08-21 01:00:00', source_system: 'planner' },
     ] };
+  for(const t of dashData.trips)t.unloaded_at=t.ends_at;
+  dashData.revenueForecast={computedAt:new Date(dashNow).toISOString(),monthPlan:160_000_000,
+    fact:105_000_000,secured:105_000_000,forecast:150_000_000,pace:155_000_000,needPerDay:60_000_000/11};
   const dash = dashboardMetrics(dashData, dashNow);
   assert.ok(dash.monthDone <= dash.monthFact, '«выгружено» не больше «забито»');
   assert.ok(dash.dispatcher.online <= dashData.vehicles.length, '«на линии» — машины, не больше парка');
@@ -490,7 +493,8 @@ test('потребность от логистики: ремонт и «без �
   // план дня: (160М − 100М до сегодня) / 11 оставшихся дней (21..31)
   assert.equal(Math.round(dash.dayPlan), Math.round(60_000_000 / 11));
   assert.equal(Math.round(dash.dayFact), 5_000_000, 'факт сегодняшнего дня');
-  assert.equal(Math.round(dash.forecast), Math.round(100_000_000 / 20 * 31),
+  assert.equal(dash.forecast,150_000_000,'основной прогноз получен с сервера');
+  assert.equal(dash.revenue.pace, Math.round(100_000_000 / 20 * 31),
     'прогноз — темп по выгрузкам прошедших полных дней');
   // Темп: рейс дня (5М нетто, выгрузка 09:00) к 12:00 уже должен быть выгружен
   // и выгружен фактически — день в темпе; месяц отстаёт от графика.
@@ -1130,29 +1134,33 @@ test('файлы заявки: имя очищается от путей и уп
   assert.ok(long.length <= 120 && long.endsWith('.pdf'));
 });
 
-test('прогноз месяца не завышается забронированным будущим', async () => {
-  const { dashboardMetrics } = await import('../public/assets/dashboard.js');
-  const base = { settings: { calculation: { vatRate: 0.22 } }, orders: [], vehicles: [],
-    dispositions: [], revenuePlans: [], trips: [
-      { status: 'done', revenue_vat: 12_200_000, cash: 0, customer_name: 'К',
-        starts_at: '2026-08-01T00:00:00.000Z', ends_at: '2026-08-10T10:00:00.000Z',
-        created_at: '2026-08-01 00:00:00' }
-    ] };
-  const nowMs = Date.parse('2026-08-21T12:00:00Z');
-  const before = dashboardMetrics(base, nowMs);
-  const withFuture = { ...base, trips: [...base.trips,
-    { status: 'plan', revenue_vat: 61_000_000, cash: 0, customer_name: 'К',
-      starts_at: '2026-08-24T00:00:00.000Z', ends_at: '2026-08-25T10:00:00.000Z',
-      created_at: '2026-08-01 00:00:00' }] };
-  const after = dashboardMetrics(withFuture, nowMs);
-  assert.equal(Math.round(before.forecast), Math.round(10_000_000 / 20 * 31));
-  assert.equal(Math.round(after.forecast), Math.round(before.forecast),
-    'будущая бронь не увеличивает темп');
-  assert.ok(after.monthFact > 55_000_000, 'но в факте месяца бронь учтена');
-  // План месяца не задан → ориентир — стратегическая цель направления 175 млн
-  // (реестр целей, 07.11), а не прежние зашитые 160 млн.
-  assert.equal(Math.round(after.dayPlan), Math.round((175_000_000 - 10_000_000) / 11),
-    'план дня — от факта прошедших дней, без будущих броней');
+test('Бронь меняет операционный прогноз, но не темп и не факт', async t => {
+  const {forecastMonth}=await import('../src/money.mjs');
+  const db=openDatabase(':memory:',{username:'tester',password:'Test-password-2026!',fullName:'Тест'});
+  t.after(()=>db.close());
+  const v=db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
+  const z=db.prepare('SELECT id FROM zones LIMIT 1').get().id;
+  const add=db.prepare(`INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,unloaded_at,status,revenue_vat,distance_km)
+    VALUES(?,?,?,?,'2026-08-01',?,?,?,?,200)`);
+  const now=Date.parse('2026-08-21T12:00:00Z');
+  add.run('a',v,z,z,'2026-07-31','2026-08-10','done',12200000);
+  const before=forecastMonth(db,now);
+  add.run('b',v,z,z,'2026-08-25',null,'plan',61000000);
+  const after=forecastMonth(db,now);
+  assert.equal(before.pace,15500000);
+  assert.equal(after.pace,before.pace);
+  assert.equal(after.fact,10000000);
+  assert.equal(after.secured,60000000);
+  assert.equal(after.expected,45000000);
+  assert.equal(after.risk,5000000);
+  assert.equal(after.forecast,after.fact+after.expected+after.additional);
+  db.prepare("UPDATE trips SET ends_at='2026-08-31T21:00:00Z' WHERE id='b'").run();
+  const next=forecastMonth(db,now);
+  assert.equal(next.carryOver,50000000);
+  assert.equal(next.booked,0);
+  db.prepare("UPDATE trips SET status='rejected' WHERE id='b'").run();
+  assert.deepEqual(forecastMonth(db,now),before);
+
 });
 
 test('показатели сотрудников: нагрузка из аудита, отметок, чата и заявок', t => {
@@ -4080,7 +4088,7 @@ test('канон денег: одна формула для всех повер�
   assert.ok(DONE_STATUSES.has('unloaded') && !DONE_STATUSES.has('run'));
 });
 
-test('прогноз месяца: серверный порт формулы дашборда', async t => {
+test('Прогноз месяца · поздняя отметка и контроль закрытых суток', async t => {
   const { forecastMonth } = await import('../src/money.mjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-fc-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -4090,39 +4098,35 @@ test('прогноз месяца: серверный порт формулы д
   t.after(() => db.close());
   const vehicle = db.prepare(`SELECT id FROM vehicles LIMIT 1`).get();
   const zones = db.prepare(`SELECT id FROM zones LIMIT 2`).all();
+  const now=Date.parse("2026-12-21T12:00:00Z");
   const DAY = 86_400_000;
   const insert = db.prepare(`INSERT INTO trips(id,vehicle_id,customer_name,from_zone_id,
     to_zone_id,starts_at,ends_at,unloaded_at,status,revenue_vat,distance_km,from_point,to_point)
     VALUES(?,?,?,?,?,?,?,?,?,?,500,'А','Б')`);
   // 20 закрытых дней истории по 1,22 млн с НДС (1 млн бНДС при 22%).
   for (let offset = 1; offset <= 20; offset += 1) {
-    const iso = new Date(Date.now() - offset * DAY).toISOString();
+    const iso = new Date(now - offset * DAY).toISOString();
     insert.run(`fc-${offset}`, vehicle.id, 'Клиент', zones[0].id, zones[1].id,
       iso, iso, iso, 'unloaded', 1_220_000);
   }
-  const result = forecastMonth(db);
+  const result = forecastMonth(db,now);
   assert.ok(result.forecast > 0, 'прогноз посчитан');
   assert.ok(Object.keys(result.recentDays).length >= 1, 'последние дни зафиксированы');
-  // Медианный метод включился (история ≥14 дней): каждый оставшийся
-  // день месяца ~1 млн — прогноз не меньше плановых прошедших дней.
-  assert.ok(result.forecast >= result.plannedPast);
-  // ГЛАВНОЕ (пересмотр 08.10): поздняя ОТМЕТКА выгрузки прогноз не
-  // трогает — день рейса определяет плановая ends_at, не факт.
-  db.prepare(`UPDATE trips SET unloaded_at=? WHERE id='fc-2'`)
-    .run(new Date(Date.now() - 10 * 3_600_000).toISOString());
-  const afterMark = forecastMonth(db);
-  assert.equal(afterMark.forecast, result.forecast, 'отметка задним числом не дёргает прогноз');
-  assert.notDeepEqual(afterMark.recentDays, result.recentDays,
-    'фактовый слой для контроля «задним числом» отметку видит');
-  // Новая реальная работа (рейс с плановой выгрузкой) прогноз меняет.
-  // День — 15-е число ТЕКУЩЕГО месяца: «сегодня −2 дня» на стыке месяцев
-  // уезжал в прошлый, и прогноз честно не рос (тест падал 02.11).
-  const now2 = new Date();
-  const iso2 = new Date(Date.UTC(now2.getUTCFullYear(), now2.getUTCMonth(), 15, 12)).toISOString();
-  insert.run('fc-late', vehicle.id, 'Клиент', zones[0].id, zones[1].id,
-    iso2, iso2, null, 'run', 2_440_000);
-  const after = forecastMonth(db);
-  assert.ok(after.forecast > result.forecast, 'новый рейс в плане поднимает прогноз');
+  assert.equal(result.donePast,20_000_000);
+  assert.equal(result.pace,31_000_000);
+  db.prepare("UPDATE trips SET unloaded_at=? WHERE id='fc-2'").run(new Date(now).toISOString());
+  const moved=forecastMonth(db,now);
+  assert.equal(moved.fact,result.fact);
+  assert.equal(moved.donePast,19_000_000);
+  assert.equal(moved.pace,29_450_000);
+  assert.notDeepEqual(moved.recentDays,result.recentDays);
+  const iso='2026-12-15T12:00:00Z';
+  insert.run('late',vehicle.id,'Тест',zones[0].id,zones[1].id,iso,iso,null,'run',2440000);
+  const after=forecastMonth(db,now,true);
+  assert.equal(after.overdue,2000000);
+  assert.equal(after.expected,0);
+  assert.equal(after.rows.find(r=>r.kind==='Просрочено').probability,0);
+
 });
 
 test('график: замещение не стирает второго своего водителя (кейс с964)', async t => {

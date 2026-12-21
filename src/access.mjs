@@ -381,7 +381,7 @@ export function stripOrders(rows, money) {
 // у none нет ни претензий, ни денежной цели маршрута.
 export function stripSmall(shared, money) {
   if (money === 'full') return shared;
-  const copy = { ...shared, revenuePlans: [], forecastSnapshot: null };
+  const copy = { ...shared, revenuePlans: [], forecastSnapshot: null, revenueForecast: null };
   if (money === 'none') {
     copy.demurrage = null;
     copy.routes = (shared.routes || []).map(route => ({ ...route, target_per_day: null }));

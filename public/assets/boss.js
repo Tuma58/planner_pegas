@@ -1,3 +1,4 @@
+import {forecastLine,wireForecast} from './revenue-forecast.js';
 import { briefDialog } from './period-summary.js';
 import { renderEfficiency } from './efficiency.js';
 // Блок руководителя — операционный отчёт АТП (по образцу отчёта
@@ -577,11 +578,11 @@ export async function renderBoss(container, context) {
       const remainingFromDay = daysInMonth - dayDate.getUTCDate() + 1;
       const monthPlanRow = (state.data.revenuePlans || [])
         .find(item => item.period_start === new Date(mStart).toISOString().slice(0, 10));
-      const monthPlan = Number(monthPlanRow?.target_net || 0) || 160_000_000;
+      const monthPlan = Number(monthPlanRow?.target_net || 0);
       const factBefore = snap.factBeforeDay;
       const dayPlan = Math.max(0, (monthPlan - factBefore) / remainingFromDay);
       const avgCheckDay = completed ? rub(snap.netRevenue / completed) : '—';
-      const pace = dayPlan ? rub(dayPlan) : 'план выполнен';
+      const pace = !monthPlan?'план не задан':dayPlan ? rub(dayPlan) : 'план выполнен';
       const lines = [`ОТЧЁТ ДНЯ ПО АВТОПАРКУ — ${fmtDayLong(dayIso)}`, '',
         `Парк в работе: ${fleet}`,
         `В рейсе: ${buckets.trip.length} (${pctOf(buckets.trip.length / (fleet || 1))})`,
@@ -596,8 +597,11 @@ export async function renderBoss(container, context) {
         `Движение: ${snap.movement?.totalKm??"—"} км · По выгрузкам: гружёный ${Math.round(snap.loadedKm || 0)} км · порожний ${Math.round(snap.emptyKm || 0)} км` +
           ` (${pctOf(snap.emptyRatio)}) · ремонтный ${Math.round(snap.repairKm || 0)} км`];
       if(snap.movement?.balance) lines.push(mileageBreakdown(snap.movement.balance));
+      const f=data.revenueForecast?.month===dayIso.slice(0,7)?data.revenueForecast:null;
+      if(f)lines.push('Прогноз на '+f.date+' без НДС · '+rub(f.forecast));
       box.dataset.text = lines.join('\n');
       box.innerHTML = `
+        ${f?forecastLine(f):''}
         <div class="task-kpis five">
           <div class="task-kpi"><b>${fleet}</b><span>парк в работе</span></div>
           <div class="task-kpi"><b>${buckets.trip.length}</b><span>в рейсе · ${pctOf(buckets.trip.length / (fleet || 1))}</span></div>
@@ -646,6 +650,7 @@ export async function renderBoss(container, context) {
           ${chipList([...buckets.shift, ...buckets.no_driver, ...buckets.reserve])}</div>
         <div class="task-sec" id="bossAttendance"><b>Явка водителей</b>
           <p class="muted" style="margin:4px 0 0">Загружаю…</p></div>`;
+      wireForecast(box,f);
       // Явка за день — отдельным запросом (не входит в bootstrap).
       try {
         const att = await api(`/api/attendance?day=${dayIso}`);

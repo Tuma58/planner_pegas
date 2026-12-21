@@ -1,0 +1,104 @@
+import {api} from './api.js';
+// В таблицах экранируем только текстовые узлы, без создания DOM на каждую ячейку.
+const esc=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const rub=n=>Number.isFinite(n)?Math.round(n).toLocaleString('ru-RU')+' ₽':'—';
+const date=d=>d.slice(0,10).split('-').reverse().join('.');
+const time=s=>s?new Date(s.replace(' ','T')+(/(Z|[+-]\d\d:\d\d)$/.test(s)?'':'Z'))
+  .toLocaleString('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'short',timeStyle:'short'}):'—';
+export const forecastButton='<button type="button" class="button small ghost" data-revenue>Расчёт</button>';
+export function forecastLine(f){
+  return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0">
+    <strong>Прогноз ${f.month.split('-').reverse().join('.')} · ${rub(f.forecast)}</strong>
+    <span class="muted">${f.gap==null?'План не задан':(f.gap>=0?'+':'')+rub(f.gap)+' к плану'} · без НДС</span>
+    ${forecastButton}</div>`;
+}
+const table=(cols,rows)=>`<div style="overflow:auto;max-height:42vh"><table class="bi-table" style="white-space:nowrap;width:100%">
+<thead><tr>${cols.map(c=>'<th>'+esc(c)+'</th>').join('')}</tr></thead>
+<tbody>${rows.map(row=>'<tr>'+row.map(c=>'<td>'+esc(String(c??'—'))+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
+export function forecastBody(f){
+  const line=(label,n,strong=false)=>`<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;${strong?'font-weight:700;border-top:1px solid currentColor':''}">
+    <span>${label}</span><span style="white-space:nowrap">${rub(n)}</span></div>`;
+  return `<small class="muted">${time(f.computedAt)} МСК · без НДС</small>
+    ${line('Выгружено',f.fact)}
+    ${line('По заказам с учётом риска',f.expected)}
+    ${line('Дополнительная загрузка',f.additional)}
+    ${line('Прогноз месяца',f.forecast,true)}
+    ${line('План',f.monthPlan||null)}
+    ${line('По темпу до '+date(f.asOf),f.pace)}
+    ${f.finalFact==null?'':line('Итог месяца',f.finalFact)+line('Ошибка прогноза',f.forecast-f.finalFact)}
+    <details><summary>Заказы и риски</summary>
+      ${line('В работе до конца месяца',f.booked)}${line('Из них без ТС',f.unassigned)}
+      ${line('Факт и подтверждённые заказы',f.secured)}${line('Не хватает заказов до плана',f.deficit)}
+      ${line('Под риском',f.risk)}${line('Из них просрочено',f.overdue)}
+      ${line('Переносы за пределы месяца',f.carryOver)}${line('Нужно в сутки с начала дня',f.needPerDay)}
+      ${f.version>=3?line('Конфликты графика · '+f.conflicts+' рейс(ов)',f.conflictNet)+line('Риск переноса по истории рейсов',f.monthRisk):''}
+    </details>
+    <details><summary>По дням · ₽</summary>${table(['День','Факт','В работе','Ожидаем','Ориентир','Мощность','Добор','Итого','Окно МСК'],
+      f.daily.map(d=>[date(d.date),...[d.done,d.work,d.expected,d.baseline,d.capacity,d.extra,d.done+d.expected+d.extra].map(rub),d.short?'до 18:00':'—']))}</details>
+    <details><summary>Как считаем</summary><p>Факт по времени выгрузки МСК. По темпу учитываются только закрытые сутки.
+    Веса предварительные. На выгрузке 98%, в пути 95%, назначено 90%, без ТС 70%. Просроченные до уточнения и переносы исключены из ожидаемой суммы.</p>
+    <p>Ориентир по дню недели за пять недель или среднее с начала месяца. Дополнительный объём ограничен оценкой свободных машино-суток с учётом порожнего пробега. ${f.version>=3?'На праздничные даты и 31 декабря принято условное окно до 18:00 МСК. Поздние выгрузки сдвигаются на следующие сутки. Окно склада нужно подтвердить. При пяти и более рейсах клиента между теми же зонами за 35 дней учитываются медианная задержка и доля опозданий за границу месяца. Блокировки парка исключают плановый рейс до сверки. Конфликты и риск пересекаются, их суммы не складываются.':'Снимок без праздничной поправки.'}</p></details>`;
+}
+function register(box,f){
+  box.innerHTML=`<details><summary>Реестр · ${f.rows.length}</summary>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin:10px 0">
+    <input type="search" aria-label="Поиск по реестру" placeholder="Клиент, заказ, ТС">
+    <select aria-label="Группа"><option value="">Все</option><option>В работе</option><option>Просрочено</option><option>Перенос</option><option>Факт</option></select>
+    <input type="date" aria-label="День выгрузки МСК">
+    <select aria-label="Проверка"><option>Все строки</option><option>Конфликт ТС</option><option>Риск переноса</option><option>Без ТС</option></select>
+    <select aria-label="Сортировка"><option>По сумме</option><option>По дате</option></select>
+    <a class="button small" download href="/api/revenue-forecast.xlsx">Excel · все</a></div>
+    <section></section></details>`;
+  const [input,day]=box.querySelectorAll('input'),[group,risk,sort]=box.querySelectorAll('select');
+  const render=()=>{
+    const rows=f.rows.filter(r=>(!day.value||day.value===r.eta)&&
+      [true,r.conflict,r.transferRisk>0||r.kind==='Перенос',r.plate==='—'][risk.selectedIndex]&&(!group.value||group.value===r.kind)&&
+      [r.order,r.customer,r.route,r.plate].join(' ').toLowerCase().includes(input.value.toLowerCase().trim()))
+      .sort((a,b)=>sort.selectedIndex?a.eta.localeCompare(b.eta):b.net-a.net);
+    const total=rows.reduce((n,r)=>n+r.expected,0);
+    box.querySelector('section').innerHTML=`<p>Строк · ${rows.length} &nbsp; В прогнозе · ${rub(total)}</p>`+table(['Заказ','Клиент','ТС','Группа','Состояние','Конфликт','Перенос','История, шт.','Сумма','Вес','В прогнозе','Риск','Маршрут','Погрузка','План','Оценка','Факт'],
+      rows.map(r=>[r.order,r.customer,r.plate,r.kind,r.reason,r.conflict||'—',
+        r.kind==='Перенос'?'100%':r.sample>=5?Math.round(r.transferRisk*100)+'%':'—',r.sample,rub(r.net),Math.round(r.probability*100)+'%',rub(r.expected),
+        rub(r.kind==='Перенос'?0:r.net-r.expected),r.route,time(r.start),time(r.plan),time(r.etaAt||r.actual),time(r.actual)]));
+  };
+  input.oninput=day.onchange=risk.onchange=group.onchange=sort.onchange=render;
+  box.querySelector('details').ontoggle=e=>{
+    box.closest('dialog').style.width=e.target.open?'min(1240px,96vw)':'min(640px,94vw)';
+    if(e.target.open)render();
+  };
+}
+export function wireForecast(root,f){
+  const button=root.querySelector('[data-revenue]');
+  if(!button||!f)return;
+  button.onclick=async event=>{
+    event.stopPropagation();
+    const modal=document.createElement('dialog');
+    modal.className='revenue-calc';
+    modal.style.cssText='width:min(640px,94vw);max-height:88dvh;overflow:auto;box-sizing:border-box;padding:20px;border:1px solid #80808066;border-radius:14px;color:inherit;background:var(--panel,Canvas);font-variant-numeric:tabular-nums';
+    modal.innerHTML=`<form method="dialog" style="display:flex;justify-content:space-between;align-items:center">
+      <strong>Расчёт · ${f.month}</strong><button class="button small">Закрыть</button></form>
+
+      <div data-calc><article>${forecastBody(f)}</article><div data-register>Загрузка реестра…</div>
+      <details><summary>Утренние снимки</summary><input type="date" aria-label="Дата снимка" max="${f.date}"><div></div></details></div>`;
+    document.body.append(modal);
+    modal.onclose=()=>modal.remove();
+    modal.showModal();
+    const picker=modal.querySelector('input[aria-label="Дата снимка"]');
+    picker.onchange=async()=>{
+      const key=picker.value;
+      if(!key)return;
+      try{
+        const saved=await api('/api/revenue-forecast?date='+key);
+        if(key===picker.value)picker.nextElementSibling.innerHTML=forecastBody(saved);
+      }catch{picker.nextElementSibling.textContent='Снимок недоступен';}
+    };
+    const box=modal.querySelector('[data-register]');
+    try{
+      const latest=await api('/api/revenue-forecast?details=1');
+      if(latest.forecast!==f.forecast||latest.fact!==f.fact){
+        modal.querySelector('article').innerHTML='<p>Данные обновились после открытия отчёта.</p>'+forecastBody(latest);
+      }
+      register(box,latest);
+    }catch{box.textContent='Реестр недоступен';}
+  };
+}
