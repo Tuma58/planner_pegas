@@ -145,7 +145,7 @@ test('Сводка · проверка прав и выбранных дат в�
     const book=await Zip.loadAsync(xlsx.data);
     assert.ok(book.file('xl/styles.xml'));
     assert.match(await book.file('xl/worksheets/sheet1.xml').async('string'),/autoFilter/);
-    assert.equal(f.version,4);
+    assert.equal(f.version,5);
     assert.equal((await request('/api/revenue-forecast.xlsx')).status,401);
     const resource=await read(coverage);
     assert.deepEqual(resource,await read(coverage));
@@ -390,4 +390,77 @@ test('График · отметка GPS следующей погрузки о�
   db.prepare("DELETE FROM trip_stops WHERE id='p'").run();
   assert.equal(run().rows[1].shiftMinutes,0);
   assert.equal(run().fact,10000);
+});
+
+
+test('Сутки МСК · одна выгрузка в одном дне, сумма столбцов, карточки и сводка', async t=>{
+  const {forecastMonth}=await import('../src/money.mjs');
+  const {dailyCard,monthSpark,dashboardMetrics}=await import('../public/assets/dashboard.js');
+  const db=openDatabase(':memory:',{username:'tester',password:'Test-password-2026!',fullName:'Тест'});
+  t.after(()=>db.close());
+  const ids=db.prepare('SELECT id FROM vehicles LIMIT 6').all();
+  const z=db.prepare('SELECT id FROM zones LIMIT 1').get().id;
+  const at=Date.parse('2026-12-22T05:00:00Z');
+  const insert=db.prepare(`INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,unloaded_at,status,revenue_vat,distance_km)
+    VALUES(?,?,?,?,'2026-12-20',?,?,?,12200,100)`);
+  const add=(i,end,actual)=>insert.run('id'+i,ids[i].id,z,z,'2026-12-'+end,actual?'2026-12-'+actual:null,actual?'done':'run');
+  add(0,'22 03:00:00','21 20:59:59');
+  add(1,'21 04:00:00','21 21:00:00');
+  add(2,'21 17:00:00');
+  add(3,'22 01:00:00');
+  add(4,'22 13:00:00');
+  add(5,'22 02:00:00');
+  db.prepare("UPDATE trips SET arrived_at='2026-12-22 04:30:00' WHERE id='id2'").run();
+  db.prepare("INSERT INTO trip_stops(id,trip_id,kind,seq,driver_eta) VALUES('stop','id3','D',1,'2026-12-22 21:30:00')").run();
+  db.prepare("INSERT INTO dispatch_assignments(trip_id,name) VALUES('id2','Дежурный')").run();
+  const f=forecastMonth(db,at,true),today=f.daily[21];
+  assert.equal(f.daily[20].done,10000);
+  assert.equal(today.done,10000);
+  assert.equal(today.openNet,10000);
+  assert.equal(today.lateCount,2);
+  assert.equal(today.lateExpected,9800);
+  assert.equal(today.potential,40000);
+  assert.equal(today.forecast,29300+today.extra);
+  assert.equal(f.daily[22].lateExpected,9500);
+  assert.equal(f.rows.find(r=>r.order==='id2').dispatcher,'Дежурный');
+  assert.equal(f.rows.find(r=>r.order==='id5').expected,0);
+  assert.equal(f.rows.length,6);
+  assert.equal(f.daily.reduce((sum,d)=>sum+d.forecast,0),f.forecast);
+  const dashboard=dashboardMetrics({settings:{calculation:{}},trips:[],orders:[],vehicles:[],dispositions:[],revenueForecast:f},at);
+  const summary=buildPeriod(db,{from:'2026-12-01',to:'2026-12-21',base:'prev',now:at});
+  assert.deepEqual(dashboard.days.today.server,summary.forecast.daily[21]);
+  const html=dailyCard(today,'Сегодня');
+  assert.match(html,/data-fc-date="2026-12-22" data-fc-kind="Просрочено"/);
+  assert.match(html,/На контроле · 2/);
+  const svg=monthSpark(dashboard);
+  assert.doesNotMatch(svg,/NaN|undefined/);
+  assert.match(svg,/2026-12-22 · Просрочено/);
+  db.prepare("UPDATE trips SET status='done',unloaded_at='2026-12-22 04:55:00' WHERE id='id2'").run();
+  const next=forecastMonth(db,at,true);
+  assert.equal(next.daily[21].done,20000);
+  assert.equal(next.daily[21].lateExpected,0);
+  assert.equal(next.daily[21].potential,today.potential);
+  assert.equal(next.rows.length,f.rows.length);
+  db.prepare("UPDATE trip_stops SET driver_eta='2026-12-31 22:30:00' WHERE id='stop'").run();
+  const jan=forecastMonth(db,at,true);
+  assert.equal(jan.carryOver,10000);
+  assert.equal(jan.daily[22].lateNet,0);
+});
+
+test('Просрочка · GPS, давность позиции и переход по времени водителя',async t=>{
+  const {forecastMonth}=await import('../src/money.mjs');
+  const db=openDatabase(':memory:',{username:'tester',password:'Test-password-2026!',fullName:'Тест'});
+  t.after(()=>db.close());
+  const v=db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
+  const z=db.prepare('SELECT id FROM zones LIMIT 1').get().id;
+  db.prepare("INSERT INTO addresses(id,name,latitude,longitude) VALUES('adr','Склад',55,37)").run();
+  db.prepare("INSERT INTO orders(id,customer_name,from_zone_id,to_zone_id,rate_vat,window_from,window_to,stage,to_address_id) VALUES('a','Тест',?,?,12200,'2026-12-20','2026-12-21',2,'adr')").run(z,z);
+  db.prepare("INSERT INTO trips(id,order_id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,status,revenue_vat,distance_km) VALUES('b','a',?,?,?,'2026-12-20','2026-12-21','run',12200,100)").run(v,z,z);
+  const at=Date.parse('2026-12-22T05:00:00Z');
+  db.prepare("INSERT INTO vehicle_positions(vehicle_id,latitude,longitude,fixed_at) VALUES(?,55,37.1,'2026-12-22 04:52:00')").run(v);
+  const f=forecastMonth(db,at,true);
+  assert.equal(f.rows.length,1);
+  assert.equal(f.rows[0].reason,'Позиция Pilot');
+  assert.equal(f.overdueExpected,9500);
+  assert.equal(forecastMonth(db,at+16*60000).overdueExpected,0);
 });

@@ -1,4 +1,5 @@
 // График для прогноза. Факты точек уточняют занятость, но не закрывают рейс.
+import {roadKm} from './db.mjs';
 import {transitHours} from './planner-service.mjs';
 
 const H=3600000;
@@ -37,12 +38,26 @@ export function movementModel(db,calc,stamp,now){
     }
     points.set(s.trip_id,item);
   }
+  // Как в контроле Pilot, используем позицию не старше 15 минут.
+  // Расстояние до конечной точки — нижняя граница, не подтверждение выгрузки.
+  const destination=db.prepare(`SELECT p.fixed_at,p.latitude,p.longitude,a.latitude destLat,a.longitude destLon
+    FROM vehicle_positions p JOIN orders o ON o.id=? JOIN addresses a ON a.id=o.to_address_id
+    WHERE p.vehicle_id=?`);
+  function gpsEta(t){
+    if(!t.order_id || t.status!=='run') return 0;
+    const pos=destination.get(t.order_id,t.vehicle_id);
+    if(!pos || ![pos.latitude,pos.longitude,pos.destLat,pos.destLon].every(Number.isFinite)) return 0;
+    const at=stamp(pos.fixed_at);
+    if(!(at<=now && at>=now-15*60000 && at>=stamp(t.starts_at))) return 0;
+    const km=roadKm(pos.latitude,pos.longitude,pos.destLat,pos.destLon);
+    return now+transitHours(km,calc,1)*H;
+  }
   function evidence(t){
     const point=t.status==='queue'?{}:points.get(t.id)||{};
     const arrival=actual(t.arrived_at)||point.arrival||0;
     return {start:point.start||arrival,arrival,finish:point.finish||0,eta:arrival?0:point.eta||0};
   }
-  return {travel,evidence,approach};
+  return {travel,evidence,approach,gpsEta};
 }
 
 export function inspectSchedule({prev,from,begin,planned,now,event,plateId}){

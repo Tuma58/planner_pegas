@@ -177,8 +177,8 @@ function paceSlideHtml(state) {
       ${tile('Нужно в день', mln(m.dayPlan))}
       ${tile('Вчера', mln(m.days.yesterday.done),
     m.days.yesterday.done >= m.days.yesterday.plan ? 'good' : 'bad')}
-      ${tile('Сегодня забито', mln(m.days.today.booked))}
-      ${tile('Завтра забито', mln(m.days.tomorrow.booked))}
+      ${tile('Сегодня · прогноз', mln(m.days.today.server?.forecast??m.days.today.booked))}
+      ${tile('Завтра · прогноз', mln(m.days.tomorrow.server?.forecast??m.days.tomorrow.booked))}
     </div>`;
 }
 
@@ -401,6 +401,7 @@ export function showcaseHtml(metrics,monthLabel,sparkSvg=''){
         <span class="fc-gap" style="color:${tone}">${ratio==null?'План не задан':
           (f.gap>=0?'+':'−')+shortMln(Math.abs(f.gap))+' к плану '+shortMln(f.monthPlan)}</span></div>
       <div class="dash-fact-plate">Выгружено <b>${shortMln(f.fact)} ₽</b>${ratio==null?'':' · '+pctOf(f.fact,f.monthPlan)+'% плана'}</div>
+      ${metrics.days?.today?.server?dayButton(metrics.days.today.server,'','Сегодня · прогноз',metrics.days.today.server.forecast,'fc-main'):''}
       ${sparkSvg}
       ${f.needPerDay==null?'':'<div class="dash-need">'+(f.needPerDay?'Нужно <b>'+shortMln(f.needPerDay)+' ₽/сут</b> · '+f.daysLeft+' дн.':'План выполнен')+'</div>'}
     </div></section>`;
@@ -571,6 +572,13 @@ export function dashboardMetrics(data, nowMs = Date.now()) {
     const start = dayStart + offsetDays * DAY_MS;
     const end = start + DAY_MS;
     const date = new Date(start+offset);
+    const server=revenue?.daily?.find(d=>d.date===date.toISOString().slice(0,10));
+    if(server?.forecast!=null) return {
+      server,dateIso:server.date,inMonth:true,plan:server.target,booked:server.potential,
+      done:server.done,expected:server.expected,trips:server.doneCount+server.openCount+server.lateCount,
+      unassigned:server.unassignedCount,unassignedSum:server.unassignedNet,potential:server.potential,
+      gap:server.target==null?0:Math.max(0,server.target-server.forecast)
+    };
     const inMonth = start >= monthStart && start < monthEnd;
     const trips = activeTrips.filter(trip => {
       const ends = Date.parse(trip.ends_at);
@@ -606,15 +614,16 @@ export function dashboardMetrics(data, nowMs = Date.now()) {
   const days = { yesterday: dayMetricsAt(-1), today: dayMetricsAt(0), tomorrow: dayMetricsAt(1) };
 
   return { monthPlan, monthFact, monthDone, revenue,
-    dayPlan, dayFact, dayDone, dayExpected, dayGap, days,
+    dayPlan,dayFact:days.today.server?.done??dayFact,dayDone:days.today.done,
+    dayExpected:days.today.server?.expected??dayExpected,dayGap:days.today.server?days.today.gap:dayGap,days,
     dayPace: { due: dueByNow, done: dayDone, diff: dayDone - dueByNow },
     dayLoads: { count: dayLoads.length, sum: dayLoadsSum,
       online: dayLoads.filter(trip => trip.on_line_at).length },
     monthPace: {schedule:monthPlan*dayOfMonth/daysInMonth,fact:monthDone,
       diff:monthDone-monthPlan*dayOfMonth/daysInMonth},
     forecast, daysInMonth, dayOfMonth,
-    remainingDays, dayTripsCount: dayTrips.length,
-    avgDayCheck: dayTrips.length ? dayFact / dayTrips.length : 0,
+    remainingDays, dayTripsCount: days.today.trips,
+    avgDayCheck: days.today.trips ? days.today.potential / days.today.trips : 0,
     sales: { createdToday: createdToday.length, createdSum, avgCheck, queue },
     logist: { assignedToday, queue, noNext: noNextList.length },
     dispatcher: { onLineToday, startingToday, unloadedToday, online, onlineTripCount, debt1c: debt1c.length },
@@ -644,46 +653,74 @@ export function dashboardMetrics(data, nowMs = Date.now()) {
     } };
 }
 
-// Столбики выручки по дням месяца: прошлые и сегодня — насыщенные,
-// будущие (забронированные выгрузки) — полупрозрачные; пунктир — средний
-// дневной темп для цели месяца.
-export function monthSpark(metrics, chartH = 74) {
-  const daily=metrics.revenue?.daily.map((d,i)=>i<metrics.dayOfMonth?d.done:d.work)??Array(metrics.daysInMonth).fill(0);
-  const avgTarget = metrics.monthPlan / metrics.daysInMonth;
-  const maxValue = Math.max(1,avgTarget, ...daily) * 1.05;
-  const W = 620, H = chartH, gap = 2;
-  const barW = (W - gap * metrics.daysInMonth) / metrics.daysInMonth;
-  const bars = daily.map((value, idx) => {
-    const h = Math.max(1.5, value / maxValue * (H - 16));
-    const x = idx * (barW + gap);
-    const today = idx + 1 === metrics.dayOfMonth;
-    const future = idx + 1 > metrics.dayOfMonth;
-    return `<rect x="${x.toFixed(1)}" y="${(H - 14 - h).toFixed(1)}" width="${barW.toFixed(1)}"
-      height="${h.toFixed(1)}" rx="1.5" class="spark-bar ${today ? 'today' : future ? 'future' : ''}">
-      <title>${idx + 1} число · ${money(Math.round(value))}${future ? ' (забронировано)' : ''}</title></rect>
-      ${(idx + 1) % 5 === 0 || today ? `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 3}"
-        class="spark-tick ${today ? 'today' : ''}">${idx + 1}</text>` : ''}`;
-  }).join('');
-  // Кумулятив к цели (своя шкала — до плана месяца): сплошная линия — факт
-  // нарастающим итогом, пунктирное продолжение — с учётом забронированного
-  // будущего; прямая — равномерный график к цели. Зазор между линиями и есть
-  // отставание/опережение месяца, видимое с любого расстояния.
-  const lineScale = Math.max(1,metrics.monthPlan, daily.reduce((a, b) => a + b, 0)) * 1.05;
-  const yOf = value => H - 14 - value / lineScale * (H - 16);
-  const xOf = idx => idx * (barW + gap) + barW / 2;
-  let cum = 0;
-  const points = daily.map((value, idx) => { cum += value; return { idx, cum }; });
-  const factPts = points.filter(pt => pt.idx + 1 <= metrics.dayOfMonth);
-  const futurePts = points.filter(pt => pt.idx + 1 >= metrics.dayOfMonth);
-  const toPoly = pts => pts.map(pt => `${xOf(pt.idx).toFixed(1)},${yOf(pt.cum).toFixed(1)}`).join(' ');
-  return `<svg viewBox="0 0 ${W} ${H}" class="dash-spark" preserveAspectRatio="none">
-    <line x1="${xOf(0).toFixed(1)}" y1="${yOf(metrics.monthPlan / metrics.daysInMonth).toFixed(1)}"
-      x2="${xOf(metrics.daysInMonth - 1).toFixed(1)}" y2="${yOf(metrics.monthPlan).toFixed(1)}" class="spark-goal"/>
-    ${bars}
-    <polyline class="spark-cum future" points="${toPoly(futurePts)}"/>
-    <polyline class="spark-cum" points="${toPoly(factPts)}"/></svg>`;
+const series=[
+  ['done','Факт','Факт','#20af83'],
+  ['open','В работе','В работе','#5798ef'],
+  ['lateExpected','Просрочено','Просрочено','#efa632'],
+  ['extra','Добор','','#aab5c5']
+];
+const parts=d=>({...d,open:Math.max(0,d.expected-d.lateExpected)});
+function dayButton(d,kind,label,value,cls=''){
+  return `<button type="button" class="fc-drill ${cls}" data-fc-date="${d.date}" data-fc-kind="${kind}">
+    <span>${label}</span><b>${money(Math.round(value))}</b></button>`;
 }
-
+export function dailyCard(d,label,past=false,loads=null){
+  const gap=d.target==null?null:d.forecast-d.target;
+  const row=(kind,name,n,value,cls)=>dayButton(d,kind,name+' · '+n,value,cls);
+  return `<section class="section s4 dash-day fc-day ${label==='Сегодня'?'today':''}">
+    <div class="sec-h"><strong>${label} · ${d.date.slice(5).split('-').reverse().join('.')}</strong>
+      <span>${d.target==null?'Без плана':'Цель '+money(Math.round(d.target))}</span></div>
+    <div class="sec-b">
+      ${row('Факт','Выгружено',d.doneCount,d.done,'fc-done')}
+      ${past?'':row('В работе','В работе',d.openCount,d.openNet,'fc-open')+
+        row('Просрочено','На контроле',d.lateCount,d.lateNet,'fc-late')+
+        (d.lateCount?'<small>В прогнозе из просрочки · '+money(d.lateExpected)+'</small>':'')+
+        dayButton(d,'','Потенциал заявок',d.potential)+
+        (d.extra?'<small>Расчётный добор без заявок · '+money(Math.round(d.extra))+'</small>':'')+
+        dayButton(d,'','Прогноз с учётом риска',d.forecast,'fc-main')}
+      ${gap==null?'':'<div class="fc-gap-day '+(gap<0?'negative':'positive')+'">'+
+        (gap<0?'До цели ':'Сверх цели ')+money(Math.round(Math.abs(gap)))+'</div>'}
+      ${loads?`<small>Погрузки сегодня · ${loads.count} на ${money(loads.sum)} · на линии ${loads.online}</small>`:''}
+    </div></section>`;
+}
+export function monthSpark(metrics,chartH=74){
+  const f=metrics.revenue;
+  if(!f?.daily?.length)return '';
+  const days=f.daily.map(d=>parts({...d,lateExpected:d.lateExpected??0,forecast:d.forecast??(d.done+d.expected+d.extra)}));
+  const W=620,H=chartH,step=W/days.length,base=H-15;
+  const scale=(base-3)/Math.max(1,...days.map(d=>d.forecast));
+  const bars=days.map((d,i)=>{
+    const x=i*step+1;
+    let y=base;
+    const rects=series.map(([key,title,kind,color])=>{
+      const h=d[key]*scale;
+      if(!(h>0))return '';
+      y-=h;
+      return `<rect x="${x}" y="${y}" width="${step-2}" height="${h}" fill="${color}"
+        ${key==='extra'?'':`data-fc-date="${d.date}" data-fc-kind="${kind}"`}>
+        <title>${d.date} · ${title} · ${money(Math.round(d[key]))} · Итого ${money(Math.round(d.forecast))}</title></rect>`;
+    }).join('');
+    const today=d.date===f.date;
+    return (today?`<rect x="${x}" y="1" height="${base}" width="${step-2}" fill="currentColor" opacity=".10"/>`:'')+
+      rects+((i+1)%5===0||today||!i?`<text x="${x+step/2-1}" y="${H-3}" class="spark-tick ${today?'today':''}">${i+1}</text>`:'');
+  }).join('');
+  const max=Math.max(1,f.monthPlan,f.forecast),y=n=>base-n/max*(base-3);
+  const x=i=>(i+.5)*step;
+  let sum=0;
+  const actual=[],estimate=[];
+  days.forEach((d,i)=>{
+    if(d.date<=f.date)actual.push(x(i)+','+y(sum+d.done));
+    if(d.date===f.date)estimate.push(x(i)+','+y(sum+d.done));
+    sum+=d.forecast;
+    if(d.date>=f.date)estimate.push(x(i)+','+y(sum));
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" class="dash-spark" preserveAspectRatio="none" aria-label="Выручка за месяц по дням">
+    ${bars}<g pointer-events="none">
+    ${f.monthPlan?`<line x1="0" y1="${base}" x2="${W}" y2="${y(f.monthPlan)}" class="spark-goal"/>`:''}
+    <polyline class="spark-cum" points="${actual.join(' ')}"/>
+    <polyline class="spark-cum future" points="${estimate.join(' ')}"/></g></svg>
+    <div class="fc-key">${series.map(([,title,,color])=>`<span><i style="background:${color}"></i>${title}</span>`).join('')}</div>`;
+}
 const pctOf = (value, base) => base ? Math.round(value / base * 100) : 0;
 const shortMln = value => `${(Number(value || 0) / 1e6).toLocaleString('ru-RU',
   { maximumFractionDigits: 1 })} млн`;
@@ -811,6 +848,7 @@ export async function renderDashboard(container, context) {
   const fmtDayShort = iso => new Intl.DateTimeFormat('ru-RU',
     { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(`${iso}T12:00:00Z`));
   const dayCard = (day, title, mode) => {
+    if(day.server)return dailyCard(day.server,title,mode==='past',mode==='today'?metrics.dayLoads:null);
     const factOf = mode==='past'?day.done:day.booked;
     const pct = day.plan ? Math.min(999, Math.round(factOf / day.plan * 100)) : 0;
     const met = day.plan != null && factOf >= day.plan;
@@ -977,7 +1015,7 @@ export async function renderDashboard(container, context) {
     <div class="bi-grid">
     <section class="section dash-goal dash-month dept-staff">
       <div class="sec-h dash-goal-head"><span class="st">Выручка по дням · ${escapeHtml(monthLabel)}</span>
-        <span class="hint">столбики — выгрузки дня (бледные — забронировано), линия — нарастающий итог, пунктир — график к цели</span>
+        <span class="hint">Столбцы — вклад в прогноз с учётом риска. Линия — накопленная выручка.</span>
         <div class="sec-actions"><span class="bi-tag ${donePct >= Math.round(metrics.dayOfMonth / metrics.daysInMonth * 100) ? 'pos' : 'warn'}">факт ${donePct}%</span></div></div>
       <div class="sec-b">
       ${gauge(donePct, donePct >= Math.round(metrics.dayOfMonth / metrics.daysInMonth * 100) ? 'ok' : 'warn')}

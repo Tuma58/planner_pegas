@@ -31,13 +31,13 @@ export function forecastMonth(db,now=Date.now(),details=false){
   const elapsed=(today-start)/DAY, daysLeft=(end-today)/DAY;
   const monthPlan=planNetForPeriod(db.prepare('SELECT period_start,target_net FROM revenue_plans').all(),first,day(end));
   const calc=calcSettings(db);
-  const {travel,evidence,approach}=movementModel(db,calc,stamp,now);
+  const {travel,evidence,approach,gpsEta}=movementModel(db,calc,stamp,now);
   const fleet=db.prepare('SELECT id,plate,status,in_since,out_since,unavailable_from,unavailable_to FROM vehicles').all();
   const vehicles=new Map(fleet.map(v=>[v.id,v]));
   const plates=new Map(fleet.map(v=>[v.id,v.plate]));
-  const trips=db.prepare(`SELECT t.id,t.from_zone_id,t.to_zone_id,t.vehicle_id,t.order_no,t.customer_name,t.from_point,t.to_point,
+  const trips=db.prepare(`SELECT t.id,t.order_id,da.name dispatcher,t.from_zone_id,t.to_zone_id,t.vehicle_id,t.order_no,t.customer_name,t.from_point,t.to_point,
     t.status,t.cash,t.revenue_vat,t.starts_at,t.ends_at,t.unloaded_at,t.arrived_at,t.empty_km,t.distance_km
-    FROM trips t LEFT JOIN orders o ON o.id=t.order_id
+    FROM trips t LEFT JOIN orders o ON o.id=t.order_id LEFT JOIN dispatch_assignments da ON da.trip_id=t.id
     WHERE t.status<>'rejected' AND (t.status IN ('unloaded','done','paid') OR (o.deleted_at IS NULL AND coalesce(o.status,'')<>'cancelled'
       AND t.id NOT IN (SELECT trip_id FROM orders WHERE trip_id IS NOT NULL AND
         (deleted_at IS NOT NULL OR status='cancelled'))))
@@ -56,7 +56,13 @@ export function forecastMonth(db,now=Date.now(),details=false){
     if(!busy.has(d.vehicle_id)) busy.set(d.vehicle_id,[]);
     busy.get(d.vehicle_id).push([stamp(d.starts_at),stamp(d.ends_at),d.kind]);
   }
-  const previous=new Map(),weighted=new Map();
+  const previous=new Map(),weighted=new Map(),breakdown=new Map();
+  let overdueExpected=0;
+  function bucket(date){
+    if(!breakdown.has(date)) breakdown.set(date,{doneCount:0,openCount:0,openNet:0,
+      lateCount:0,lateNet:0,lateExpected:0,unassignedCount:0,unassignedNet:0});
+    return breakdown.get(date);
+  }
   const conflictGroups={},lastDone=new Map();
   let conflicts=0,conflictNet=0,monthRisk=0,conflictExpected=0,blockedExpected=0,conflictOverdue=0;
   // Явное окно без водителя имеет приоритет над распоряжением о смене.
@@ -70,9 +76,17 @@ export function forecastMonth(db,now=Date.now(),details=false){
   }
   let fact=0,booked=0,expected=0,carryOver=0,overdue=0,unassigned=0;
   function record(t,kind,net,probability,reason,eta,info={}){
-    if(details) rows.push({order:t.order_no||t.id,customer:t.customer_name,plate:plates.get(t.vehicle_id)||'—',
+    const b=bucket(day(eta));
+    if(kind==='Факт') b.doneCount++;
+    if(kind==='В работе'){b.openCount++;b.openNet+=net;}
+    if(kind==='Просрочено'){b.lateCount++;b.lateNet+=net;b.lateExpected+=net*probability;}
+    if(!t.vehicle_id && (kind==='В работе'||kind==='Просрочено')){
+      b.unassignedCount++;b.unassignedNet+=net;
+    }
+    const owner=t.vehicle_id?'Диспетчеризация':'Логистика';
+    if(details) rows.push({dispatcher:t.dispatcher||'',order:t.order_no||t.id,customer:t.customer_name,plate:plates.get(t.vehicle_id)||'—',
       route:[t.from_point,t.to_point].filter(Boolean).join(' → '),status:t.status,kind,net,probability,reason,
-      start:t.starts_at,plan:t.ends_at,actual:t.unloaded_at,eta:day(eta),expected:net*probability,...info});
+      start:t.starts_at,plan:t.ends_at,actual:t.unloaded_at,eta:day(eta),expected:net*probability,...info,team:info.team||owner});
   }
   for(const t of trips){
     if(!DONE_STATUSES.has(t.status)) continue;
@@ -95,9 +109,16 @@ export function forecastMonth(db,now=Date.now(),details=false){
   // пока её не поглотил запас времени до следующего порожнего подхода.
   const active=[...trips,...queue].filter(t=>!DONE_STATUSES.has(t.status))
     .sort((a,b)=>stamp(a.starts_at)-stamp(b.starts_at)||a.id.localeCompare(b.id));
+  const nextStarted=new Set(),seen=new Set();
+  for(const t of [...active].reverse()){
+    if(!t.vehicle_id) continue;
+    if(seen.has(t.vehicle_id) || lastDone.get(t.vehicle_id)?.from>stamp(t.starts_at)) nextStarted.add(t);
+    if(evidence(t).start) seen.add(t.vehicle_id);
+  }
   for(const t of active){
     const from=stamp(t.starts_at), planned=stamp(t.ends_at), net=tripNet(t,calc);
-    if(!(from<end && planned>=start)) continue;
+    if(!(from<end && Number.isFinite(planned))) continue;
+    if(planned<start && (t.status!=='run'||nextStarted.has(t))) continue;
     const history=delays.get(route(t))||[];
     const sample=history.length>=5?history:[0];
     const late=planned<now;
@@ -107,7 +128,18 @@ export function forecastMonth(db,now=Date.now(),details=false){
     const begin=from-approach(t.empty_km,prev?.zone,t.from_zone_id);
     const {shift,check}=inspectSchedule({prev,from,begin,planned,now,event,plateId:t.vehicle_id});
     const estimate=delay=>receipt(Math.max(now,event.eta,planned+shift+Math.max(0,delay)));
-    const eta=late?Math.max(now,event.eta):estimate(median(sample));
+    // Для опоздавшего рейса берём только аналоги, которые к этому
+    // моменту тоже не успели выгрузиться. Обещание водителя и GPS
+    // ограничивают оценку снизу. Нет признаков движения — только контроль.
+    const arrived=Boolean(event.arrival||event.finish);
+    const gps=late&&!arrived&&!nextStarted.has(t)?gpsEta(t):0;
+    const remaining=late?history.filter(delay=>planned+delay>now):[];
+    const analogues=remaining.length>=5;
+    const evidenceOk=late && !nextStarted.has(t) && t.status==='run' && t.vehicle_id &&
+      (event.finish?event.finish>=today:arrived||event.eta||gps||(event.start && analogues));
+    const afterDelay=delay=>receipt(Math.max(now,event.eta,gps,planned+shift,planned+delay));
+    const eta=late?(event.finish?now:evidenceOk?afterDelay(!arrived && !event.eta && analogues?median(remaining):0):now)
+      :estimate(median(sample));
     const until=event.finish||eta;
     const blocks=busy.get(t.vehicle_id)||[];
     const offlineTo=to=>unavailable(vehicles.get(t.vehicle_id),Math.max(now,begin),to);
@@ -119,11 +151,13 @@ export function forecastMonth(db,now=Date.now(),details=false){
       busy.set(t.vehicle_id,blocks);
       previous.set(t.vehicle_id,{until,zone:t.to_zone_id,plan:planned,order:t.order_no||t.id,late,finished:Boolean(event.finish)});
     }
-    const share=late?0:sample.filter(delay=>estimate(delay)>=end).length/sample.length;
+    const share=late?(evidenceOk && analogues && !arrived && !event.finish
+      ?remaining.filter(delay=>afterDelay(delay)>=end).length/remaining.length:0)
+      :sample.filter(delay=>estimate(delay)>=end).length/sample.length;
     Object.assign(info,{sample:history.length,etaAt:new Date(eta).toISOString(),transferRisk:share});
-    const arrived=Boolean(event.arrival);
-    const base=late?0:!t.vehicle_id?0.7:arrived?0.98:t.status==='run'?0.95:0.9;
-    const excluded=blocked && !event.start && !late && eta<end;
+    if(late) info.delaySamples=remaining.length;
+    const base=late&&!evidenceOk?0:!t.vehicle_id?0.7:arrived?0.98:t.status==='run'?0.95:0.9;
+    const excluded=blocked && !event.start && eta<end;
     const p=excluded||eta>=end?0:base*(1-share);
     info.blockedExpected=excluded?net*base*(1-share):0;
     if(info.conflict){
@@ -140,11 +174,12 @@ export function forecastMonth(db,now=Date.now(),details=false){
       record(t,'Перенос',net,0,planned>=end?'За пределами месяца':shift?'Цепочка рейсов':short(day(planned))?'Окно приёмки':'История задержек',eta,info);
       continue;
     }
-    const reason=late?'Срок прошёл, проверить выгрузку':!t.vehicle_id?'Нет ТС':arrived?'На выгрузке':t.status==='run'?'В пути':'ТС назначено';
-    if(!late) monthRisk+=net*share;
+    const reason=late?(!evidenceOk?'Сверить факт выгрузки':event.finish?'Отметка завершения на точке':
+      arrived?'Прибыл на выгрузку':event.eta?'Время от водителя':gps?'Позиция Pilot':'Отметка и история задержек'):!t.vehicle_id?'Нет ТС':arrived?'На выгрузке':t.status==='run'?'В пути':'ТС назначено';
+    monthRisk+=net*share;
     add(weighted,day(eta),net*p);
     booked+=net;expected+=net*p;
-    if(late) overdue+=net;
+    if(late){overdue+=net;overdueExpected+=net*p;}
     if(!t.vehicle_id){unassigned+=net;add(queueDemand,day(eta),net);}
     add(reserved,day(eta),net);
     record(t,late?'Просрочено':'В работе',net,p,reason,eta,info);
@@ -162,7 +197,7 @@ export function forecastMonth(db,now=Date.now(),details=false){
   const unit=median(history.map(h=>h.net/Math.max(1,h.duration/DAY+travel(h.empty)/DAY)));
   const minTime=history.length?Math.min(...history.map(h=>h.duration+travel(h.empty))):Infinity;
   const enough=past.filter(v=>v>0).length>=14;
-  let additional=0;
+  let additional=0,prior=0;
   for(let ts=start;ts<end;ts+=DAY){
     const d=day(ts),done=facts.get(d)||0,work=reserved.get(d)||0;
     let free=0,baseline=0;
@@ -182,10 +217,15 @@ export function forecastMonth(db,now=Date.now(),details=false){
     const capacity=Math.max(0,free*unit-(queueDemand.get(d)||0));
     const extra=Math.min(capacity,Math.max(0,baseline*(short(d)?0.75:1)-done-work));
     additional+=extra;
-    daily.push({date:d,done,work,baseline,capacity,extra,expected:weighted.get(d)||0,short:short(d)});
+    const expectedDay=weighted.get(d)||0;
+    const forecastDay=done+expectedDay+extra;
+    daily.push({date:d,done,work,baseline,capacity,extra,expected:expectedDay,short:short(d),
+      ...bucket(d),potential:done+work,forecast:forecastDay,
+      target:monthPlan?Math.max(0,monthPlan-prior)/Math.round((end-ts)/DAY):null});
+    prior+=forecastDay;
   }
   const forecast=fact+expected+additional;
-  return {version:4,conflictGroups,conflictExpected,blockedExpected,conflictOverdue,conflicts,conflictNet,monthRisk,date,month,asOf:day(today-DAY),computedAt:new Date(now).toISOString(),
+  return {version:5,overdueExpected,conflictGroups,conflictExpected,blockedExpected,conflictOverdue,conflicts,conflictNet,monthRisk,date,month,asOf:day(today-DAY),computedAt:new Date(now).toISOString(),
     monthPlan,daysLeft,donePast,fact,booked,secured:fact+booked,expected,risk:booked-expected,
     overdue,unassigned,carryOver,additional,forecast,pace,recentDays,daily,
     gap:monthPlan?forecast-monthPlan:null,deficit:monthPlan?Math.max(0,monthPlan-fact-booked):null,
