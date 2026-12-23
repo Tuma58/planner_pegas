@@ -32,7 +32,7 @@ test('Старая сессия переживает миграцию и сбо�
 });
 
 test('API токена: только согласованное чтение и два вида предложений',()=>{
-  for (const path of ['/api/reports','/api/agent/v1/whoami','/api/expenses','/api/arm','/api/fleet-inventory']) {
+  for (const path of ['/api/revenue-forecast','/api/revenue-forecast.xlsx','/api/reports','/api/agent/v1/whoami','/api/expenses','/api/arm','/api/fleet-inventory']) {
     assert.equal(agentScopeFor('GET',path),'agent:read');
     for (const method of ['PUT','PATCH','DELETE','POST']) assert.equal(agentScopeFor(method,path),null);
   }

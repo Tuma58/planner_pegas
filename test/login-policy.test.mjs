@@ -97,6 +97,11 @@ test('До чтения тела запроса: запрет, журнал бе
     const pat={authorization:'Bearer '+token};
     assert.equal((await get('/api/agent/v1/whoami',pat)).status,200);
     assert.equal((await get('/api/trailers-registry',pat)).status,200);
+    for(const url of ['/api/revenue-forecast','/api/revenue-forecast?details=1','/api/revenue-forecast.xlsx']){
+      assert.equal((await get(url,pat)).status,200);
+      assert.equal((await post(url,{},pat)).status,403);
+    }
+    assert.equal((await get('/api/revenue-forecast/private',pat)).status,403);
     assert.equal((await get(root,pat)).status,403);
     assert.equal((await get('/api/admin/agent-tokens',pat)).status,403);
     assert.equal((await get(root,{...admin,authorization:'Bearer pln_invalid'})).status,401);

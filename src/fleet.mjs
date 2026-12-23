@@ -48,9 +48,9 @@ export function migrateFleet(db) {
 
 export function registry(db) {
   const trucks = db.prepare(`SELECT v.id,v.plate,v.status,v.trailer_plate,v.in_since,v.out_since,
-    v.type_id,t.name type_name FROM vehicles v LEFT JOIN vehicle_types t ON t.id=v.type_id ORDER BY v.plate`).all();
+    v.type_id,t.name type_name FROM vehicles v LEFT JOIN vehicle_types t ON t.id=v.type_id WHERE v.sold_on IS NULL ORDER BY v.plate`).all();
   const trailers = db.prepare(`SELECT tr.plate,tr.fleet_uid,tr.out_since,tr.model,tr.type_id,t.name type_name
-    FROM trailers tr LEFT JOIN vehicle_types t ON t.id=tr.type_id ORDER BY tr.plate`).all();
+    FROM trailers tr LEFT JOIN vehicle_types t ON t.id=tr.type_id WHERE tr.sold_on IS NULL ORDER BY tr.plate`).all();
   const groups = new Map();
   function group(key) {
     if (!groups.has(key)) groups.set(key,{cards:[],holders:[]});
@@ -90,6 +90,10 @@ export function registry(db) {
 export function projectCrews(db, crews) {
   if (!Object.keys(crews).length) return;
   const {trucks,groups}=registry(db);
+  const sold=db.prepare(`SELECT id,plate,coalesce(out_since,substr(updated_at,1,10),sold_on) stop
+    FROM vehicles WHERE sold_on IS NOT NULL`).all();
+  const soldById=new Map(sold.map(v=>[v.id,v.stop]));
+  const soldByPlate=new Map(sold.map(v=>[plateKey(v.plate),v.stop]));
   const byId=new Map(trucks.map(v=>[v.id,v]));
   const byPlate=new Map();
   for(const v of trucks){
@@ -97,6 +101,11 @@ export function projectCrews(db, crews) {
     byPlate.set(key,byPlate.has(key)?null:v);
   }
   for (const crew of Object.values(crews)) for (const row of crew.ts || []) {
+    const stop=row.vehicleId ? soldById.get(row.vehicleId) : soldByPlate.get(plateKey(row.tyagach));
+    if (stop) {
+      if (!row.out || row.out>stop) row.out=stop;
+      continue;
+    }
     const v=row.vehicleId ? byId.get(row.vehicleId) : byPlate.get(plateKey(row.tyagach));
     if (v) {
       const group=groups.get(trailerKey(v.trailer_plate));
@@ -222,6 +231,9 @@ export function moveTrailer(db, body, actor, plan=null) {
 // No event is invented for the original assignment.
 export function fleetTimeline(db) {
   const {trucks,groups,revision}=registry(db);
+  // Архивные дорожки нужны истории перецепок и карточкам завершённых рейсов.
+  const sold=db.prepare('SELECT id,plate,status,trailer_plate FROM vehicles WHERE sold_on IS NOT NULL').all();
+  trucks.push(...sold);
   const current=Object.create(null), lanes=Object.create(null), byId=new Map(), history=new Map();
   for (const v of trucks) {
     const group=groups.get(trailerKey(v.trailer_plate));
@@ -273,6 +285,7 @@ export function fleetTimeline(db) {
       lane.push({from:at,to:null,trailer:plate===target?m.trailer_plate:'',planned:true});
     }
   }
+  for (const v of sold) delete current[v.plate];
   return {asOf:new Date().toISOString(),current,lanes,revision};
 }
 

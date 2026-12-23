@@ -660,6 +660,17 @@ const repairOn=(t,r)=>REPAIRS[plateKey(t.tyagach)]?.has(dayIso(r)) || false;
 
 /* ---------- отрисовка графика ---------- */
 let selected=new Set(), view=[], DAYS=[];
+const plByName=new Map();
+const plName=s=>String(s).trim().toUpperCase().replaceAll('Ё','Е').replace(/\s+/g,' ');
+if(NATIVE) document.addEventListener('planner-pl',event=>{
+  plByName.clear();
+  for(const d of event.detail){
+    const name=plName(d.name);
+    if(!plByName.has(name))plByName.set(name,[]);
+    plByName.get(name).push(d);
+  }
+  if(DAYS.length)renderGrid();
+});
 /* Компакт (18.09, решение руководителя): в обзор помещается целый месяц.
    Прицеп, тип, экипаж, филиал и «кто менял» живут в подсказках ячеек;
    редактирование филиала — на вкладке «Закрепление». */
@@ -816,12 +827,15 @@ function renderGrid(){
       layers.forEach((lay,li)=>{
         const ov=overInfo(dr,lay,DAYS);
         const cells=DAYS.map((r,i)=>{
-          const code=cget(dr,lay,r);
+          const stored=cget(dr,lay,r);
+          const iso=r.mk+'-'+String(r.n).padStart(2,'0');
+          const pl=lay==='fact'&&!dr.vac?(plByName.get(plName(dr.fio))||[]).filter(d=>d.from<=iso&&d.through>=iso):[];
+          const code=stored||(pl.length?'в':'');
           const we=(r.wd===0||r.wd===6)?' we':'';
           const td=(r.mk===TODAY.mk && r.n===TODAY.d)?' today':'';
           const cf=(lay==='plan'&&bad[ri+':'+i])?' conflict':'';
           const ox=ov.over[i]? ' overday':'';
-          const ttl= ov.over[i]
+          const ttl= pl.length?' title="ПЛ 1С · '+safeFleet(pl.map(d=>d.label).join(', '))+'" style="box-shadow:inset 0 -3px #158779"':ov.over[i]
             ? ` title="${ov.over[i]}-й день сверх вахты ${dr.rezhim} — подлежит доплате"`
             : (bad[ri+':'+i]?` title="${bad[ri+':'+i]}"`:'');
           return `<td class="day ${cls(code)}${we}${td}${cf}${ox}" data-r="${ri}" data-i="${i}" data-l="${lay}" data-did="${dr.id}"${ttl}>${code}</td>`;

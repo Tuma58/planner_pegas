@@ -5,9 +5,9 @@
 | Ветка | Ответственный | Upstream | База знаний и подключение |
 |---|---|---|---|
 | `dev-1` | @daryanikulina | `origin/dev-1` | [Процессы](docs/dev-1/knowledge.md) · [Windows](docs/dev-1/windows.md) |
-| `dev-2` | Новый разработчик, логин пока не назначен | `origin/dev-2` | [Процессы](docs/dev-2/knowledge.md) · [Windows](docs/dev-2/windows.md) |
+| `dev-2` | @Levbazuev | `origin/dev-2` | [Процессы](docs/dev-2/knowledge.md) · [Windows](docs/dev-2/windows.md) |
 
-Назначения организационные. Для dev-2 уточни личный логин у разработчика и сравни с `gh api user --jq .login`. Проверь право записи через `gh api repos/Tuma58/planner_pegas --jq .permissions.push`. Чужую учётную запись не используй. Не путай dev-2 с локальной agent/dev-2. Если ветка или upstream отличаются от поручения, сообщи расхождение до любых изменений.
+Назначения организационные. Для dev-2 проверь, что `gh api user --jq .login` возвращает `Levbazuev` без учёта регистра. Проверь право записи через `gh api repos/Tuma58/planner_pegas --jq .permissions.push`. Чужую учётную запись не используй. Не путай dev-2 с локальной agent/dev-2. Если ветка или upstream отличаются от поручения, сообщи расхождение до любых изменений.
 
 ## Начало сеанса
 

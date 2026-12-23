@@ -1,7 +1,7 @@
 import {periodAnalysis} from './assistant-analysis.mjs';
 import {reportSnapshot,transitHours} from './planner-service.mjs';
 import {mileageReport} from './mileage-report.mjs';
-import {planNetForPeriod} from './money.mjs';
+import {forecastMonth,planNetForPeriod} from './money.mjs';
 import {incidentsSummary} from './incidents.mjs';
 import {expensesSummary} from './expenses.mjs';
 
@@ -201,15 +201,9 @@ export function buildPeriod(db,{from,to,base,calc={},categories,now=Date.now()})
   const start=r.today.slice(0,7)+'-01';
   if(r.to>=start){
     const elapsed=length(start,r.today)-1;
-    const end=day(Date.UTC(+start.slice(0,4),+start.slice(5,7),1));
-    const daysLeft=length(r.today,end)-1;
-    const monthPlan=planNetForPeriod(ctx.plans,start,end);
-    const full=r.from===start&&r.to===shift(r.today,-1);
-    const monthKm=full?r.km:mileageReport(db,start,r.today).rawKm;
-    const donePast=full?r.factNet:reportSnapshot(db,start,r.today).rawNetRevenue;
-    const forecast=donePast/elapsed*(daysLeft+elapsed);
-    r.forecast={asOf:shift(r.today,-1),monthKm,kmPerDay:monthKm/elapsed,projectedKm:monthKm/elapsed*(daysLeft+elapsed),month:start.slice(0,7),monthPlan,forecast,daysLeft,donePast,
-      gap:monthPlan?forecast-monthPlan:null,needPerDay:monthPlan?Math.max(0,monthPlan-donePast)/daysLeft:null};
+    const f=forecastMonth(db,now);
+    const monthKm=r.from===start&&r.to===f.asOf?r.km:mileageReport(db,start,r.today).rawKm;
+    r.forecast={...f,monthKm,kmPerDay:monthKm/elapsed,projectedKm:monthKm/elapsed*(f.daysLeft+elapsed)};
   }
   r.rows=rowsFor(r);
   r.notes=periodAnalysis(r,fmt).map(f=>f.text);
@@ -217,9 +211,8 @@ export function buildPeriod(db,{from,to,base,calc={},categories,now=Date.now()})
   r.notice=r.requestedTo!==r.to?'Выбрано по '+r.requestedTo+'. Включены только завершённые сутки по '+r.to+'.':'';
   if(r.forecast){
     const f=r.forecast;
-    const money=(n,k)=>fmt(n,0)+' ₽ ('+fmt(divide(n,k))+' ₽/км)';
-    r.outlook='Прогноз '+f.month+' по темпу с начала месяца по '+f.asOf+' · '+money(f.forecast,f.projectedKm)+
-      (f.monthPlan?' из '+money(f.monthPlan,f.projectedKm)+'. Нужно '+money(f.needPerDay,f.kmPerDay)+'/сут, осталось '+f.daysLeft+' дн.':' · план не задан');
+    r.outlook='Прогноз '+f.month+' без НДС · '+fmt(f.forecast,0)+' ₽'+
+      (f.monthPlan?' · '+(f.gap>=0?'+':'')+fmt(f.gap,0)+' ₽ к плану':' · план не задан');
   }
   r.methods=[
     '₽/км — на весь физический пробег. План на фактические км, прогноз на ожидаемые км месяца. Без НДС.',

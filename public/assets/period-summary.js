@@ -1,3 +1,4 @@
+import {forecastLine,wireForecast} from './revenue-forecast.js';
 import {api,escapeHtml as esc,toast} from './api.js';
 
 const fmt=(x,n=2)=>Number.isFinite(x)?x.toLocaleString('ru-RU',{maximumFractionDigits:n}):'—';
@@ -46,7 +47,7 @@ function display(box,r){
     <small class="muted">Без НДС · ₽/км на весь пробег · Δ в единицах показателя</small>
     <p>${esc(kpis.join('  ·  '))}</p>
     <p>Нарушения / проверено · погрузка ${r.latePick}/${r.pickFacts} · выгрузка ${r.lateUnload}/${r.lateFacts} · транзит ${r.slow}/${r.transitFacts}</p>
-    ${r.outlook?'<p>'+esc(r.outlook)+'</p>':''}
+    ${r.forecast?forecastLine(r.forecast):''}
     <strong>Внутренний помощник · выводы и действия</strong>
     ${r.notes.slice(0,3).map(n=>'<p style="margin:5px 0">'+esc(n)+'</p>').join('')}
     ${r.notes.length>3?section('Ещё рекомендации',r.notes.slice(3).map(n=>'<p>'+esc(n)+'</p>').join('')):''}
@@ -57,6 +58,7 @@ function display(box,r){
     ${section('ТС · движение и потери времени','<div id="briefCars"></div>')}
     ${section('Рейсы · опоздания и транзит','<div id="briefTrips"></div>')}
     ${section('Как считаем',r.methods.map(t=>'<p>'+esc(t)+'</p>').join(''))}`;
+  wireForecast(box,r.forecast);
   box.querySelector('#briefCopy').onclick=async()=>{
     try {await navigator.clipboard.writeText(r.text);toast('Сводка скопирована');}
     catch {toast('Браузер не разрешил копирование','error');}

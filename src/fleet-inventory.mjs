@@ -8,8 +8,8 @@ function grouped(db,sql) {
 export function fleetInventory(db, money) {
   const trucks = db.prepare(`SELECT v.id,v.plate,v.status,v.in_since,v.external_id,v.trailer_plate,
     v.driver_name,c.sts_number,c.vin,t.pilot_number FROM vehicles v
-    LEFT JOIN vehicle_cards c ON c.vehicle_id=v.id LEFT JOIN vehicle_trackers t ON t.vehicle_id=v.id`).all();
-  const trailers = db.prepare('SELECT plate,model,out_since,sts_number,vin FROM trailers').all();
+    LEFT JOIN vehicle_cards c ON c.vehicle_id=v.id LEFT JOIN vehicle_trackers t ON t.vehicle_id=v.id WHERE v.sold_on IS NULL`).all();
+  const trailers = db.prepare('SELECT plate,model,out_since,sts_number,vin FROM trailers WHERE sold_on IS NULL').all();
   const trips = grouped(db,"SELECT vehicle_id id,count(*) n FROM trips WHERE status<>'rejected' GROUP BY vehicle_id");
   const motion = grouped(db,'SELECT vehicle_id id,max(day) day FROM vehicle_daily_runs WHERE km>0 OR can_km>0 GROUP BY vehicle_id');
   const costs = money ? grouped(db,'SELECT vehicle_id id,sum(amount) amount FROM expenses GROUP BY vehicle_id') : new Map();
