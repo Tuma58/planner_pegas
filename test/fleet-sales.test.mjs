@@ -104,3 +104,16 @@ test('Закрытие путевого и снятие закрепления �
   assert.equal(salesArchive(db).length,0);
   assert.equal(db.prepare("SELECT status FROM vehicles WHERE id=?").get(id).status,'work');
 });
+
+test('Продажа не стирает пройденный пробег дня продажи и не добавляет будущие дни',t=>{
+  const {db,sell}=setup(t);
+  db.prepare("INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,unloaded_at,distance_km,revenue_vat,status) SELECT 'sale-morning',?,id,id,?,?,?,120,5000,'done' FROM zones LIMIT 1").run(id,today+'T03:00:00.000Z',today+'T07:00:00.000Z',today+'T07:00:00.000Z');
+  db.prepare("INSERT INTO vehicle_daily_runs(vehicle_id,day,km,can_km) VALUES(?,?,?,?)").run(id,today,120,120);
+  const before=mileageReport(db,today,offset(1),id);
+  assert.equal(before.totalKm,120);
+  const fund=reportSnapshot(db,today,offset(1)).vehicles;
+  sell();
+  assert.equal(reportSnapshot(db,today,offset(1)).vehicles,fund-1);
+  assert.equal(mileageReport(db,today,offset(1),id).totalKm,120);
+  assert.equal(mileageReport(db,offset(1),offset(2),id).totalKm,0);
+});
