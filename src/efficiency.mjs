@@ -1,3 +1,4 @@
+import {workingFleetForPeriod} from './fleet-period.mjs';
 // ── Проект «Повышение эффективности» (запуск руководителя 09.10) ──
 // Данные презентации за произвольный период + выпуски (пятница 08:00 —
 // неделя, 23:59 последнего дня — месяц) с планом недели и сверкой
@@ -36,7 +37,7 @@ export function effPeriodData(db, from, to, parkFn) {
   for (const d of seenDays) dayCount[new Date(d + 'T00:00:00Z').getUTCDay()] += 1;
   const wkDays = dayCount[1] + dayCount[2] + dayCount[3] + dayCount[4] + dayCount[5];
   const weDays = dayCount[0] + dayCount[6];
-  const fleet = db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='work'`).get().c;
+  const fleet = workingFleetForPeriod(db,from,to);
   const days = Math.max(1, Math.round((Date.parse(to) - Date.parse(from)) / 864e5));
   const downtime = {};
   for (const row of db.prepare(`SELECT kind,

@@ -125,8 +125,9 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
       return {day,km,source,reason,quality,distribution:o?.distribution,trips:t?.trips||[],warnings};
     });
     allocateLegs(expanded,active);
-    const details=expanded.filter(d=>d.day>=fromDay && d.day<toDayExcl && (!v.in_since || d.day>=v.in_since));
-    if(v.status==='out' && !details.some(d=>d.km!==null || d.trips.length)) continue;
+    const details=expanded.filter(d=>d.day>=fromDay && d.day<toDayExcl && (!v.in_since || d.day>=v.in_since) && (!v.sold_on || d.day<v.sold_on));
+    if(v.sold_on && !details.length) continue;
+    if((v.sold_from_status || v.status)==='out' && !details.some(d=>d.km!==null || d.trips.length)) continue;
     const coverage={};
     details.forEach(d=>{
       const row=daily[(midnight(d.day)-from)/DAY];

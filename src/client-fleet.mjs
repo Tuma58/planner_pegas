@@ -1,3 +1,4 @@
+import {workingFleetForPeriod} from './fleet-period.mjs';
 // Отчёт «Машино-ёмкость клиентов»: сколько машин парка фактически занимает
 // каждый клиент и как у него складывается круг (заказ руководителя 28.10).
 //
@@ -93,7 +94,7 @@ export function clientFleetData(db, from, to) {
     };
   }).sort((a, b) => b.vehicles - a.vehicles);
 
-  const fleet = db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='work'`).get().c;
+  const fleet = workingFleetForPeriod(db,from,to);
   return {
     from, to, days, fleet,
     clients,

@@ -237,7 +237,7 @@ export function docsOf(card, todayDay, warnDays) {
 }
 
 const parkVehicles = db => db.prepare(`SELECT v.id, v.plate FROM vehicles v
-  WHERE v.out_since IS NULL ORDER BY v.plate`).all();
+  WHERE v.sold_on IS NULL AND v.out_since IS NULL ORDER BY v.plate`).all();
 const cardMap = db => new Map(db.prepare('SELECT * FROM vehicle_cards').all().map(row => [row.vehicle_id, row]));
 const settingsOpts = (db, opts) => {
   if (opts.horizonDays != null && opts.warnDays != null) return opts;
@@ -284,7 +284,7 @@ export function docsDueAll(db, opts = {}) {
 
 // ── Карточка целиком ──
 export function vehicleCard(db, vehicleId, opts = {}) {
-  const vehicle = db.prepare(`SELECT v.id, v.plate, v.model, v.trailer_plate, v.driver_name, v.status, v.out_since, v.in_since,
+  const vehicle = db.prepare(`SELECT v.id, v.plate, v.model, v.trailer_plate, v.driver_name, v.status, v.sold_on, v.out_since, v.in_since,
     t.name AS type_name FROM vehicles v LEFT JOIN vehicle_types t ON t.id=v.type_id WHERE v.id=?`).get(vehicleId);
   if (!vehicle) return null;
   const o = settingsOpts(db, opts);
@@ -317,7 +317,7 @@ export function vehicleCard(db, vehicleId, opts = {}) {
     vehicle: { id: vehicle.id, plate: vehicle.plate, model: vehicle.model || '', type: vehicle.type_name || '',
       trailerPlate: vehicle.trailer_plate || '', trailerModel: trailer?.model || '', driver: vehicle.driver_name || '',
       pilot:pilot?.pilot_number || '',imei:opts.showImei ? pilot?.imei : undefined,inSince:vehicle.in_since,
-      status: vehicle.status, outSince: vehicle.out_since || null },
+      status: vehicle.sold_on ? 'sold' : vehicle.status, outSince: vehicle.out_since || null },
     card: Object.fromEntries(Object.keys(CARD_FIELDS).map(key => [key, card?.[key] ?? null])),
     updatedAt: card?.updated_at || null, updatedBy: card?.updated_by_name || '',
     to: toStatusOf(db, vehicleId, card, { nowMs, horizonDays: o.horizonDays }),
@@ -358,6 +358,8 @@ export function normalizeCardPatch(body = {}) {
 import { plateKey } from './fleet-registration.mjs';
 export function saveVehicleCard(db, vehicleId, body, userName, at = new Date().toISOString()) {
   if (!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(vehicleId)) return { ok: false, status: 404, error: 'Машина не найдена' };
+  if (db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(vehicleId)?.sold_on)
+    return {ok:false,status:409,error:'Проданное ТС доступно только для просмотра'};
   const { patch, error } = normalizeCardPatch(body);
   if (error) return { ok: false, status: 422, error };
   const before = db.prepare('SELECT * FROM vehicle_cards WHERE vehicle_id=?').get(vehicleId) || {};
@@ -417,7 +419,7 @@ export async function vehicleCardApi(ctx) {
     const expenses=ctx.expensesAccess?.(user,settings) && access.money==='full'
       ? db.prepare('SELECT spent_on,amount,vat FROM expenses WHERE vehicle_id=? ORDER BY spent_on DESC LIMIT 10').all(rest)
       : undefined;
-    json(response, 200, { ...card,recent,expenses,canWrite: rights.write });
+    json(response, 200, { ...card,recent,expenses,canWrite: rights.write && card.vehicle.status!=='sold' });
     return true;
   }
   if (request.method === 'PATCH') {

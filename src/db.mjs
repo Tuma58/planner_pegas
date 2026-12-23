@@ -538,6 +538,8 @@ function migrateColumns(db) {
   // возврате в работу очищается; график читает её мостом достройки.
   ensure('vehicles', 'in_since', 'TEXT');
   ensure('vehicles', 'out_since', 'TEXT');
+  ensure('vehicles', 'sold_on', 'TEXT');
+  ensure('vehicles', 'sold_from_status', 'TEXT');
   // Модели техники (заказ руководителя 05.11): модель тягача — на сцепке;
   // модель прицепа — ниже, после создания справочника прицепов.
   ensure('vehicles', 'model', 'TEXT');
@@ -1405,6 +1407,7 @@ function migrateColumns(db) {
   // Жизненный цикл прицепа: выведенный (продан/списан) не предлагается
   // перецепке и не вписывается в сцепку; вывод — только у отцепленного.
   ensure('trailers', 'out_since', 'TEXT');
+  ensure('trailers', 'sold_on', 'TEXT');
   // Модель прицепа (05.11): живёт на прицепе, как тип — при перецепке
   // уезжает вместе с ним. Посев из выгрузки ССТС разовым скриптом.
   ensure('trailers', 'model', 'TEXT');

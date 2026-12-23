@@ -116,8 +116,9 @@ export function plAttendance(db,driver,day,hand,matches){
 export function inspect(db,now){
   const rows=docs(db).sort((a,b)=>a.start.localeCompare(b.start)||a.key.localeCompare(b.key));
   if(!rows.length)return rows;
-  const vehicles=db.prepare('SELECT id,plate,trailer_plate FROM vehicles').all();
-  const trailers=unique(db.prepare('SELECT plate FROM trailers').all(),x=>trailerKey(x.plate));
+  const vehicles=db.prepare('SELECT id,plate,trailer_plate,sold_on FROM vehicles').all();
+  const sold=new Map(vehicles.filter(v=>v.sold_on).map(v=>[v.id,v.sold_on]));
+  const trailers=unique(db.prepare('SELECT plate,sold_on FROM trailers').all(),x=>trailerKey(x.plate));
   const prev=new Map(),active=[],launch=launchDay(db);
   for(const d of rows){
     d.issues=[];
@@ -127,6 +128,8 @@ export function inspect(db,now){
     if(!d.driverId)d.issues.push('Водитель не найден однозначно');
     if(!d.vehicleId)d.issues.push('ТС не найдено однозначно');
     if(!k||!trailers.get(k))d.issues.push('Проверьте прицеп');
+    if(sold.has(d.vehicleId) && sold.get(d.vehicleId)<=msk(d.start))d.issues.push('Тягач продан');
+    if(trailers.get(k)?.sold_on && trailers.get(k).sold_on<=msk(d.start))d.issues.push('Прицеп продан');
     if(!d.end&&d.plan&&d.plan<=now)d.issues.push('Плановое возвращение прошло, нет показания возврата');
     if(d.km0==null||d.end&&d.km1==null)d.issues.push('Нет показаний спидометра');
     if(d.km1!=null&&d.km0!=null&&d.km1<d.km0)d.issues.push('Пробег отрицательный');

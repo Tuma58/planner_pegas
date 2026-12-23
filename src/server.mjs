@@ -1,6 +1,8 @@
+import {workingFleetForPeriod} from './fleet-period.mjs';
 import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
 import {hourTotals, cascadePercent} from './report-hours.mjs';
+import {saleDay,salesArchive,sellFleetUnit} from './fleet-sales.mjs';
 import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
@@ -584,7 +586,7 @@ function listVehicles() {
   const {groups}=registry(db);
   return db.prepare(`SELECT v.*,vt.name type_name,z.name zone_name,z.color zone_color
     FROM vehicles v JOIN vehicle_types vt ON vt.id=v.type_id
-    LEFT JOIN zones z ON z.id=v.zone_id ORDER BY v.plate`).all()
+    LEFT JOIN zones z ON z.id=v.zone_id WHERE v.sold_on IS NULL ORDER BY v.plate`).all()
     .map(vehicle => {
       const g=groups.get(trailerKey(vehicle.trailer_plate));
       const card=g && !g.problem ? g.cards[0] : null;
@@ -8319,7 +8321,6 @@ function defaultThemeFor(userId) {
 // цифрами жили отчёт руководителя /ops-report и ежедневная сводка в ТГ.
 function parkReportData(from, to, facts = opsRevenueFacts(db, from, to)) {
   const hourDays = fleetHourDays(db, from, to);
-  const fleet = db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='work'`).get().c;
   // Живые нормативы работы экипажа (crew-fund.mjs): Vтех по CAN и
   // закладка ворот из транзита — общая точка с профилем водителей.
   const { vtech, gateNormH } = crewNorms(db);
@@ -8441,7 +8442,7 @@ function parkReportData(from, to, facts = opsRevenueFacts(db, from, to)) {
     const fundWait = Math.max(0, crewFund - fund.work - fund.restRoad
       - fund.loadOver - fund.unloadOver - transferNetH);
     const ceiling = Number(settingsObject(db).calculation?.kipCeilingPct ?? 67) / 100;
-    return { from: a, to: b, days, fleet, adi, hours, basis,
+    return { from: a, to: b, days, fleet:workingFleetForPeriod(db,a,b), adi, hours, basis,
       rev: Math.round(rev), rawNetRevenue: rev, trips: n,
       lineH: Math.round(basis.work), prodH: Math.round(prod), custH: Math.round(cust),
       remH: Math.round(hours.repair), noDrvH: Math.round(hours.noDriver + hours.shift),
@@ -10944,6 +10945,8 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, 'trips:write');
     if (!user) return;
     const trip = normalizeTrip(await readJson(request));
+    if (db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(trip.vehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     const id = randomUUID();
     db.prepare(`INSERT INTO trips(id,vehicle_id,order_id,customer_name,from_zone_id,to_zone_id,
       from_point,to_point,starts_at,ends_at,distance_km,revenue_vat,status,rejection_reason,
@@ -10990,6 +10993,9 @@ async function api(request, response, url) {
     // в подготовку к выходу, иначе задание на вывод на линию диспетчеру
     // не приходит и машина числится «в пути» без единой отметки.
     const vehicleReplaced = body.vehicleId && body.vehicleId !== current.vehicle_id;
+    if ((vehicleReplaced || ['plan','run'].includes(body.status)) &&
+        db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(body.vehicleId || current.vehicle_id)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     const backToPrep = vehicleReplaced && body.status === undefined &&
       current.status === 'run' && !tripHasMovementFacts(db, current);
     const merged = normalizeTrip({
@@ -12741,6 +12747,8 @@ async function api(request, response, url) {
     const current = db.prepare('SELECT * FROM drivers WHERE id=?').get(match[0]);
     if (!current) return errorJson(response, 404, 'Водитель не найден');
     const vehicleId = 'vehicleId' in body ? (body.vehicleId || null) : current.vehicle_id;
+    if (vehicleId && db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(vehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     const status = body.status ?? current.status;
     if (!['active', 'vacation', 'sick', 'fired'].includes(status)) {
       return errorJson(response, 422, 'Некорректный статус водителя');
@@ -12883,6 +12891,18 @@ async function api(request, response, url) {
     return json(response,200,{items});
   }
 
+  if (pathname === '/api/fleet-sales' && ['GET','POST'].includes(request.method)) {
+    const user = requirePermission(request,response,'planner:read');
+    if (!user) return;
+    if (request.method==='GET') return json(response,200,{today:saleDay(),items:salesArchive(db)});
+    const body=await readJson(request);
+    const access=accessOf(db,user);
+    const allowed=hasPermission(user,'fleet:write') && (access.legacy || access.views.includes('resource'));
+    const result=sellFleetUnit(db,body,user,allowed,requestIp(request));
+    if (body.kind==='truck') invalidateDraftsForVehicle(body.id);
+    return json(response,200,result);
+  }
+
   const annul = route(/^\/api\/vehicles\/([^/]+)\/annul$/, pathname);
   if ((annul && ['GET','POST'].includes(request.method)) ||
       (pathname === '/api/trailers/merge' && request.method === 'POST')) {
@@ -12968,6 +12988,7 @@ async function api(request, response, url) {
     const body = await readJson(request);
     const current = db.prepare('SELECT * FROM vehicles WHERE id=?').get(match[0]);
     if (!current) return errorJson(response, 404, 'ТС не найдено');
+    if (current.sold_on) return errorJson(response,409,'ТС продано. Карточка в архиве');
     if (body.plate !== undefined && body.plate !== current.plate) {
       const invalid = checkTruck(db,body.plate,current.id);
       if (invalid) return errorJson(response,409,invalid);
@@ -12992,8 +13013,8 @@ async function api(request, response, url) {
     const patchTrailer=body.trailerPlate===undefined ? current.trailer_plate || '' :
       db.prepare('SELECT plate FROM trailers WHERE plate=?').get(body.trailerPlate || '')?.plate || canonTrailerPlate(body.trailerPlate);
     fleetTransaction(db,()=>{
-      const latest=db.prepare('SELECT updated_at,trailer_plate FROM vehicles WHERE id=?').get(current.id);
-      if(!latest || latest.updated_at!==current.updated_at || (body.expectedUpdated && latest.updated_at!==body.expectedUpdated))
+      const latest=db.prepare('SELECT updated_at,trailer_plate,sold_on FROM vehicles WHERE id=?').get(current.id);
+      if(!latest || latest.sold_on || latest.updated_at!==current.updated_at || (body.expectedUpdated && latest.updated_at!==body.expectedUpdated))
         throw Object.assign(new Error('Карточка обновлена другим пользователем'),{status:409});
       const replacing=trailerKey(current.trailer_plate)!==trailerKey(patchTrailer);
       if (body.expectedTrailer!==undefined && trailerKey(body.expectedTrailer)!==trailerKey(current.trailer_plate))
@@ -13715,8 +13736,9 @@ async function api(request, response, url) {
     if (!user) return;
     const body = await readJson(request);
     const plate = decodeURIComponent(match[0]).trim();
-    const trailer = db.prepare('SELECT plate, out_since FROM trailers WHERE plate=?').get(plate);
+    const trailer = db.prepare('SELECT plate, out_since,sold_on FROM trailers WHERE plate=?').get(plate);
     if (!trailer) return errorJson(response, 404, 'Прицеп не найден в реестре');
+    if (trailer.sold_on) return errorJson(response,409,'Прицеп продан. Карточка в архиве');
     const g=registry(db).groups.get(trailerKey(plate));
     if(g?.problem && !(body.outSince==='' && g.cards.length===1 && g.holders.length<=1))
       return errorJson(response,409,g.problem+' · сначала сверка в инвентаризации');
@@ -13990,7 +14012,7 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, 'fleet:write');
     if (!user) return;
     const body = await readJson(request);
-    if (!body.vehicleId || !db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(body.vehicleId)) {
+    if (!body.vehicleId || !db.prepare('SELECT 1 FROM vehicles WHERE id=? AND sold_on IS NULL').get(body.vehicleId)) {
       return errorJson(response, 422, 'Укажите машину');
     }
     if (!REPAIR_PURPOSES.includes(String(body.purpose))) {
@@ -14108,6 +14130,8 @@ async function api(request, response, url) {
     const user = requirePermission(request, response, permission);
     if (!user) return;
     const body = await readJson(request);
+    if (body.vehicleId && db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(body.vehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     if (!body.vehicleId || !body.addressId) {
       return errorJson(response, 422, 'Укажите ТС и точку назначения');
     }
@@ -14275,6 +14299,8 @@ async function api(request, response, url) {
       endsAt = trip.unloaded_at || trip.ends_at;
     }
     if (!vehicleId || !startsAt) return errorJson(response, 422, 'Укажите ТС и начало периода');
+    if (db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(vehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     const fill = waybillAutofill(vehicleId, startsAt, endsAt);
     const year = Number(String(startsAt).slice(0, 4));
     const number = (db.prepare('SELECT MAX(number) n FROM waybills WHERE year=?').get(year)?.n || 0) + 1;
@@ -14387,6 +14413,8 @@ async function api(request, response, url) {
     const body = await readJson(request);
     if (!canCreateDisposition(user, body)) return errorJson(response, 403, 'Изменение ресурса недоступно');
     const allowed = new Set(['reserve', 'repair', 'no_driver', 'shift', 'out', 'base_visit']);
+    if (body.vehicleId && db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(body.vehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     if (!body.vehicleId || !allowed.has(body.kind)) {
       return errorJson(response, 422, 'ТС и вид диспозиции обязательны');
     }
@@ -14453,6 +14481,8 @@ async function api(request, response, url) {
       return errorJson(response, 422, 'Некорректный интервал');
     }
     const patchVehicleId = body.vehicleId ?? current.vehicle_id;
+    if (db.prepare('SELECT sold_on FROM vehicles WHERE id=?').get(patchVehicleId)?.sold_on)
+      return errorJson(response,409,'ТС продано');
     const patchAddressId = kind === 'repair'
       ? ('addressId' in body ? (body.addressId || null) : current.address_id) : null;
     const patchRepairKm = patchAddressId
@@ -15332,7 +15362,7 @@ async function api(request, response, url) {
       critical, rejected, conflicts: conflictItems, rejectedOrders, returnedOrders, delayed,
       transferGaps,
       unavailableVehicles: db.prepare(`SELECT status,COUNT(*) count FROM vehicles
-        WHERE status<>'work' GROUP BY status`).all()
+        WHERE status<>'work' AND sold_on IS NULL GROUP BY status`).all()
     });
   }
 
@@ -16345,7 +16375,8 @@ async function api(request, response, url) {
           AND COALESCE(t.unloaded_at,t.ends_at)>=? AND COALESCE(t.unloaded_at,t.ends_at)<?
           AND (julianday(COALESCE(t.unloaded_at,t.ends_at))-julianday(t.starts_at))*24 BETWEEN 1 AND 240
           AND t.distance_km / ((julianday(COALESCE(t.unloaded_at,t.ends_at))-julianday(t.starts_at))*24) BETWEEN 5 AND 80) th
-      FROM vehicles v WHERE v.status='work'`).all(from, to, from, to, from, to, from, to, from, to)
+      FROM vehicles v WHERE v.status='work' OR (v.sold_from_status='work' AND v.sold_on>?)
+      `).all(from, to, from, to, from, to, from, to, from, to,from)
       .map(row => ({ plate: row.plate, driver: row.driver_name,
         tech: row.gh > 3 ? Math.round(row.gkm / row.gh * 10) / 10 : null,
         maxSpeed: row.gmax || null,
