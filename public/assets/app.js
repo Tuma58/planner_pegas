@@ -1,3 +1,4 @@
+import {plCard} from './pl.js';
 import { editFleetVehicle } from './fleet-editor.js';
 import { api, attachSearch, escapeHtml, formatDate, formatDateTime, formValues, logout, money, routeLabel, setTimeZone, setupTheme, timeZone, toLocalInput, toast, transitHours, wireSelectSearch, tripBusyUntilMs, tripBusyFromMs, captureViewScroll, restoreViewScroll, windowWarningModal, setMoneyHidden } from './api.js';
 import { renderGeoMap } from './map.js';
@@ -30,7 +31,7 @@ import { renderRelease } from './release.js';
 import { renderTripDocs } from './trip-docs.js';
 import { renderSafety } from './safety.js';
 import { renderBridge } from './bridge.js';
-import { renderToBoard } from './vehicle-card.js';
+import { openVehicleCard, renderToBoard } from './vehicle-card.js';
 import { renderPayroll } from './payroll.js';
 import { renderCrm, renderPayments } from './crm.js';
 import { renderParts } from './parts.js';
@@ -1316,7 +1317,7 @@ function renderMain() {
   const isResource = state.view === 'resource';
   // Нативный график (сессия 4): перед перерисовкой любого другого вида
   // живой узел графика паркуется в body, иначе innerHTML его снесёт.
-  if (!(isResource && (state.resourceView || 'schedule') === 'schedule')) parkScheduleKeeper();
+  if (!(isResource && (state.resourceView || 'overview') === 'schedule')) parkScheduleKeeper();
   // Мессенджер — живой узел чата: перед рендером другого вида узел
   // возвращается в body, иначе innerHTML его уничтожит (как у графика).
   if (state.view !== 'messenger') unmountChatPage();
@@ -1326,7 +1327,7 @@ function renderMain() {
   // Главный вид Ресурса — встроенный «📋 График» (04.10): навигация
   // месяца, фильтры и правая панель относятся к гантам — при Графике
   // они прячутся, страница графика несёт свои контролы сама.
-  if (isResource && !state.resourceView) state.resourceView = 'schedule';
+  if (isResource && !state.resourceView) state.resourceView = 'overview';
   // Отпечаток дифф-рендера живёт на #timeline: при смене вкладки его
   // надо сбросить, иначе возврат на вкладку с неизменными данными
   // оставил бы на экране разметку предыдущей (гант пишет напрямую).
@@ -2175,7 +2176,7 @@ async function driverCardDialog(driver, after) {
       · ${actionLabel[item.action] || item.action} ${escapeHtml(extra)}
       ${item.by_name ? `<small class="muted"> · ${escapeHtml(item.by_name)}</small>` : ''}</div>`;
   }).join('') || '<p class="muted">Событий в журнале нет.</p>';
-  showModal(`<h2>👤 ${escapeHtml(d.full_name)} <span class="badge ${statusTone}">${statusLabel}</span></h2>
+  showModal(`<h2>👤 ${escapeHtml(d.full_name)} <span class="badge ${statusTone}">${statusLabel}</span></h2><div id="plDriver"></div>
     <p class="muted">${escapeHtml(d.phone || 'телефон не указан')}${d.note ? ` · ${escapeHtml(d.note)}` : ''}
       · принят ${formatDate(d.created_at)}</p>
     <div class="vinfo-state">
@@ -2215,6 +2216,7 @@ async function driverCardDialog(driver, after) {
         ? '<button type="button" class="button ghost small danger" id="dcFire" title="Мягкое увольнение: сцепка открепится, история сохранится; вернуть можно через «Водители → Уволенные»">✕ Уволить</button>' : ''}
       <button type="button" class="button ghost" data-close>Закрыть</button>
     </div>`, 'wide');
+  plCard(byId('plDriver'),'driverId',driver.id);
   const dcFire = byId('dcFire');
   if (dcFire) dcFire.onclick = () => fireReasonDialog({ showModal, closeModal }, d.full_name,
     'Сцепка будет откреплена, история сохранится; вернуть можно через «Водители → Уволенные».',
@@ -2359,12 +2361,37 @@ function driverAbsentDialog(driver, after, preset = {}) {
 }
 
 // Один вход для общего справочника и Ресурса. Сохраняем ограничения экрана Ресурса.
-function openFleetDirectory(tab = 'trucks') {
+async function confirmFleetSale(kind,unit,back) {
+  let today;
+  try { ({today}=await api('/api/fleet-sales')); }
+  catch (e) { toast(e.message); return; }
+  const id=kind==='truck'?unit.id:unit.fleet_uid;
+  const plate=unit.plate;
+  showModal(`<h2>Подтвердить продажу?</h2>
+    <p>${kind==='truck'?'Тягач':'Прицеп'} <strong>${escapeHtml(plate)}</strong> · ${today.split('-').reverse().join('.')} (МСК)</p>
+    <p>ТС исчезнет из рабочих списков и перейдёт в архив. История сохранится. Вернуть ТС через справочник будет нельзя.</p>
+    <p role="alert" id="saleError"></p>
+    <div class="modal-actions"><button class="button ghost" id="saleCancel">Отмена</button>
+    <button class="button" id="saleConfirm">Подтвердить продажу</button></div>`);
+  byId('saleCancel').onclick=back;
+  const submit=byId('saleConfirm'), message=byId('saleError');
+  submit.onclick=async()=>{
+    submit.disabled=true;
+    try {
+      await api('/api/fleet-sales',{method:'POST',body:JSON.stringify({kind,id,plate,soldOn:today})});
+    } catch (e) { message.textContent=e.message; submit.disabled=false; return; }
+    closeModal();
+    await reload();
+    openFleetDirectory('sold');
+  };
+}
+
+function openFleetDirectory(tab = 'trucks', initialFilter = '') {
   if (!can('planner:read')) return;
   const editable = can('fleet:write') && viewAllowed('resource') && !state.data.user.guest;
   const vehicles = state.data.vehicles.filter(v => tab !== 'pairs' || v.trailer_plate);
   const back = () => openFleetDirectory(tab);
-  const tabs = { trucks: 'Тягачи', trailers: 'Прицепы', pairs: 'Сцепки', history: 'История перецепок' };
+  const tabs = { trucks: 'Тягачи', trailers: 'Прицепы', pairs: 'Сцепки', history: 'История перецепок', sold: 'Архив проданных ТС' };
   const nav = `<div class="salesfilter" style="margin-bottom:10px">
     ${Object.entries(tabs).map(([id,title]) => `<button class="button small ${id === tab ? '' : 'ghost'}" data-directory="${id}">${title}</button>`).join('')}
     ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
@@ -2374,19 +2401,23 @@ function openFleetDirectory(tab = 'trucks') {
       button.onclick = () => openFleetDirectory(button.dataset.directory);
     });
   }
-  if (tab === 'trailers' || tab === 'history') {
+  if (tab === 'trailers' || tab === 'history' || tab === 'sold') {
     showModal(`<h2>Справочник ТС</h2>${nav}
       <input id="directoryFilter" placeholder="Поиск по номеру или состоянию">
       <div id="directoryRows" style="overflow:auto;max-height:60vh">Загрузка…</div>
       <div class="modal-actions"><button class="button ghost" data-close>Закрыть</button></div>`, 'wide');
     bindTabs();
     const target = byId('directoryRows'), input = byId('directoryFilter');
+    input.value=initialFilter;
     const history = tab === 'history';
-    api(history ? '/api/trailer-timeline' : '/api/trailers-registry').then(data => {
+    const sold = tab === 'sold';
+    api(sold ? '/api/fleet-sales' : history ? '/api/trailer-timeline' : '/api/trailers-registry').then(data => {
       if (!target.isConnected) return;
-      const headers = history ? ['Начало, МСК', 'Тягач', 'Прицеп', 'Состояние'] : ['Прицеп', 'Модель', 'Тип', 'Тягач', 'Состояние'];
+      const headers = sold ? ['Номер','Вид','Модель','Статус','Вывод','Продажа'] : history ? ['Начало, МСК', 'Тягач', 'Прицеп', 'Состояние'] : ['Прицеп', 'Модель', 'Тип', 'Тягач', 'Состояние'];
       const fmt = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', dateStyle: 'short', timeStyle: 'medium' });
-      const rows = history ? Object.entries(data.lanes).flatMap(([plate,lane]) =>
+      const date = day => day?.split('-').reverse().join('.');
+      const rows = sold ? data.items.map(item => [item.plate,item.kind==='truck'?'Тягач':'Прицеп',
+        item.model,'Продан',date(item.out_since),date(item.sold_on)]) : history ? Object.entries(data.lanes).flatMap(([plate,lane]) =>
         lane.filter(e => e.from && !e.observed).map(e => ({ ...e, plate })))
         .sort((a,b) => Date.parse(b.from) - Date.parse(a.from))
         .map(e => [fmt.format(new Date(e.from)), e.plate, e.trailer || 'Без прицепа',
@@ -2396,9 +2427,23 @@ function openFleetDirectory(tab = 'trucks') {
       const norm = value => value.toLowerCase().replace(/\s/g, '');
       const render = () => {
         const matches = rows.filter(row => norm(row.join(' ')).includes(norm(input.value)));
-        target.innerHTML = `<table class="rtable"><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>
-          <tbody>${matches.map(row => `<tr>${row.map(x => `<td>${escapeHtml(x || '—')}</td>`).join('')}</tr>`).join('')}</tbody></table>
+        const action = row => {
+          if (sold) {
+            const item=data.items[rows.indexOf(row)];
+            return item.kind==='truck' ? `<button class="button ghost small" data-passport="${escapeHtml(item.id)}">Паспорт и история</button>`
+              : `<button class="button ghost small" data-trailer-history="${escapeHtml(item.plate)}">История перецепок</button>`;
+          }
+          return editable && !history ? `<button class="button ghost small" data-sell-trailer="${rows.indexOf(row)}">Оформить продажу</button>` : '';
+        };
+        target.innerHTML = `<table class="rtable"><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}<th></th></tr></thead>
+          <tbody>${matches.map(row => `<tr>${row.map(x => `<td>${escapeHtml(x || '—')}</td>`).join('')}<td>${action(row)}</td></tr>`).join('')}</tbody></table>
           ${matches.length ? '' : '<p class="muted">Записей нет</p>'}`;
+      };
+      target.onclick = event => {
+        const {sellTrailer,passport,trailerHistory}=event.target.dataset;
+        if (trailerHistory) openFleetDirectory('history',trailerHistory);
+        if (sellTrailer!==undefined) confirmFleetSale('trailer',data.trailers[Number(sellTrailer)],back);
+        if (passport) openVehicleCard(passport,{showModal,closeModal,can:()=>false});
       };
       input.oninput = render;
       render();
@@ -2430,7 +2475,8 @@ function openFleetDirectory(tab = 'trucks') {
         ${editable ? `<button class="button ghost small" data-fleet-edit="${vehicle.id}" title="Карточка ТС">✎</button>
         <button class="button ghost small" data-fleet-driver="${vehicle.id}" title="Замена водителя">Водитель</button>
         <button class="button ghost small" data-fleet-trailer="${vehicle.id}" title="Замена прицепа">Прицеп</button>
-        <button class="button ghost small" data-fleet-plan="${vehicle.id}" title="Планировать диспозицию">План</button>` : ''}
+        <button class="button ghost small" data-fleet-plan="${vehicle.id}" title="Планировать диспозицию">План</button>
+        <button class="button ghost small" data-sell-truck="${vehicle.id}">Оформить продажу</button>` : ''}
       </td></tr>`).join('') || '<tr><td colspan=7 class="muted">Ничего не найдено</td></tr>'}</tbody></table></div>
     <div class="modal-actions"><button type="button" class="button ghost" data-close>Закрыть</button></div>`, 'wide');
   bindTabs();
@@ -2443,6 +2489,8 @@ function openFleetDirectory(tab = 'trucks') {
   if (!editable) return;
   byId('fleetAdd').onclick = () => openVehicle(null, back);
   const byVehicle = id => vehicles.find(vehicle => vehicle.id === id);
+  document.querySelectorAll('[data-sell-truck]').forEach(button =>
+    button.onclick = () => confirmFleetSale('truck',byVehicle(button.dataset.sellTruck),back));
   document.querySelectorAll('[data-fleet-edit]').forEach(button =>
     button.onclick = () => openVehicle(byVehicle(button.dataset.fleetEdit), back));
   document.querySelectorAll('[data-fleet-driver]').forEach(button =>

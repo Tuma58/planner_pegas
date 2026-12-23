@@ -10,7 +10,7 @@ import { api, escapeHtml, toast, renderInto } from './api.js';
 const TO_LABEL = { overdue: ['ТО просрочено', 'neg'], soon: ['скоро ТО', 'warn'], ok: ['в норме', 'pos'],
   no_data: ['нет данных', ''], no_norm: ['нет нормы', ''] };
 const DOC_LABEL = { expired: ['истёк', 'neg'], soon: ['скоро', 'warn'], ok: ['действует', 'pos'], unknown: ['не внесён', ''] };
-const VEHICLE_STATUS = { work: 'в работе', repair: 'в ремонте', no_driver: 'без водителя', out: 'выведена' };
+const VEHICLE_STATUS = { work: 'в работе', repair: 'в ремонте', no_driver: 'без водителя', out: 'выведена', sold: 'Продан' };
 const REPAIR_STATUS = { queued: 'в очереди', in_progress: 'в работе', ready: 'готова', released: 'выпущена', cancelled: 'отменён' };
 const TRIP_STATUS = { plan: 'план', run: 'в пути', unloaded: 'выгружен', done: 'выполнен', paid: 'оплачен', rejected: 'отказ' };
 const GATE_STATUS = { onsite: 'на стоянке', out: 'выехал', cancelled: 'аннулирован' };

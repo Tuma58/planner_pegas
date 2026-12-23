@@ -32,10 +32,11 @@ export function resourceDayData(db, dayIso) {
   const startIso = new Date(dayStart).toISOString();
   const endIso = new Date(dayEnd).toISOString();
 
-  const vehicles = db.prepare(`SELECT v.id, v.plate, v.trailer_plate, v.driver_name, v.status,
+  const vehicles = db.prepare(`SELECT v.id, v.plate, v.trailer_plate, v.driver_name, coalesce(v.sold_from_status,v.status) status,
       vt.name type_name
     FROM vehicles v LEFT JOIN vehicle_types vt ON vt.id=v.type_id
-    WHERE v.status IN ('work','out') ORDER BY v.plate`).all();
+    WHERE coalesce(v.sold_from_status,v.status) IN ('work','out')
+      AND (v.sold_on IS NULL OR v.sold_on>?) ORDER BY v.plate`).all(dayIso);
   const trips = db.prepare(`SELECT t.vehicle_id, t.status, t.starts_at, t.ends_at, t.unloaded_at,
       t.customer_name, f.name from_name, d.name to_name
     FROM trips t JOIN zones f ON f.id=t.from_zone_id JOIN zones d ON d.id=t.to_zone_id

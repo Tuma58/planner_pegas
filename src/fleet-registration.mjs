@@ -24,7 +24,8 @@ export function resolveTrailer(db, input) {
   if (/^[А-ЯA-Z]\d{3}[А-ЯA-Z]{2}\d{2,3}$/.test(key)) return {error:'Указан номер тягача вместо прицепа'};
   if (db.prepare('SELECT plate FROM vehicles').all().some(v => plateKey(v.plate) === key))
     return {error:'Номер прицепа занят тягачом'};
-  const matches = db.prepare('SELECT plate FROM trailers').all().filter(t => plateKey(t.plate) === key);
+  const matches = db.prepare('SELECT plate,sold_on FROM trailers').all().filter(t => plateKey(t.plate) === key);
+  if (matches.some(t => t.sold_on)) return {error:'Прицеп продан'};
   if (matches.length > 1 && !matches.some(t => t.plate === raw))
     return {error:'Несколько записей прицепа. Выберите точный номер из реестра'};
   return {plate:matches.length === 1 ? matches[0].plate : raw};
@@ -36,6 +37,7 @@ export function inspectVehicle(db,id) {
   if (!vehicle) throw Error('ТС отсутствует в парке');
   const card = db.prepare('SELECT * FROM vehicle_cards WHERE vehicle_id=?').get(id) || null;
   const blockers = [];
+  if (vehicle.sold_on) blockers.push('ТС продано');
   if (vehicle.external_id) blockers.push('Связь с внешней системой');
   if (vehicle.driver_name || vehicle.trailer_plate) blockers.push('Закреплён водитель или прицеп');
   // Проверяем также каскадные ссылки и старые таблицы без внешнего ключа.

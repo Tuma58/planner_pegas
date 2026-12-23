@@ -1,3 +1,4 @@
+import {plDay,plAttendance} from './pl.mjs';
 import { fleetTimeline, trailerAt } from './fleet.mjs';
 import { checkTruck, plateKey } from './fleet-registration.mjs';
 import {vehicleHours,ratios,hourTotals,emptyHours} from './report-hours.mjs';
@@ -166,7 +167,7 @@ export function importTripsFrom1C(db, rows, user) {
         if (!from || !to) throw new Error('не распознана геозона/город');
         const plate = String(row.truck || '').trim();
         if (!plate) throw new Error('truck обязателен');
-        let vehicle = findVehicle.get(plate) || db.prepare('SELECT id,plate FROM vehicles').all()
+        let vehicle = findVehicle.get(plate) || db.prepare('SELECT id,plate,sold_on FROM vehicles').all()
           .find(item => plateKey(item.plate) === plateKey(plate));
         if (!vehicle) {
           const invalid = checkTruck(db,plate);
@@ -180,6 +181,7 @@ export function importTripsFrom1C(db, rows, user) {
           vehicle = findVehicle.get(plate);
         }
         const startsAt = isoDate(row.depDate, 'depDate');
+        if (vehicle.sold_on && startsAt>=reportBoundary(vehicle.sold_on,'from')) throw Error('ТС продано');
         const distance = Number(row.km) > 0 ? Number(row.km) : routeDistance(db, from.id, to.id);
         const endsAt = row.doneDate
           ? isoDate(row.doneDate, 'doneDate')
@@ -666,7 +668,7 @@ export function createDriverAssignment(db, { driverId, vehicleId, startsAt, ends
   const driver = empty ? null
     : db.prepare(`SELECT id,full_name FROM drivers WHERE id=? AND status<>'fired'`).get(driverId);
   if (!empty && !driver) throw Object.assign(new Error('Водитель не найден'), { status: 404 });
-  const vehicle = db.prepare(`SELECT id,plate FROM vehicles WHERE id=?`).get(vehicleId);
+  const vehicle = db.prepare(`SELECT id,plate FROM vehicles WHERE id=? AND sold_on IS NULL`).get(vehicleId);
   if (!vehicle) throw Object.assign(new Error('Сцепка не найдена'), { status: 404 });
   // Занятость на ДРУГОЙ машине — ошибка: снять человека с чужой сцепки
   // втихую нельзя, подрежьте период там, где он стоит. Пересечения на
@@ -753,8 +755,9 @@ export function driverScheduleData(db, fromIso, toIso) {
       d.absent_from,d.absent_to,d.shift_on,d.shift_off,d.shift_anchor,v.plate FROM drivers d
       LEFT JOIN vehicles v ON v.id=d.vehicle_id
       WHERE d.status<>'fired' ORDER BY d.full_name`).all();
-  const vehicles = db.prepare(`SELECT id,plate,trailer_plate,driver_name,status
-      FROM vehicles WHERE status<>'out' ORDER BY plate`).all();
+  const vehicles = db.prepare(`SELECT id,plate,trailer_plate,driver_name,coalesce(sold_from_status,status) status
+      FROM vehicles WHERE status<>'out' OR (sold_from_status<>'out' AND sold_on>?)
+      ORDER BY plate`).all(fromIso.slice(0,10));
   const tsIso = value => new Date(Date.parse(String(value).includes('T')
     ? value : `${String(value).replace(' ', 'T')}Z`)).toISOString();
   const events = db.prepare(`SELECT entity_id driver_id, details_json, created_at
@@ -805,17 +808,19 @@ export function driverScheduleData(db, fromIso, toIso) {
 }
 
 // Сводка явки за день + укомплектованность (норматив 1,45 водителя на ТС).
-// Эффективная явка дня: ручная отметка приоритетна, остальное система
+// Для сопоставленных ПЛ сначала применяются правила plAttendance.
+// В остальных случаях ручная отметка приоритетна, остальное система
 // выводит сама — цель: начальник автоколонны отмечает только внештатное.
 // Авто-правила: машина водителя в рейсе в этот день → «вышел» (если по
 // графику у него отдых — это работа в выходной, overwork/↑ФОТ);
 // отпуск/больничный по карточке → невыход с той причиной; межвахта по
 // вахте или интервал «без водителя» на его машине → «выходной по графику».
 // Периодная подмена уводит машину у постоянного на эти дни.
-export function attendanceEffective(db, day) {
+export function attendanceEffective(db, day, explain=false) {
   const dayStartIso = `${day}T00:00:00.000Z`;
   const dayEndIso = `${day}T23:59:59.999Z`;
   const midIso = `${day}T12:00:00.000Z`;
+  const bills = plDay(db,day);
   const manual = new Map(db.prepare(`SELECT * FROM driver_attendance WHERE day=?`).all(day)
     .map(row => [row.driver_id, row]));
   const drivers = db.prepare(`SELECT d.*, v.plate vehicle_plate FROM drivers d
@@ -836,6 +841,20 @@ export function attendanceEffective(db, day) {
     const base = { driver_id: driver.id, full_name: driver.full_name,
       vehicle_plate: driver.vehicle_plate || '', note: manual.get(driver.id)?.note || '' };
     const hand = manual.get(driver.id);
+    const matches = bills.get(driver.id);
+    if (matches) {
+      const decision = plAttendance(db,driver,day,hand,matches);
+      if (!decision.review) {
+        const shiftRest = !decision.planned && !shiftIsWorkday(driver.shift_on,driver.shift_off,driver.shift_anchor,day);
+        return {...base,status:'present',reason:'',source:'auto',
+          vehicle_plate:[...new Set(matches.map(d=>d.truck))].join(', '),
+          auto:'ПЛ № '+matches.map(d=>d.number).join(', ')+(decision.sick?' · сдача в первый день больничного':''),
+          overwork:Boolean(decision.rest || shiftRest)};
+      }
+      if (decision.sick && hand?.status!=='present') {
+        return {...base,status:'absent',reason:'sick',source:hand?.reason==='sick'?'manual':'auto',auto:decision.review};
+      }
+    }
     if (hand) return { ...base, status: hand.status, reason: hand.reason, source: 'manual' };
     // Машина водителя на этот день: периодная подмена приоритетнее.
     const vehicleId = plannedByDriver.get(driver.id) ||
@@ -884,7 +903,9 @@ export function attendanceEffective(db, day) {
       }
       // Незнакомый код — вниз по прежнему каскаду.
     }
-    const inTrip = vehicleId && tripOn.get(vehicleId, dayEndIso, dayStartIso);
+    const trip = (!bills.size || explain) && vehicleId && tripOn.get(vehicleId, dayEndIso, dayStartIso);
+    if (explain && bills.size && !matches && trip) base.checkTrip=true;
+    const inTrip = !bills.size && trip;
     if (inTrip) {
       return { ...base, status: 'present', reason: '', source: 'auto',
         auto: 'в рейсе', overwork: Boolean(restByShift || absentCard) };
@@ -904,7 +925,7 @@ export function attendanceEffective(db, day) {
     }
     if (restByShift) return { ...base, status: 'absent', reason: 'dayoff',
       source: 'auto', auto: 'межвахта по графику' };
-    if (vehicleId && noDriverOn.get(vehicleId, dayEndIso, dayStartIso)) {
+    if (!bills.size && vehicleId && noDriverOn.get(vehicleId, dayEndIso, dayStartIso)) {
       return { ...base, status: 'absent', reason: 'dayoff', source: 'auto',
         auto: 'выходной (интервал)' };
     }
@@ -928,7 +949,7 @@ const timesheetCode = item => {
   }
   return '·';
 };
-export function attendanceTimesheet(db, fromDay, toDay) {
+export function attendanceTimesheet(db, fromDay, toDay, withSources=false) {
   const days = [];
   for (let ms = Date.parse(`${fromDay}T00:00:00Z`);
        ms < Date.parse(`${toDay}T00:00:00Z`); ms += 86_400_000) {
@@ -937,7 +958,7 @@ export function attendanceTimesheet(db, fromDay, toDay) {
   }
   const rows = new Map();
   for (const day of days) {
-    for (const item of attendanceEffective(db, day)) {
+    for (const item of attendanceEffective(db, day, withSources)) {
       if (!rows.has(item.driver_id)) {
         rows.set(item.driver_id, { driverId: item.driver_id, name: item.full_name,
           plate: item.vehicle_plate, days: {}, totals: {} });
@@ -945,6 +966,11 @@ export function attendanceTimesheet(db, fromDay, toDay) {
       const row = rows.get(item.driver_id);
       const code = timesheetCode(item);
       row.days[day] = code;
+      if(withSources){
+        if(item.checkTrip)(row.checkDays??=[]).push(day);
+        row.sources??={};
+        row.sources[day]=item.source==='manual'?'Вручную':item.auto?.startsWith('ПЛ №')?'ПЛ':item.auto||'Нет отметки';
+      }
       row.totals[code] = (row.totals[code] || 0) + 1;
     }
   }
@@ -954,7 +980,8 @@ export function attendanceTimesheet(db, fromDay, toDay) {
 
 export function attendanceSummary(db, day) {
   const drivers = db.prepare(`SELECT COUNT(*) count FROM drivers WHERE status<>'fired'`).get().count;
-  const vehicles = db.prepare(`SELECT COUNT(*) count FROM vehicles WHERE status<>'out'`).get().count;
+  const vehicles = db.prepare(`SELECT COUNT(*) count FROM vehicles
+    WHERE status<>'out' OR (sold_from_status<>'out' AND sold_on>?)`).get(day).count;
   const items = attendanceEffective(db, day);
   const byReason = {};
   let present = 0;
@@ -1054,11 +1081,12 @@ export function fleetHourDays(db, fromDay, toExclusive) {
   const days = Array.from({length: (end - start) / DAY_MS}, emptyHours);
   const {byVehicleDispositions, byVehicleTrips} = fleetEvents(db, from, to);
   const now = Date.now();
-  for (const v of db.prepare("SELECT id,in_since FROM vehicles WHERE status<>'out'").all()) {
+  for (const v of db.prepare("SELECT id,in_since,sold_on FROM vehicles WHERE status<>'out' OR sold_from_status<>'out'").all()) {
     const first = start + firstFleetDay(v, start) * DAY_MS;
-    if (first >= end) continue;
+    const stopAt = start + fleetEndDay(v,start,days.length) * DAY_MS;
+    if (first >= stopAt) continue;
     const {intervals} = vehicleHours(byVehicleTrips.get(v.id) || [],
-      byVehicleDispositions.get(v.id) || [], first, end, now);
+      byVehicleDispositions.get(v.id) || [], first, stopAt, now);
     for (const interval of intervals) {
       let a = Date.parse(interval.from);
       const b = Date.parse(interval.to);
@@ -1073,16 +1101,28 @@ export function fleetHourDays(db, fromDay, toExclusive) {
   return days;
 }
 
+export function resourceSnapshot(db, now = Date.now()) {
+  const at = new Date(now).toISOString();
+  const {byVehicleTrips, byVehicleDispositions} = fleetEvents(db, at, new Date(now + 1000).toISOString());
+  const fleet = db.prepare("SELECT id,plate,status,trailer_plate,in_since FROM vehicles WHERE sold_on IS NULL ORDER BY plate").all();
+  for (const v of fleet) {
+    v.events = (byVehicleDispositions.get(v.id) || []).filter(d => Date.parse(d.starts_at) <= now);
+    v.kind = vehicleHours(byVehicleTrips.get(v.id) || [], v.events, now-1, now, now).intervals[0].kind;
+  }
+  return {at, fleet};
+}
+
 export function resourceCoverage(db, from, toExclusive) {
   const days = fleetHourDays(db, from, toExclusive);
-  const {tech, kvl} = hourTotals(days).basis;
+  const basis = hourTotals(days).basis;
+  const {tech, kvl} = basis;
   let present = 0;
   for (let i = 0; i < days.length; i++) {
     const date = new Date(Date.parse(from) + i * DAY_MS).toISOString().slice(0, 10);
     present += attendanceSummary(db, date).present;
   }
   const techDays = tech / 24;
-  return {present, techDays, kvl, coverage: techDays > 0 ? present / techDays : null, days: days.length};
+  return {...basis, present, techDays, kvl, coverage: techDays > 0 ? present / techDays : null, days: days.length};
 }
 
 export function reportSnapshot(db, fromValue, toValue, detail = null) {
@@ -1105,9 +1145,10 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
       AND datetime(t.unloaded_at) < datetime(?)
     ORDER BY t.unloaded_at`).all(from, to);
   const days = Math.max(1, (Date.parse(to) - Date.parse(from)) / 86_400_000);
-  const fleet = db.prepare("SELECT id,plate,in_since FROM vehicles WHERE status<>'out'").all()
-    .filter(v => firstFleetDay(v,Date.parse(from)) < days);
+  const fleet = db.prepare("SELECT id,plate,in_since,sold_on FROM vehicles WHERE status<>'out' OR sold_from_status<>'out'").all()
+    .filter(v => firstFleetDay(v,Date.parse(from)) < fleetEndDay(v,Date.parse(from),days));
   const vehicleCount = fleet.length;
+  const soldDays = new Map(fleet.filter(v=>v.sold_on).map(v=>[v.id,fleetEndDay(v,Date.parse(from),days)]));
   // Будущие дни периода (открытый месяц до его конца) в машино-дни не входят:
   // по ним ещё нет ни рейсов, ни фактов — они считались бы простоем всего
   // парка и занижали КИП (за 1–31 августа 21-го числа КИП был 66% вместо 94%).
@@ -1168,7 +1209,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
 
   const fixedPerVehicleDay =
     Number(calculation.leasePerVehicleDay || 0) + Number(calculation.overheadPerVehicleDay || 0);
-  const fixed = fixedPerVehicleDay * fleet.reduce((total,v) => total + days - firstFleetDay(v,Date.parse(from)),0);
+  const fixed = fixedPerVehicleDay * fleet.reduce((total,v) => total + fleetEndDay(v,Date.parse(from),days) - firstFleetDay(v,Date.parse(from)),0);
   const operationalProfit = contribution - fixed;
 
   // Утилизация парка по машино-дням (каскад КТГ×КВЛ×КИП из ТК 21):
@@ -1186,7 +1227,8 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
     const vehicleDispositions = byVehicleDispositions.get(vehicle.id) || [];
     const vehicleTrips = byVehicleTrips.get(vehicle.id) || [];
     const firstDay = firstFleetDay(vehicle,fromMs);
-    const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
+    const endDay = fleetEndDay(vehicle,fromMs,dayCount);
+    const balance=vehicleHours(vehicleTrips,vehicleDispositions,fromMs+firstDay*86400000,fromMs+endDay*86400000);
     detail?.vehicle(vehicle, balance.hours);
     for(const key in hours) hours[key]+=balance.hours[key];
     if(dayCount===1 && firstDay===0){
@@ -1194,7 +1236,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
       const kind=h.work?'trip':h.transfer?'transfer':Object.keys(h).filter(k=>h[k]>0 && k!=='idle').sort((a,b)=>h[b]-h[a])[0]||'idle';
       breakdown.push({vehicleId:vehicle.id,plate:vehicle.plate,bucket:kind==='noDriver'?'no_driver':kind,...balance});
     }
-    for (let day = firstDay; day < dayCount; day += 1) {
+    for (let day = firstDay; day < endDay; day += 1) {
       const start=fromMs+day*86400000;
       if(balance.intervals.some(r=>['work','transfer'].includes(r.kind) && Date.parse(r.from)<start+86400000 && Date.parse(r.to)>start)) onlineByDay[day]++;
       machineDays[dayStateOf(vehicleTrips, vehicleDispositions, fromMs + day * 86_400_000)] += 1;
@@ -1285,7 +1327,7 @@ export function reportSnapshot(db, fromValue, toValue, detail = null) {
     operationalProfit: Math.round(operationalProfit),
     operationalMargin: netRevenue ? operationalProfit / netRevenue : 0,
     byVehicleType: [...byType.values()].map(item => {
-      const typeFixed = fixedPerVehicleDay * item.vehicles.size * days;
+      const typeFixed = fixedPerVehicleDay * [...item.vehicles].reduce((n,id)=>n+(soldDays.get(id) ?? days),0);
       return {
         ...item, vehicles: item.vehicles.size, netRevenue: Math.round(item.netRevenue),
         contribution: Math.round(item.contribution),
@@ -1310,8 +1352,8 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const tomorrowMs = moscowTomorrowMs();
   const dayCount = Math.max(0, Math.round((Math.min(Date.parse(to), tomorrowMs) - Date.parse(from)) / 86_400_000));
   const fromMs = Date.parse(from);
-  const fleet = db.prepare(`SELECT v.id,v.plate,v.in_since,v.driver_name,vt.name type_name FROM vehicles v
-    JOIN vehicle_types vt ON vt.id=v.type_id WHERE v.status<>'out' ORDER BY v.plate`).all();
+  const fleet = db.prepare(`SELECT v.id,v.plate,v.in_since,v.sold_on,v.driver_name,vt.name type_name FROM vehicles v
+    JOIN vehicle_types vt ON vt.id=v.type_id WHERE v.status<>'out' OR v.sold_from_status<>'out' ORDER BY v.plate`).all();
   const dispositionRows = db.prepare(`SELECT vehicle_id,kind,starts_at,ends_at
     FROM vehicle_dispositions WHERE datetime(starts_at)<datetime(?) AND datetime(ends_at)>datetime(?)`).all(to, from);
   const tripRows = db.prepare(`SELECT vehicle_id,status,starts_at,ends_at,on_line_at,unloaded_at FROM trips
@@ -1329,14 +1371,15 @@ export function vehicleUtilization(db, fromValue, toValue) {
   const start=mskDay(Date.parse(from)),end=mskDay(Math.min(Date.parse(to),Date.now()));
   const movement=start<end && dayCount<=366 ? mileageReport(db,start,end) : null;
   const byPlate=new Map(movement?.perVehicle.map(r=>[r.plate,r])||[]);
-  const items = fleet.filter(v=>firstFleetDay(v,fromMs)<dayCount).map(vehicle => {
+  const items = fleet.filter(v=>firstFleetDay(v,fromMs)<fleetEndDay(v,fromMs,dayCount)).map(vehicle => {
     const dispositions = byVehicleDispositions.get(vehicle.id) || [];
     const trips = byVehicleTrips.get(vehicle.id) || [];
     const firstDay = firstFleetDay(vehicle,fromMs);
-    const balance=vehicleHours(trips,dispositions,fromMs+firstDay*86400000,fromMs+dayCount*86400000);
+    const endDay = fleetEndDay(vehicle,fromMs,dayCount);
+    const balance=vehicleHours(trips,dispositions,fromMs+firstDay*86400000,fromMs+endDay*86400000);
     const basis=ratios(balance.hours);
     const counts = { work: 0, transfer: 0, repair: 0, noDriver: 0, shift: 0, idle: 0, out: 0 };
-    for (let day = firstDay; day < dayCount; day += 1) {
+    for (let day = firstDay; day < endDay; day += 1) {
       counts[dayStateOf(trips, dispositions, fromMs + day * 86_400_000)] += 1;
     }
     const netRevenue = (byVehicleRevenue.get(vehicle.id) || [])
@@ -2557,6 +2600,10 @@ export function myShiftStats(db, user, nowMs = Date.now()) {
   };
 }
 
+// Интервал участия в парке [ввод, продажа). Ранее выведенные не возвращаются в фонд.
+function fleetEndDay(vehicle,fromMs,days) {
+  return vehicle.sold_on ? Math.min(days,firstFleetDay({in_since:vehicle.sold_on},fromMs)) : days;
+}
 function firstFleetDay(vehicle,fromMs) {
   if (!vehicle.in_since) return 0;
   const startDay = new Date(fromMs + 10800000).toISOString().slice(0,10);
