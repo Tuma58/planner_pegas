@@ -109,6 +109,7 @@ function renderGeneral() {
         <input id="turnoverShort" type="number" min="0" step="1" value="${turnover.shortTenureDays ?? ''}"></label>
     </div>`, { span: 's12' }),
     biSec('Экономика и нормативы', `<div class="fields three">
+      <label class="field">Экономика каждого ТС · все затраты, ₽/км<input id="vehicleEconomicsRate" type="number" min="0.01" step="0.01" required value="${calculation.vehicleEconomicsRate??61}"></label>
       <label class="field">Себестоимость, ₽/км<input id="costPerKm" type="number" min="0" step=".01" value="${calculation.costPerKm}"></label>
       <label class="field">Страхование, Платон и дороги, ₽/км<input id="insuranceAndRoadsPerKm" type="number" min="0" step=".01" value="${calculation.insuranceAndRoadsPerKm}"></label>
       <label class="field">Водитель, ₽/сутки рейса<input id="driverPerTripDay" type="number" min="0" value="${calculation.driverPerTripDay}"></label>
@@ -158,6 +159,7 @@ async function saveGeneral() {
       horizonMonths: numeric('horizonMonths'), plannerCellWidth: numeric('plannerCellWidth')
     },
     calculation: {
+      vehicleEconomicsRate: numeric('vehicleEconomicsRate'),
       costPerKm: numeric('costPerKm'), vatRate: numeric('vatRate'),
       kipCeilingPct: numeric('kipCeilingPct'),
       tapeTripLabel: byId('tapeTripLabel')?.value || 'cities',

@@ -41,10 +41,10 @@ export async function economicsDialog(context,from,to){
   context.showModal(`<div class="modal-actions"><a class="button" href="${esc(url)}" download>Скачать Excel</a>
     <button class="button ghost" data-close>Закрыть</button></div>
     <h2>Экономика каждого ТС · ${date(data.from)} – ${date(data.to)}</h2>
-    <p>Завершённые сутки МСК. Выручка по выгрузке, затраты по журналу, без НДС. Рейтинг по прибыли по учтённым документам.</p>
-    <p class="muted">ФОТ, ГСМ, ТОиР и лизинг уже входят в расходы. Ноль по статье может означать отсутствие записей.
-    Все ₽/км на общий пробег. Дней без пробега в данных — ${total.missing}, оценочных — ${total.estimated}.</p>
-    ${unknown.docs.length?`<button class="button ghost" id="econUnknown">Без привязки · ${unknown.docs.length} документов · расходы ${fmt(unknown.cost)} ₽ вне итога</button>`:''}
+    <p>Норматив <b>${fmt(data.rate)} ₽/км</b> включает переменные и постоянные затраты. Прибыль = выручка без НДС по выгрузке − норматив × общий пробег. Сутки МСК.</p>
+    <p class="muted">Все статьи журнала показаны для сверки и повторно из прибыли не вычитаются. При пропусках результат предварительный.
+    Все ₽/км на общий пробег. * Дней без данных о пробеге — ${total.missing}, оценочных — ${total.estimated}.</p>
+    ${unknown.docs.length?`<button class="button ghost" id="econUnknown">Без привязки · ${unknown.docs.length} документов · расходы ${fmt(unknown.actual)} ₽ вне итога</button>`:''}
     <div class="modal-actions"><input type="search" id="econSearch" placeholder="Поиск по госномеру" aria-label="Госномер">
     <select id="econMode" aria-label="Показатели"><option value="summary">Рейтинг</option><option value="cost">Суммы, ₽</option>
     <option value="rate">На общий км</option><option value="km">Пробег</option></select></div>
@@ -61,14 +61,14 @@ export async function economicsDialog(context,from,to){
   function render(){
     const keys=Object.keys(metrics);
     const [labels,values]=({
-      summary:[['Общий, км','Выручка, ₽','Затраты, ₽','Опер. прибыль, ₽','Рентаб., %','Прибыль ₽/км'],
+      summary:[['Общий, км','Выручка, ₽','Норматив, ₽','Опер. прибыль, ₽','Рентаб., %','Прибыль ₽/км'],
         r=>[r.km,r.revenue,r.cost,r.profit,r.margin,r.perKm.profit]],
       cost:[Object.values(metrics),r=>keys.map(k=>r[k])],
       rate:[Object.values(metrics).map(m=>m+' ₽/км'),r=>keys.map(k=>r.perKm[k])],
       km:[['Общий, км','Гружёный','Порожний','Нет данных, дн.','Оценка, дн.'],r=>[r.km,r.loaded,r.empty,r.missing,r.estimated]]
     })[mode.value];
     const body=rows.map((r,i)=>normalize(r.plate).includes(normalize(search.value))?
-      `<tr><td>${r.rank??'—'}</td><td><button class="button small ghost" data-car="${i}">${esc(r.plate)}</button></td>${cells(values(r))}</tr>`:'').join('');
+      `<tr><td>${r.rank??'—'}</td><td><button class="button small ghost" data-car="${i}">${esc(r.plate)}${r.missing?" *":""}</button></td>${cells(values(r))}</tr>`:'').join('');
     grid.innerHTML=table(['№','ТС',...labels],`<tr style="font-weight:700"><td></td><td>Парк</td>${cells(values(total))}</tr>`+
       (body||'<tr><td colspan="2">Нет совпадений</td></tr>'));
   }

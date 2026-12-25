@@ -17748,6 +17748,9 @@ async function api(request, response, url) {
     // frameCorridorKm) — замена целиком стирала бы их при каждом
     // сохранении «Общих» настроек.
     if (body.calculation !== undefined) {
+      const rate=body.calculation?.vehicleEconomicsRate;
+      if(rate!==undefined && (!Number.isFinite(rate) || rate<=0 || Number(rate.toFixed(2))!==rate))
+        return errorJson(response,422,'Укажите положительный норматив в рублях с точностью до копеек');
       body.calculation = { ...settingsObject(db).calculation, ...body.calculation };
     }
     for (const key of ['general', 'calculation', 'statuses', 'rejectionReasons',

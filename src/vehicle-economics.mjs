@@ -3,8 +3,8 @@ import {mileageReport} from './mileage-report.mjs';
 import {exportSheet} from './assistant-reports.mjs';
 
 export const metrics = {
-  revenue:'Выручка', variable:'Переменные', fixed:'Постоянные', salary:'ФОТ водителей',
-  fuel:'ГСМ', maintenance:'ТОиР', lease:'Лизинг / амортизация', cost:'Себестоимость', profit:'Операционная прибыль'
+  revenue:'Выручка', variable:'Переменные (факт)', fixed:'Постоянные (факт)', salary:'ФОТ водителей',
+  fuel:'ГСМ', maintenance:'ТОиР', lease:'Лизинг / амортизация', actual:'По журналу', cost:'По нормативу', profit:'Операционная прибыль'
 };
 const round = x => Math.round(x*100)/100;
 const sections = {salary:'salary',fuel:'fuel',parts:'maintenance',repair:'maintenance',evac:'maintenance',lease:'lease'};
@@ -19,18 +19,21 @@ export function economicsPeriod(from,to,today=new Date(Date.now()+10800000).toIS
   return {from,to:new Date(end-86400000).toISOString().slice(0,10),until:new Date(end).toISOString().slice(0,10)};
 }
 
-function finish(row){
-  row.cost=row.variable+row.fixed;
-  row.profit=row.revenue-row.cost;
-  row.margin=row.revenue>0?round(row.profit*100/row.revenue):null;
+function finish(row,rate){
+  row.actual=row.variable+row.fixed;
+  const available=rate!==null && (row.km>0 || (!row.missing && row.days.length>0) || row.aggregate);
+  row.cost=available?row.km*rate:null;
+  row.profit=available?row.revenue-row.cost:null;
+  row.margin=available && row.revenue>0?round(row.profit*100/row.revenue):null;
   row.perKm=Object.fromEntries(Object.keys(metrics).map(k=>[k,row.km>0?round(row[k]/row.km):null]));
   row.empty=round(row.km-row.loaded);
-  for(const key of ['km','loaded',...Object.keys(metrics)]) row[key]=round(row[key]);
+  for(const key of ['km','loaded',...Object.keys(metrics)]) if(row[key]!=null) row[key]=round(row[key]);
   return row;
 }
 
 export function vehicleEconomics(db,{from,to,until}){
   const calc=calcSettings(db);
+  const rate=calc.vehicleEconomicsRate??61;
   const vehicles=new Map(db.prepare('SELECT id,plate FROM vehicles').all().map(v=>[v.id,blank(v.plate,v.id)]));
   const unknown=blank('Без привязки',null);
   const mileage=mileageReport(db,from,until,null,{includeId:true});
@@ -65,21 +68,22 @@ export function vehicleEconomics(db,{from,to,until}){
   }
   const rows=[...vehicles.values()].filter(r=>r.days.length||r.docs.length);
   const total=blank('Итого по ТС',null);
+  total.aggregate=true;
   for(const r of rows){
     for(const k of ['km','loaded','missing','estimated',...Object.keys(metrics)]) total[k]+=r[k];
-    finish(r);
+    finish(r,rate);
   }
-  rows.sort((a,b)=>b.profit-a.profit||a.plate.localeCompare(b.plate,'ru'));
+  rows.sort((a,b)=>Number(b.profit!=null)-Number(a.profit!=null)||b.profit-a.profit||a.plate.localeCompare(b.plate,'ru'));
   let rank=0;
-  for(const r of rows) if(r.docs.length) r.rank=++rank;
-  return {from,to,metrics,rows,total:finish(total),unknown:finish(unknown),version:mileage.version};
+  for(const r of rows) if(r.profit!=null && (r.docs.length||r.km>0)) r.rank=++rank;
+  return {from,to,rate,metrics,rows,total:finish(total,rate),unknown:finish(unknown,null),version:mileage.version};
 }
 
 export function economicsExcel(report){
   const {from,to,rows,total,unknown}=report;
   const keys=Object.keys(metrics);
   const values=[['Экономика каждого ТС',from,to,'МСК',report.version],
-    ['По документам без НДС. ФОТ, ГСМ, ТОиР и лизинг уже входят в расходы. Все ставки на общий пробег.'],
+    ['Норматив, ₽/км',report.rate,'Общий пробег','Затраты журнала справочно. При пропусках результат предварительный.'],
     ['ТС','Место','Общий, км','Гружёный, км','Порожний, км','Дней без данных','Дней оценки','Рентабельность, %',
       ...Object.values(metrics),...Object.values(metrics).map(label=>label+' ₽/км')]];
   const rowStyles={0:1,2:1};
