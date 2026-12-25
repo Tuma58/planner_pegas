@@ -42,12 +42,19 @@ Scopes v1: `agent:read`, `agent:suggest` (запись `agent:act` не выда
 | Метод | Путь |
 |-------|------|
 | GET | `/api/me/agent-tokens` |
-| POST | `/api/me/agent-tokens` `{ name, ttlDays? }` → `{ token, item }` |
+| POST | `/api/me/agent-tokens` `{ name, ttlDays?, scopes? }` → `{ token, item }` |
 | DELETE | `/api/me/agent-tokens/:id` |
 | GET | `/api/admin/agent-tokens` (право `users:write`) |
 | DELETE | `/api/admin/agent-tokens/:id` |
 
 Гостю токены недоступны. Не больше 5 активных; TTL по умолчанию 90 дней (макс. 365).
+
+GET списка своих токенов возвращает `canCreateReadOnly`. Только администратор
+или сотрудник с набором `log_head` может выпустить для себя токен с
+`scopes: ["agent:read"]`. При отсутствии права POST возвращает 403.
+Без параметра `scopes` сохраняется обычный выпуск с чтением и рекомендациями
+для всех сотрудников с прежним доступом. Проверить режим можно в `item.scopes`
+и через `GET /api/agent/v1/whoami` в `meta.scopes`.
 
 ## Agent API — чтение (`agent:read`)
 
