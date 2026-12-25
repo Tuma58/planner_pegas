@@ -1,0 +1,14 @@
+[Version]
+Signature="$Windows NT$"
+[NewRequest]
+Subject = "CN=Pegas Planner Desktop"
+KeyAlgorithm = RSA
+KeyLength = 2048
+ProviderName = "Microsoft Platform Crypto Provider"
+MachineKeySet = FALSE
+Exportable = FALSE
+KeyUsage = 0x80
+HashAlgorithm = sha256
+RequestType = CMC
+[RequestAttributes]
+CertificateTemplate = PegasPlannerTPM

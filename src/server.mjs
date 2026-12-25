@@ -174,6 +174,7 @@ try {
   }
 } catch { /* нет прав/файла — появится при первой неудаче */ }
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
+import {desktopServer,desktopHost,desktopGate,desktopAllowed,desktopReport,manageKey} from './desktop-trust.mjs';
 import { observeBrowser, manageDevice, deviceReport } from './device-registry.mjs';
 import { agentClient, loginWarning } from './login-policy.mjs';
 import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
@@ -206,6 +207,7 @@ const errorJson = (response, status, message, details) =>
   json(response, status, { error: message, ...(details ? { details } : {}) });
 
 function trustedForwarding(request) {
+  if (request.desktopPeer) return false;
   const peer = request.socket.remoteAddress || '';
   const loopback = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
   return config.trustProxy || loopback;
@@ -337,7 +339,12 @@ function publicUser(user) {
   };
 }
 
+function sessionHash(request,token) {
+  return request.desktopKey ? 'desktop:'+tokenHash(request.desktopKey+':'+token) : tokenHash(token);
+}
+
 function currentUser(request) {
+  if (request.desktopPeer && (!request.desktopKey || !request.desktopAdmitted())) return null;
   // Кэш на запрос: currentUser зовут часто; last_used PAT трогаем один раз.
   if (Object.prototype.hasOwnProperty.call(request, '_plannerUser')) return request._plannerUser;
   // PAT AI-агента (Bearer pln_…) — тот же user, что cookie-сессия.
@@ -359,9 +366,11 @@ function currentUser(request) {
     FROM sessions s JOIN users u ON u.id=s.user_id
     LEFT JOIN browser_sessions bs ON bs.session_hash=s.token_hash
     LEFT JOIN browser_devices d ON d.id=bs.device_id
-    WHERE s.token_hash=? AND datetime(s.expires_at)>CURRENT_TIMESTAMP AND u.active=1
+    WHERE s.token_hash=? AND s.desktop_key IS ? AND datetime(s.expires_at)>CURRENT_TIMESTAMP AND u.active=1
+      AND (s.desktop_key IS NULL OR EXISTS (SELECT 1 FROM desktop_keys k
+        WHERE k.id=s.desktop_key AND k.status='trusted' AND k.expires>unixepoch()*1000))
       AND NOT (COALESCE(u.guest,0)=1 AND u.guest_until IS NOT NULL AND u.guest_until < date('now'))`
-  ).get(tokenHash(token)) || null;
+  ).get(sessionHash(request,token),request.desktopKey??null) || null;
   if (user) {
     request.plannerAuth = {kind:'session',scopes:null,deviceId:user.browser_id,
       observe:!user.browser_id || Date.now()-Date.parse(user.browser_seen.replace(' ','T')+'Z')>=300000};
@@ -8520,8 +8529,9 @@ function assistantEvents(request, response, user) {
 }
 
 function inventorySession(request,user,token) {
+  if (request.desktopKey) return {};
   try {
-    return observeBrowser(db,request,tokenHash(token),user,audit,requestIp(request),config.secureCookies);
+    return observeBrowser(db,request,sessionHash(request,token),user,audit,requestIp(request),config.secureCookies);
   } catch {
     // Наблюдение не должно прерывать работу смены.
     console.error('Ошибка регистрации профиля браузера');
@@ -8567,6 +8577,7 @@ async function api(request, response, url) {
       return json(response,403,{code:'agent_login_blocked',error:loginWarning});
     }
     const body = await readJson(request);
+    if (request.desktopPeer && (!request.desktopAdmitted() || !desktopAllowed(db,request.desktopPeer))) return errorJson(response,403,'Ключ недоступен');
     const clientIp = requestIp(request);
     const attemptKey = `${clientIp}:${String(body.username || '').toLowerCase()}`;
     const recentAttempts = (loginAttempts.get(attemptKey) || []).filter(time => Date.now() - time < 15 * 60_000);
@@ -8629,14 +8640,14 @@ async function api(request, response, url) {
     }
     const token = newSessionToken();
     const expires = new Date(Date.now() + config.sessionTtlMs).toISOString();
-    db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)')
-      .run(tokenHash(token), user.id, expires);
-    audit(db, user, 'login', 'session', null,
+    db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at,desktop_key) VALUES(?,?,?,?)')
+      .run(sessionHash(request,token), user.id, expires,request.desktopKey??null);
+    audit(db, user, 'login', request.desktopKey?'desktop_key':'session', request.desktopKey??null,
       workPhoneApplied ? { workPhone: workPhoneApplied.phone, released: workPhoneApplied.released } : {},
       requestIp(request));
     const device=inventorySession(request,user,token);
     return json(response, 200, { user: publicUser(user) }, {
-      'Set-Cookie': [`planner_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}${config.secureCookies ? '; Secure' : ''}`,device.issued].filter(Boolean)
+      'Set-Cookie': [`planner_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.floor(config.sessionTtlMs / 1000)}${(config.secureCookies || request.desktopKey) ? '; Secure' : ''}`,device.issued].filter(Boolean)
     });
   }
 
@@ -8714,7 +8725,7 @@ async function api(request, response, url) {
     if (!result.ok) return errorJson(response, result.status || 422, result.error);
     // Прочие сессии гаснут, текущая остаётся.
     const token = parseCookies(request.headers.cookie).planner_session;
-    db.prepare(`DELETE FROM sessions WHERE user_id=? AND token_hash<>?`).run(user.id, tokenHash(token || ''));
+    db.prepare(`DELETE FROM sessions WHERE user_id=? AND token_hash<>?`).run(user.id, sessionHash(request,token || ''));
     audit(db, user, 'password-change', 'user', user.id, {}, requestIp(request));
     return json(response, 200, { ok: true });
   }
@@ -8725,12 +8736,19 @@ async function api(request, response, url) {
     if (request.plannerAuth.kind!=='session' || !rolesOf(user).includes('admin') || Number(user.guest))
       return errorJson(response,403,'Нужна сессия администратора');
     const current=request.plannerAuth.deviceId;
-    if (request.method==='GET') return json(response,200,deviceReport(db,current));
+    if (request.method==='GET') return json(response,200,{...deviceReport(db,current),keys:desktopReport(db),readonly:!!request.desktopKey});
+    if (request.desktopKey) return errorJson(response,403,'Управляйте доверием из браузера');
     if (!current) return errorJson(response,409,'Обновите реестр для сверки текущей сессии');
     const body=await readJson(request);
     if (!db.prepare('SELECT 1 FROM sessions WHERE token_hash=? AND datetime(expires_at)>CURRENT_TIMESTAMP')
       .get(tokenHash(parseCookies(request.headers.cookie).planner_session))) return errorJson(response,401,'Сессия завершена');
-    const result=manageDevice(db,body,user,current,audit,requestIp(request));
+    delete request._plannerUser;
+    const reviewer=requirePermission(request,response,'users:write');
+    if (!reviewer) return;
+    if (!rolesOf(reviewer).includes('admin') || Number(reviewer.guest) || Number(reviewer.must_change_password))
+      return errorJson(response,403,'Нужна сессия администратора');
+    const result=String(body?.action).startsWith('key_') ? manageKey(db,body,reviewer,audit,requestIp(request))
+      : manageDevice(db,body,reviewer,current,audit,requestIp(request));
     return json(response,result.error?422:200,result);
   }
 
@@ -8926,7 +8944,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && pathname === '/api/auth/logout') {
     const token = parseCookies(request.headers.cookie).planner_session;
     const user = currentUser(request);
-    if (token) db.prepare('DELETE FROM sessions WHERE token_hash=?').run(tokenHash(token));
+    if (token) db.prepare('DELETE FROM sessions WHERE token_hash=?').run(sessionHash(request,token));
     audit(db, user, 'logout', 'session');
     return json(response, 200, { ok: true }, {
       'Set-Cookie': 'planner_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'
@@ -8938,13 +8956,13 @@ async function api(request, response, url) {
     // LAB_AUTOLOGIN называет учётку, и первый же «кто я» без сессии
     // создаёт её сам — руководитель смотрит стенд без пароля. Двойная
     // защита: на проде (NODE_ENV=production) переменная игнорируется.
-    if (process.env.LAB_AUTOLOGIN && !config.isProduction && !currentUser(request)) {
+    if (!request.desktopKey && process.env.LAB_AUTOLOGIN && !config.isProduction && !currentUser(request)) {
       const labUser = db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE')
         .get(String(process.env.LAB_AUTOLOGIN));
       if (labUser && labUser.active) {
         const token = newSessionToken();
         db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)')
-          .run(tokenHash(token), labUser.id,
+          .run(sessionHash(request,token), labUser.id,
             new Date(Date.now() + config.sessionTtlMs).toISOString());
         audit(db, labUser, 'login', 'session', null, { lab: 'autologin' }, requestIp(request));
         return json(response, 200, { user: publicUser(labUser) }, {
@@ -18168,6 +18186,10 @@ function staticFile(request, response, url) {
     return response.end();
   }
   let content = fs.readFileSync(resolved);
+  if (request.desktopKey && resolved===path.join(config.publicPath,'login.html')) {
+    content=Buffer.from(content.toString().replace(/<section class="login-card" id="loginNotice">[\s\S]*?<\/section>/,
+      '<section class="login-card" id="loginNotice"><h2>Ключ приложения подтверждён</h2><button class="button full" type="button" id="continueLogin">Перейти ко входу</button></section>'));
+  }
   if (html && config.isProduction) {
     content = Buffer.from(content.toString('utf8').replaceAll('/assets/', `/assets/v${ASSET_VERSION}/`));
   }
@@ -18218,9 +18240,11 @@ export const server = http.createServer(async (request, response) => {
     // img-src: OSM-тайлы для карты «Мониторинга» (грузятся браузером напрямую).
     "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' https://telegram.org; img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'");
   try {
+    if (!request.desktopPeer && url.hostname===desktopHost) return errorJson(response,403,'Нужен сертификат приложения');
     if (!networkAccessAllowed(request, url.pathname)) {
       return errorJson(response, 403, 'Подключение из вашей сети запрещено администратором');
     }
+    if (!desktopGate(db,request,response,url.pathname,audit,requestIp(request))) return;
     if (/^Bearer\s+pln_/i.test(request.headers.authorization||'')) {
       const user=currentUser(request);
       if (!user || request.plannerAuth?.kind!=='pat') return errorJson(response,401,'Токен недействителен');
@@ -18336,7 +18360,15 @@ export const server = http.createServer(async (request, response) => {
   }
 });
 
+let desktopListener;
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (process.env.DESKTOP_TLS_PORT) {
+    try {
+      desktopListener=desktopServer((req,res)=>server.emit('request',req,res));
+      desktopListener.on('error',e=>console.error('Пилот приложения недоступен',e.code));
+      desktopListener.listen(Number(process.env.DESKTOP_TLS_PORT),process.env.DESKTOP_TLS_HOST||'127.0.0.1');
+    } catch(e) { console.error('Ошибка настройки TLS приложения',e.code); }
+  }
   server.listen(config.port, config.host, () => {
     runLanguageJobs();
     runShadow();
@@ -18357,7 +18389,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-export function closeServer() {
+export async function closeServer() {
+  if (desktopListener?.listening) await new Promise(resolve=>desktopListener.close(resolve));
   return new Promise(resolve => server.close(() => {
     db.close();
     resolve();
