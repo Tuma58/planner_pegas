@@ -1,3 +1,5 @@
+import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
+import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
 import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
@@ -3765,6 +3767,18 @@ setInterval(watchWrap('collectOdoSnapshots', collectOdoSnapshots), 3_600_000);
 setTimeout(collectOdoSnapshots, 200_000);
 
 setTimeout(collectDailyRuns, 160_000);
+
+// Независимый ограниченный проход по проблемным суткам. Рабочие опросы не ждут архив.
+let recoveringMileage=false;
+async function recoverHistory(){
+  if(recoveringMileage||!monitoringConfig().login)return;
+  recoveringMileage=true;
+  try { console.log('Pilot · восстановление',await recoverMileage(db,pilotApi)); }
+  catch(err){ console.error('Pilot · восстановление',err.message); }
+  finally { recoveringMileage=false; }
+}
+setTimeout(recoverHistory,20_000);
+setInterval(recoverHistory,3_600_000);
 
 // ── Дедупликация справочника клиентов ──
 // Гонка «проверил-вставил» без уникального индекса наплодила по 2-16
@@ -16305,6 +16319,18 @@ async function api(request, response, url) {
       return errorJson(response, 422, 'Укажите период от 1 до 62 дней');
     return json(response, 200, resourceCoverage(db, from, addDayIso(to)));
   }
+  if(request.method==='GET' && pathname==='/api/resource-stats/mileage-journal'){
+    const user=requirePermission(request,response,'planner:read');
+    if(!user)return;
+    const access=accessOf(db,user);
+    if(Number(user.guest)||!(rolesOf(user).includes('admin')||
+        (access.sets.includes('drv_head')&&access.views?.includes('resource'))))
+      return errorJson(response,403,'Журнал доступен руководителю эксплуатации');
+    const period=economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
+    if(!period)return errorJson(response,422,'Выберите от 1 до 92 завершённых суток МСК');
+    response.setHeader('Cache-Control','private, no-store');
+    return json(response,200,mileageJournal(db,period.from,period.until));
+  }
   if (request.method === 'GET' && pathname === '/api/resource-stats') {
     const user = requirePermission(request, response, 'planner:read');
     if (!user) return;
@@ -16475,6 +16501,23 @@ async function api(request, response, url) {
     // подсветки ₽/км — живая переменная себестоимость, не константа.
     return json(response, 200,
       { ...clientFleetData(db, from, addDayIso(to)), varCostKm: variableCostPerKm() });
+  }
+  if (request.method === 'GET' && pathname === '/api/vehicle-economics') {
+    const user = requireReports(request,response);
+    if (!user) return;
+    const access = accessOf(db,user);
+    if (Number(user.guest) || !expensesAccess(user,settingsObject(db)) || access.money!=='full'
+        || !access.scope.all || (!access.legacy && !access.views.includes('boss')))
+      return errorJson(response,403,'Нужен доступ к отчётам руководителя, суммам и затратам всего парка');
+    const period = economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
+    if (!period) return errorJson(response,422,'Выберите от 1 до 92 завершённых суток по Москве');
+    const report = vehicleEconomics(db,period);
+    response.setHeader('Cache-Control','private, no-store');
+    if (!url.searchParams.has('excel')) return json(response,200,report);
+    const file = await economicsExcel(report);
+    response.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition':`attachment; filename="vehicles-${period.from}-${period.to}.xlsx"`});
+    return response.end(file);
   }
   if (request.method === 'GET' && pathname === '/api/reports') {
     const user = requireReports(request, response);
@@ -17742,6 +17785,9 @@ async function api(request, response, url) {
     // frameCorridorKm) — замена целиком стирала бы их при каждом
     // сохранении «Общих» настроек.
     if (body.calculation !== undefined) {
+      const rate=body.calculation?.vehicleEconomicsRate;
+      if(rate!==undefined && (!Number.isFinite(rate) || rate<=0 || Number(rate.toFixed(2))!==rate))
+        return errorJson(response,422,'Укажите положительный норматив в рублях с точностью до копеек');
       body.calculation = { ...settingsObject(db).calculation, ...body.calculation };
     }
     for (const key of ['general', 'calculation', 'statuses', 'rejectionReasons',

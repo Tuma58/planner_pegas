@@ -1,3 +1,4 @@
+import {economicsDialog,canReadEconomics} from './vehicle-economics.js';
 import {forecastLine,wireForecast} from './revenue-forecast.js';
 import { briefDialog } from './period-summary.js';
 import { renderEfficiency } from './efficiency.js';
@@ -475,6 +476,7 @@ export async function renderBoss(container, context) {
           <option value="history">История периодов</option>
         </select>
         <button class="button small" id="bossReport">📄 Сформировать</button>
+        ${canReadEconomics(state.data?.user)?'<button class="button small" id="vehicleEconomics">Экономика каждого ТС</button>':''}
         <button class="button ghost small" id="bossDaily"
           title="Ежедневный отчёт по использованию автопарка: срез состояний, выручка и порожняк за день">📆 Отчёт дня</button>
         <button class="button ghost small" id="bossDemurrage"
@@ -728,6 +730,7 @@ export async function renderBoss(container, context) {
       toast(`Период «${periodLabel}» закрыт`);
     } catch (error) { toast(error.message, 'error'); }
   };
+  document.getElementById('vehicleEconomics')?.addEventListener('click',()=>economicsDialog(context,from,to));
   document.getElementById('bossReport').onclick = () =>
     context.openReport(document.getElementById('bossReportKind').value, from, to);
   // Поиск по странице: фильтрует строки всех таблиц отчёта (итоги .tot остаются).

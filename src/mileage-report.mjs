@@ -58,7 +58,7 @@ export function mileageRoutes(db,from,to,id=null) {
 
 // Для каждого дня читаем соседние снимки даже за границами запроса.
 // Распределение многодневной разности не является суточным измерением.
-export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
+export function mileageReport(db,fromDay,toDayExcl,vehicleId=null,{includeId=false}={}) {
   const from=midnight(fromDay),to=midnight(toDayExcl),days=(to-from)/DAY;
   if(!Number.isInteger(days)||days<=0) throw new RangeError('Неверный период пробега');
   const target=Number(settingsObject(db).calculation?.dailyKmTarget)||500;
@@ -69,6 +69,12 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
   const verified=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pilot_day_checks'").get()
     ?db.prepare('SELECT day,km,source,reason,attempts,checked FROM pilot_day_checks WHERE vehicle_id=? AND day>=? AND day<?'):null;
   const history=verified?db.prepare('SELECT since,until,imei FROM pilot_bindings WHERE vehicle_id=? ORDER BY since'):null;
+  const recovered=verified?db.prepare(`SELECT r.day,r.km,r.source,r.reason FROM mileage_recovery r
+    JOIN pilot_bindings b ON b.id=r.binding_id AND b.vehicle_id=r.vehicle_id
+    WHERE r.vehicle_id=? AND r.day>=? AND r.day<? AND r.km>0
+      AND b.since<=unixepoch(r.day,'-3 hours') AND (b.until IS NULL OR b.until>=unixepoch(r.day,'+21 hours'))
+      AND NOT EXISTS (SELECT 1 FROM pilot_bindings x WHERE (x.imei=b.imei OR x.vehicle_id=b.vehicle_id)
+        AND x.id<>b.id AND x.since<unixepoch(r.day,'+21 hours') AND (x.until IS NULL OR x.until>unixepoch(r.day,'-3 hours')))`):null;
   const begin=shift(fromDay,-92),finish=shift(toDayExcl,92);
   const left=shift(begin,-184),right=shift(finish,92);
   const {result:byCar,legs}=mileageRoutes(db,midnight(left),midnight(right),vehicleId);
@@ -77,6 +83,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
   for(const v of fleet){
     if (v.in_since >= toDayExcl) continue;
     const checked=new Map((verified?.all(v.id,left,right)??[]).map(r=>[r.day,r]));
+    const restored=new Map((recovered?.all(v.id,left,right)??[]).map(r=>[r.day,r]));
     const track=new Map(runs.all(v.id,left,right).map(r=>[r.day,r]));
     const route=byCar.get(v.id) || new Map();
     const bindings=history?.all(v.id)??[];
@@ -90,7 +97,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
       let movement=0;
       for(let j=0;j<n;j++){
         const d=shift(a.day,j),r=track.get(d);
-        movement+=Math.max(checked.get(d)?.km??0,valid(r?.km)?r.km:0,valid(r?.can_km)?r.can_km:0,route.get(d)?.route||0);
+        movement+=Math.max(restored.get(d)?.km??0,checked.get(d)?.km??0,valid(r?.km)?r.km:0,valid(r?.can_km)?r.can_km:0,route.get(d)?.route||0);
       }
       const stuck=delta===0 && movement>0 || movement>1000 && delta<movement/10;
       // Never subtract readings from opposite sides of a tracker change.
@@ -114,11 +121,14 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
       const verifiedDay=checked.get(day),r=track.get(day),o=intervals.get(day),t=route.get(day);
       let km=null,source='нет данных',reason=o?.reason || 'Нет пригодной пары показаний';
       if(o && !o.reason){km=o.km;source=km?'одометр':'стоянка';reason=o.distribution?'Распределено по дням':null;}
+      else if(restored.has(day)&&(!valid(verifiedDay?.km)||verifiedDay.source==='GPS оценка')){
+        ({km,source,reason}=restored.get(day));
+      }
       else if(valid(verifiedDay?.km)){km=verifiedDay.km;source=verifiedDay.source;reason=verifiedDay.reason;}
       else if(valid(r?.can_km)||valid(r?.km)){km=valid(r.can_km)?r.can_km:r.km;source='кэш';}
       else if(t?.route>0){km=t.route;source='координаты';reason+=' · нет достоверного суточного трека';}
       const warnings=[...(t?.warnings||[])];
-      if(verifiedDay?.km===null)warnings.push(verifiedDay.reason);
+      if(verifiedDay?.km===null&&!restored.has(day))warnings.push(verifiedDay.reason);
       if(v.out_since && day>=v.out_since)warnings.push('Проверить привязку после вывода ТС');
       const quality=km===null?'missing':o?.distribution||['координаты','GPS оценка'].includes(source)?'estimated':
         source==='кэш'?'legacy':source==='одометр'||source==='стоянка'?'measured':'recovered';
@@ -146,7 +156,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     const source=names.length===1?names[0]:'смешанный';
     sources[source]=(sources[source]||0)+1;
     const rawKm=sum(details,'km'),rawLoaded=sum(details,'loaded');
-    perVehicle.push({balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
+    perVehicle.push({...(includeId?{vehicleId:v.id}:{}),balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
       empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/details.length),source,coverage,details});
   }
   const rawKm=sum(daily,'km'),rawLoaded=sum(daily,'loaded');

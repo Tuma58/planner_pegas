@@ -105,3 +105,45 @@ test('Сбой запроса GPS не отменяет проверку CAN и 
   assert.equal(dayTotal.rawKm,275);
   assert.equal(dayTotal.daily[0].quality.recovered.km,275);
 });
+
+import {recoverMileage,mileageJournal,reconcileTrack} from '../src/mileage-recovery.mjs';
+import {vehicleEconomics} from '../src/vehicle-economics.mjs';
+
+test('Архив Pilot · форматы треков, CAN, полночь, пропуски и расхождения',()=>{
+  const leg={ts:start+100,te:start+3700,length:47.25};
+  const track={data:{tracks:[leg,leg]}};
+  assert.equal(reconcileTrack(start,track,null).km,47.25);
+  assert.equal(reconcileTrack(start,null,{points:[{start_odo:100,stop_odo:155}]}).km,55);
+  assert.equal(reconcileTrack(start,track,{points:{start_odo:100,stop_odo:280}}).km,null);
+  assert.equal(reconcileTrack(start,{data:{tracks:[{...leg,ts:start-60}]}},null).km,null);
+  assert.equal(reconcileTrack(start,{data:{tracks:[]}},null).km,null);
+});
+
+test('Архив · 120 суток, замена оценки, контроль ПЛ и ремонта, прибыль без двойного учёта',async t=>{
+  const db=fixture(t);
+  db.exec(`CREATE TABLE pl_docs(doc);
+    CREATE TABLE expenses(id,vehicle_id,trip_id,category_id,spent_on);
+    CREATE TABLE expense_categories(id,kind,name);
+    UPDATE pilot_bindings SET since=${start};
+    UPDATE pilot_bindings SET until=${stop};
+    INSERT INTO vehicle_dispositions(id,vehicle_id,kind,starts_at,ends_at) VALUES('r','a','repair','2026-12-01 05:00','2026-12-01 08:00');
+    INSERT INTO trips(id,vehicle_id,distance_km,starts_at,ends_at,unloaded_at,status)
+      VALUES('x','a',60,'2026-12-01 01:00','2026-12-01 09:00','2026-12-01 09:00','done')`);
+  db.prepare('INSERT INTO pl_docs VALUES(?)').run(JSON.stringify({number:'1',vehicleId:'a',start:new Date(start*1000),end:new Date(stop*1000),km0:100,km1:180}));
+  const period={from:day,to:day,until:'2026-12-02'};
+  assert.equal(vehicleEconomics(db,period).total.cost,3660);
+  const api=async path=>path.includes('/track?')?{data:{tracks:[{ts:start+100,te:start+5500,length:90}]}}:null;
+  const opts={now:start+120*86400,pause:async()=>{}};
+  assert.equal((await recoverMileage(db,api,opts)).saved,1);
+  assert.equal((await recoverMileage(db,api,opts)).requested,0);
+  assert.equal(vehicleEconomics(db,period).total.profit,-5490);
+  const row=mileageJournal(db,day,period.until).rows[0];
+  assert.ok(row.repair);
+  assert.equal(row.pl[0].km,80);
+  assert.equal(row.source,'Трек Pilot');
+  assert.ok(row.notes.includes('Расхождение с ПЛ'));
+  db.exec('DELETE FROM mileage_recovery');
+  assert.equal((await recoverMileage(db,api,{...opts,now:opts.now+86400})).requested,0);
+  await recoverMileage(db,async path=>{db.exec("INSERT INTO period_snapshots VALUES('2026-12-01','2026-12-02')");return api(path)},opts);
+  assert.equal(db.prepare('SELECT count(*) n FROM mileage_recovery').get().n,0);
+});

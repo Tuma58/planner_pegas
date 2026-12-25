@@ -1,3 +1,4 @@
+import {mileageJournal} from './mileage-journal.js';
 import {freshnessHtml} from './pl-controls.js';
 import {api,escapeHtml as e,renderInto,toast} from './api.js';
 import {upload,registry} from './pl.js';
@@ -50,10 +51,11 @@ function reasons(v){
 export function renderHub(container,ctx,tools){
   ensureStyles();
   const {state}=ctx, user=state.data.user;
+  const journal=!user.guest&&(user.role==='admin'||user.roles?.includes('admin')||user.access?.sets?.includes('drv_head'));
   const bills=state.resourceView==='bills';
   const canRead=!user.guest&&(user.role==='admin'||user.roles?.includes('admin')||user.access?.sets?.some(s=>['drv_acc','drv_head','drv_column','dir_head','admin'].includes(s)));
   const html=`<section class="rh" data-view="${state.resourceView}">
-    <header><h2>Ресурс</h2>${btn('fleet','Справочник ТС')}${btn('drivers','Водители')}${btn('inventory','Инвентаризация ТС')}</header>
+    <header><h2>Ресурс</h2>${btn('fleet','Справочник ТС')}${btn('drivers','Водители')}${btn('inventory','Инвентаризация ТС')}${journal?btn('mileageJournal','Журнал пробега'):''}</header>
     <nav>${[['overview','Обзор'],['schedule','График'],['gantt','Гант'],...(canRead?[['bills','Путевые листы']]:[]),['attendance','Контроль явки'],['sheet','Табель']].map(([k,t])=>btn(k,t,k===state.resourceView?'selected':'')).join('')}</nav>
     <div data-nak></div><article>Загружаем парк…</article><dialog aria-label="Работа с ресурсом"></dialog></section>`;
   if(!renderInto(container,html)&&container.querySelector('.rh')?.refresh){
@@ -66,6 +68,7 @@ export function renderHub(container,ctx,tools){
   const fields=v=>[v.plate,v.trailer_plate,...v.crew.map(d=>d.full_name),...v.docs.flatMap(d=>[d.driver,d.trailer,d.number])];
   const actions={...tools,fleet:ctx.openFleet,drivers:ctx.openDrivers,close:()=>dialog.close(),
     back:()=>{stack.pop();show()},load:()=>upload(ctx,()=>refresh(true)),register:()=>registry(registryContext,refresh),issues:()=>registry(registryContext,refresh,true)};
+  if(journal)actions.mileageJournal=()=>push('Журнал пробега',mileageJournal);
   const registryContext={...ctx,openTruck:(id,tab='pair')=>{
     const v=find(id);
     if(!v)return;
