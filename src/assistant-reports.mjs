@@ -59,7 +59,7 @@ export async function exportTaskReport(snapshot, format) {
   return exportSheet('Задачи',[[snapshot.period],[snapshot.source],[snapshot.at],headings,...data]);
 }
 
-export async function exportSheet(title,values,{rowStyles,filterRow}={}) {
+export async function exportSheet(title,values,{rowStyles,filterRow,widths,additionalSheets=[]}={}) {
   const escape = value => String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
     .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
   const zip = new Zip();
@@ -89,11 +89,35 @@ export async function exportSheet(title,values,{rowStyles,filterRow}={}) {
     view='<sheetViews><sheetView workbookViewId="0"><pane xSplit="3" topLeftCell="D1" activePane="topRight" state="frozen"/></sheetView></sheetViews>';
     if(filterRow) filter=`<autoFilter ref="A${filterRow}:${String.fromCharCode(64+values[filterRow-1].length)}${values.length}"/>`;
   }
-  const rows=values.map((row,i)=>{
-    const style=rowStyles?.[i]?` s="${rowStyles[i]}"`:'';
-    return '<row>'+row.map(value=>typeof value==='number' ? `<c${style}><v>${value}</v></c>` :
-      `<c${style} t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>';
-  }).join('');
-  zip.file('xl/worksheets/sheet1.xml',`<worksheet xmlns="${main}">${view}<cols><col min="1" max="1" width="45" customWidth="1"/><col min="2" max="${rowStyles?16:18}" width="21" customWidth="1"/>${rowStyles?'<col min="17" max="17" width="64" customWidth="1"/><col min="18" max="19" width="22" customWidth="1"/><col min="20" max="20" width="70" customWidth="1"/><col min="21" max="23" width="22" customWidth="1"/>':''}</cols><sheetData>${rows}</sheetData>${filter}</worksheet>`);
+  function sheetXml(values,widths,header,styles){
+    const rows=values.map((row,i)=>{
+      const style=styles?.[i]?` s="${styles[i]}"`:'';
+      return '<row>'+row.map(value=>typeof value==='number' ? `<c${style}><v>${value}</v></c>` :
+        `<c${style} t="inlineStr"><is><t>${escape(value)}</t></is></c>`).join('')+'</row>';
+    }).join('');
+    const cols=widths?widths.map((w,i)=>`<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join(''):`<col min="1" max="1" width="45" customWidth="1"/><col min="2" max="${rowStyles?16:18}" width="21" customWidth="1"/>${rowStyles?'<col min="17" max="17" width="64" customWidth="1"/><col min="18" max="19" width="22" customWidth="1"/><col min="20" max="20" width="70" customWidth="1"/><col min="21" max="23" width="22" customWidth="1"/>':''}`;
+    let pane=view,autoFilter=filter;
+    if(widths && header){
+      pane=`<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="${header}" topLeftCell="B${header+1}" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>`;
+      let end='';
+      for(let n=widths.length;n>0;n=Math.floor((n-1)/26)) end=String.fromCharCode(65+(n-1)%26)+end;
+      autoFilter=`<autoFilter ref="A${header}:${end}${values.length}"/>`;
+    }
+    return `<worksheet xmlns="${main}">${pane}<cols>${cols}</cols><sheetData>${rows}</sheetData>${autoFilter}</worksheet>`;
+  }
+  zip.file('xl/worksheets/sheet1.xml',sheetXml(values,widths,filterRow,rowStyles));
+  if(additionalSheets.length){
+    const append=async(path,tag,xml)=>{
+      const content=await zip.file(path).async('string');
+      zip.file(path,content.replace('</'+tag+'>',()=>xml+'</'+tag+'>'));
+    };
+    for(const [index,sheet] of additionalSheets.entries()){
+      const n=index+2, id='sheet'+n;
+      await append('xl/workbook.xml','sheets',`<sheet name="${escape(sheet.title)}" sheetId="${n}" r:id="${id}"/>`);
+      await append('xl/_rels/workbook.xml.rels','Relationships',`<Relationship Id="${id}" Type="${rel}/worksheet" Target="worksheets/sheet${n}.xml"/>`);
+      await append('[Content_Types].xml','Types',`<Override PartName="/xl/worksheets/sheet${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`);
+      zip.file(`xl/worksheets/sheet${n}.xml`,sheetXml(sheet.values,sheet.widths,sheet.filterRow,sheet.rowStyles));
+    }
+  }
   return zip.generateAsync({type:'nodebuffer'});
 }

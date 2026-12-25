@@ -58,7 +58,7 @@ export function mileageRoutes(db,from,to,id=null) {
 
 // Для каждого дня читаем соседние снимки даже за границами запроса.
 // Распределение многодневной разности не является суточным измерением.
-export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
+export function mileageReport(db,fromDay,toDayExcl,vehicleId=null,{includeId=false}={}) {
   const from=midnight(fromDay),to=midnight(toDayExcl),days=(to-from)/DAY;
   if(!Number.isInteger(days)||days<=0) throw new RangeError('Неверный период пробега');
   const target=Number(settingsObject(db).calculation?.dailyKmTarget)||500;
@@ -146,7 +146,7 @@ export function mileageReport(db,fromDay,toDayExcl,vehicleId=null) {
     const source=names.length===1?names[0]:'смешанный';
     sources[source]=(sources[source]||0)+1;
     const rawKm=sum(details,'km'),rawLoaded=sum(details,'loaded');
-    perVehicle.push({balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
+    perVehicle.push({...(includeId?{vehicleId:v.id}:{}),balance:balance(details),plate:v.plate,km:Math.round(rawKm),rawKm,rawLoaded,loaded:Math.round(rawLoaded),
       empty:Math.round(rawKm-rawLoaded),perDay:Math.round(rawKm/details.length),source,coverage,details});
   }
   const rawKm=sum(daily,'km'),rawLoaded=sum(daily,'loaded');
