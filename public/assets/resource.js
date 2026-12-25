@@ -361,7 +361,9 @@ export function periodAssignDialog(context, preset = {}) {
   const items = (data.driverAssignments || [])
     .filter(item => String(item.ends_at).slice(0, 10) >= today)
     .sort((a, b) => String(a.starts_at).localeCompare(String(b.starts_at)));
-  const canWrite = (data.user.permissions || []).includes('fleet:write');
+  const canDelete = (data.user.permissions || []).includes('fleet:write');
+  const canWrite = canDelete ||
+    (context.ganttOnly && data.user.permissions?.includes('resource-gantt:write'));
   context.showModal(`<h2>📌 Закрепление на период</h2>
     <p class="muted">Подмена на межвахту или командировка: водитель работает на этой сцепке
       в заданные даты — поверх постоянного закрепления. Один водитель не может быть
@@ -394,7 +396,7 @@ export function periodAssignDialog(context, preset = {}) {
         <span style="flex:1;min-width:0"><b>${escapeHtml(item.driver_name || '🚫 пусто (водителя нет)')}</b>
           → <span class="mono">${escapeHtml(item.vehicle_plate)}</span>
           <small class="muted" style="display:block">${String(item.starts_at).slice(0, 10)} → ${String(item.ends_at).slice(0, 10)}${item.note ? ` · ${escapeHtml(item.note)}` : ''}</small></span>
-        ${canWrite ? `<button class="button ghost small danger" data-pa-del="${item.id}">✕</button>` : ''}
+        ${canDelete ? `<button class="button ghost small danger" data-pa-del="${item.id}">✕</button>` : ''}
       </div>`).join('') || '<p class="muted">Периодных закреплений нет.</p>'}</div>`);
   if (canWrite) {
     // Упрощение: курсор сразу в поиске водителя — сцепка и даты уже
@@ -1501,15 +1503,16 @@ function renderScheduleNative(container, context) {
 }
 
 export async function renderResource(container, context) {
-  const { state, readOnly = false } = context;
+  const { state, readOnly = false, ganttOnly = false } = context;
+  const fullResource = !readOnly && !ganttOnly;
   const data = state.data;
   // Этап 4 перестройки (04.10): старая сетка «По ТС/По водителям»
   // выведена; вкладка открывается с обзора парка.
   // Код сетки остаётся в файле страховкой до стабилизации.
-  if (!readOnly && !['overview','bills','gantt','schedule'].includes(state.resourceView)) {
+  if (fullResource && !['overview','bills','gantt','schedule'].includes(state.resourceView)) {
     state.resourceView = 'overview';
   }
-  const view = readOnly ? 'gantt' : state.resourceView;
+  const view = fullResource ? state.resourceView : 'gantt';
   if (view === 'schedule') return renderScheduleNative(container, context);
   parkScheduleKeeper();
   if (view==='overview'||view==='bills') return renderHub(container,context,{
@@ -1647,7 +1650,7 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
   }).join('');
 
   const savedScrolls = captureScrolls(container);
-  const questions = readOnly ? [] : questionsForOwner(await loadOpenQuestions(), 'Ресурс');
+  const questions = !fullResource ? [] : questionsForOwner(await loadOpenQuestions(), 'Ресурс');
   // Перегоны порожним: ресурсник должен видеть, кто из парка едет пустым и
   // когда освободится, — иначе машина «пропадает» из планирования.
   const activeTransfers = (data.dispositions || [])
@@ -1684,8 +1687,8 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
         <span class="v">${withState.length}<small>маш</small></span>
         <span class="d">${filter || query ? `показано ${visible.length}` : `на ${refDay.split('-').reverse().join('.')}`}</span></div>
       ${badges}${filter ? '<button class="dbadge clear" data-kind="">✕ сброс</button>' : ''}</div>
-    ${readOnly ? '' : coverageHtml}
-    ${readOnly ? '' : questionsStripHtml(questions, { title: '📞 Вопросы водителей — ресурсу', compact: true, open: state.resourceQuestionsOpen })}
+    ${fullResource ? coverageHtml : ''}
+    ${!fullResource ? '' : questionsStripHtml(questions, { title: '📞 Вопросы водителей — ресурсу', compact: true, open: state.resourceQuestionsOpen })}
     ${transfersHtml}
     <section class="section dept-drv res-gantt">
     <div class="sec-h reshead">
@@ -1701,7 +1704,7 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
             value="${escapeHtml(state.resourceQuery || '')}">
           ${filter || query ? `<span class="muted" style="font-size:var(--fs-xs)">показано ${visible.length} из ${withState.length}</span>` : ''}
         </span>
-        ${readOnly ? '' : `<span class="resctl-group">
+        ${!fullResource ? '' : `<span class="resctl-group">
           ${context.openStats ? '<button class="button ghost small" id="resourceStats" title="Машино-дни, КТГ и выручка по каждой сцепке за месяц">Аналитика</button>' : ''}
           ${context.openDrivers ? '<button class="button ghost small" id="resourceDrivers" title="Справочник водителей: закрепление, отпуска, кто без машины">Водители</button>' : ''}
           <button class="button ghost small" data-home>Обзор</button><span data-pl></span><button class="button ghost small" id="resourceAttendance"
@@ -1716,14 +1719,18 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
         <span class="resctl-group">
           <button class="button ghost small" id="resourceTransfer"
             title="Перегон порожним: отправить машину под погрузку, на базу, в ремонт или на пересменку">🚚 Перегон</button>
+        </span>`}
+        ${readOnly ? '' : `<span class="resctl-group">
           <button class="button ghost small" id="resourceTrailerMove"
             title="Перецепка прицепа: снять с одного тягача и повесить на другой (или отцепить) — прицеп числится ровно за одной сцепкой">🔗 Перецепка</button>
           <button class="button ghost small" id="resourcePeriod"
             title="Периодные закрепления водителей за ТС: подмены на межвахту, командировки">📌 На период</button>
+          ${fullResource ? `
           <button class="button small" id="resourceSchedulePage"
             title="График работы и закрепления — главный инструмент планирования людей: экипажи, план/факт, вахтовые режимы, сверхвахта к доплате; явка, табель и закрепления питаются отсюда">📋 График</button>
           ${state.data.user.canAnnulVehicle ? '<a class="button ghost small" href="/fleet-inventory.html">Инвентаризация ТС</a>' : ''}
       ${context.openFleet ? '<button class="button ghost small" id="resourceFleet" title="Весь парк: карточки, замена водителя и прицепа, планирование">Справочник ТС</button>' : ''}
+          ` : ''}
           <button class="button small" id="resourceAdd">+ диспозиция</button>
         </span>`}
       </div>
@@ -1743,7 +1750,7 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
 
   // Разметка не изменилась — DOM не трогаем: без мигания и прыжков.
   const changed = renderInto(container, html);
-  if (!readOnly) coveragePanel(container, state, refDay);
+  if (fullResource) coveragePanel(container, state, refDay);
   if (!changed) {
     restoreScrolls(container, savedScrolls);
     // Каркас тот же, но данные могли смениться (закрепление из окошка,
@@ -1752,7 +1759,7 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
     if (view !== 'gantt') loadResourceSchedule(container, context);
     return;
   }
-  if (!readOnly) wireQuestionsStrip(container, context, questions);
+  if (fullResource) wireQuestionsStrip(container, context, questions);
   container.querySelector('[data-questions-toggle]')?.addEventListener('toggle', event => {
     state.resourceQuestionsOpen = event.currentTarget.open;
   });
@@ -1788,25 +1795,27 @@ ${escapeHtml(item.note)}` : ''}"><b>${meta.short}</b>${item.note ? ` · ${escape
   });
   // Просмотр заканчивается после фильтров, до команд и обработчиков перетаскивания.
   if (readOnly) return;
-  if (context.openStats) container.querySelector('#resourceStats').onclick = () => context.openStats();
-  if (context.openDrivers) container.querySelector('#resourceDrivers').onclick = () => context.openDrivers();
-  const home=container.querySelector('[data-home]');
-  if(home)home.onclick=()=>{state.resourceView='overview';context.rerenderMain()};
-  if (!readOnly) mountPl(container,context,false,{monthIso,dayWidth});
-  container.querySelector('#resourceAttendance').onclick = () => attendanceDialog(context);
-  container.querySelector('#resourceTimesheet').onclick = () => timesheetDialog(context);
-  container.querySelector('#resourceDemurrage').onclick = () => demurrageDialog(context);
-  container.querySelector('#resourceInventory').onclick = () => inventoryDialog(context, 'resource');
-  // Перегон из шапки: сначала выбираем сцепку, дальше обычная форма перегона.
-  container.querySelector('#resourceTransfer').onclick = () => transferPickVehicleDialog(context);
+  if (fullResource) {
+    if (context.openStats) container.querySelector('#resourceStats').onclick = () => context.openStats();
+    if (context.openDrivers) container.querySelector('#resourceDrivers').onclick = () => context.openDrivers();
+    const home=container.querySelector('[data-home]');
+    if(home)home.onclick=()=>{state.resourceView='overview';context.rerenderMain()};
+    mountPl(container,context,false,{monthIso,dayWidth});
+    container.querySelector('#resourceAttendance').onclick = () => attendanceDialog(context);
+    container.querySelector('#resourceTimesheet').onclick = () => timesheetDialog(context);
+    container.querySelector('#resourceDemurrage').onclick = () => demurrageDialog(context);
+    container.querySelector('#resourceInventory').onclick = () => inventoryDialog(context, 'resource');
+    // Перегон из шапки: сначала выбираем сцепку, дальше обычная форма перегона.
+    container.querySelector('#resourceTransfer').onclick = () => transferPickVehicleDialog(context);
+    container.querySelector('#resourceSchedulePage').onclick = () => {
+      state.resourceView = 'schedule';
+      (context.rerenderMain || (() => renderResource(container, context)))();
+    };
+    if (state.resourceView !== 'gantt') loadResourceSchedule(container, context);
+    if (context.openFleet) container.querySelector('#resourceFleet').onclick = () => context.openFleet();
+  }
   container.querySelector('#resourceTrailerMove').onclick = () => trailerMoveDialog(context);
   container.querySelector('#resourcePeriod').onclick = () => periodAssignDialog(context);
-  container.querySelector('#resourceSchedulePage').onclick = () => {
-    state.resourceView = 'schedule';
-    (context.rerenderMain || (() => renderResource(container, context)))();
-  };
-  if (state.resourceView !== 'gantt') loadResourceSchedule(container, context);
-  if (context.openFleet) container.querySelector('#resourceFleet').onclick = () => context.openFleet();
   container.querySelector('#resourceAdd').onclick = () => context.openDisposition(null, {
     vehicle_id: data.vehicles[0]?.id,
     starts_at: fromLocalInput(`${refDay}T00:00`),

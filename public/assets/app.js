@@ -1227,7 +1227,8 @@ function renderViewTabs() {
   }
   const current = byIdView.get(state.view);
   byId('pageTitle').textContent = current ? viewTitle(current) : '';
-  byId('pageHint').textContent = VIEW_META[state.view]?.[1] || '';
+  byId('pageHint').textContent = state.view === 'log-resource' && can('resource-gantt:write')
+    ? 'Гант ресурса · редактирование' : VIEW_META[state.view]?.[1] || '';
   byId('viewTabs').onclick = event => {
     const button = event.target.closest('[data-view]');
     if (!button) return;
@@ -1366,7 +1367,9 @@ function renderMain() {
       openAssign: order => assignDialog(order, state.data, showModal, closeModal, reload)
     });
   } else if (state.view === 'log-resource') {
-    renderResource(byId('timeline'), { state, readOnly: true });
+    renderResource(byId('timeline'), can('resource-gantt:write')
+      ? { state, ganttOnly: true, openDisposition, showModal, closeModal, onReload: reload }
+      : { state, readOnly: true });
   } else if (state.view === 'resource') {
     renderResource(byId('timeline'), {
       state, can, openDisposition, openFleet: openFleetDirectory,
@@ -2545,7 +2548,7 @@ function openDisposition(item = null, prefill = null) {
     <label class="field">Комментарий<input name="note" value="${escapeHtml(item?.note || '')}"></label>
     <p class="muted" id="dispShiftHint" style="display:none;margin:4px 0 0"></p>
     <div class="modal-actions">
-      ${item ? '<button type="button" class="button danger" id="deleteDisposition">Удалить</button>' : ''}
+      ${item && can('fleet:write') ? '<button type="button" class="button danger" id="deleteDisposition">Удалить</button>' : ''}
       <button type="button" class="button ghost" data-close>Отмена</button>
       <button class="button">Сохранить</button>
     </div></form>`);
@@ -2603,7 +2606,7 @@ function openDisposition(item = null, prefill = null) {
       closeModal(); toast('Интервал сохранен'); await reload();
     } catch (error) { toast(error.message, 'error'); }
   };
-  if (item) byId('deleteDisposition').onclick = async () => {
+  if (item && can('fleet:write')) byId('deleteDisposition').onclick = async () => {
     try {
       await api(`/api/dispositions/${item.id}`, { method: 'DELETE' });
       closeModal(); toast('Интервал удален'); await reload();
