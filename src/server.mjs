@@ -448,6 +448,12 @@ function requirePermission(request, response, permission) {
   return user;
 }
 
+function requireGanttEditor(request, response) {
+  const permission = hasPermission(currentUser(request), 'resource-gantt:write')
+    ? 'resource-gantt:write' : 'fleet:write';
+  return requirePermission(request, response, permission);
+}
+
 function mutationOriginAllowed(request) {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return true;
   const origin = request.headers.origin;
@@ -13792,7 +13798,7 @@ async function api(request, response, url) {
   }
 
   if (request.method === 'POST' && pathname === '/api/trailer-move') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const result=moveTrailer(db,body,user.id);
@@ -14420,9 +14426,9 @@ async function api(request, response, url) {
     // Диспозиции ведёт ресурсник (fleet:write); диспетчеру право нужно
     // для внештатной «поломки» — ремонт оформляется прямо из контроля.
     const dispositionActor = currentUser(request);
-    const dispositionPermission = hasPermission(dispositionActor, 'fleet:write')
-      ? 'fleet:write' : 'trip-status:write';
-    const user = requirePermission(request, response, dispositionPermission);
+    const user = hasPermission(dispositionActor, 'trip-status:write')
+      ? requirePermission(request, response, 'trip-status:write')
+      : requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     if (!canCreateDisposition(user, body)) return errorJson(response, 403, 'Изменение ресурса недоступно');
@@ -14474,7 +14480,7 @@ async function api(request, response, url) {
   }
   match = route(/^\/api\/dispositions\/([^/]+)$/, pathname);
   if (match && request.method === 'PATCH') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const current = db.prepare('SELECT * FROM vehicle_dispositions WHERE id=?').get(match[0]);
@@ -16591,7 +16597,7 @@ async function api(request, response, url) {
 
   // Периодные закрепления водителя за ТС: подмена на межвахту, командировка.
   if (request.method === 'POST' && pathname === '/api/driver-assignments') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const row = createDriverAssignment(db, {
@@ -17313,6 +17319,7 @@ async function api(request, response, url) {
     const extra = new Map(db.prepare(`SELECT id, must_change_password, guest_until, guest_note,
         password_changed_at FROM users WHERE deleted_at IS NULL`).all().map(row => [row.id, row]));
     for (const item of list.users) {
+      item.logisticsGanttEditor = hasPermission(item, 'resource-gantt:write');
       item.roleSets = setsOf.get(item.id) || [];
       item.roleSetTitles = item.roleSets.map(id => titleOf.get(id) || id);
       const row = extra.get(item.id) || {};
