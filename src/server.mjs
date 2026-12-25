@@ -1,3 +1,4 @@
+import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
 import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
@@ -3761,6 +3762,18 @@ setInterval(watchWrap('collectOdoSnapshots', collectOdoSnapshots), 3_600_000);
 setTimeout(collectOdoSnapshots, 200_000);
 
 setTimeout(collectDailyRuns, 160_000);
+
+// Независимый ограниченный проход по проблемным суткам. Рабочие опросы не ждут архив.
+let recoveringMileage=false;
+async function recoverHistory(){
+  if(recoveringMileage||!monitoringConfig().login)return;
+  recoveringMileage=true;
+  try { console.log('Pilot · восстановление',await recoverMileage(db,pilotApi)); }
+  catch(err){ console.error('Pilot · восстановление',err.message); }
+  finally { recoveringMileage=false; }
+}
+setTimeout(recoverHistory,20_000);
+setInterval(recoverHistory,3_600_000);
 
 // ── Дедупликация справочника клиентов ──
 // Гонка «проверил-вставил» без уникального индекса наплодила по 2-16
@@ -16293,6 +16306,18 @@ async function api(request, response, url) {
     if (!valid(from) || !valid(to) || to < from || Date.parse(to) - Date.parse(from) >= 62 * 864e5)
       return errorJson(response, 422, 'Укажите период от 1 до 62 дней');
     return json(response, 200, resourceCoverage(db, from, addDayIso(to)));
+  }
+  if(request.method==='GET' && pathname==='/api/resource-stats/mileage-journal'){
+    const user=requirePermission(request,response,'planner:read');
+    if(!user)return;
+    const access=accessOf(db,user);
+    if(Number(user.guest)||!(rolesOf(user).includes('admin')||
+        (access.sets.includes('drv_head')&&access.views?.includes('resource'))))
+      return errorJson(response,403,'Журнал доступен руководителю эксплуатации');
+    const period=economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
+    if(!period)return errorJson(response,422,'Выберите от 1 до 92 завершённых суток МСК');
+    response.setHeader('Cache-Control','private, no-store');
+    return json(response,200,mileageJournal(db,period.from,period.until));
   }
   if (request.method === 'GET' && pathname === '/api/resource-stats') {
     const user = requirePermission(request, response, 'planner:read');

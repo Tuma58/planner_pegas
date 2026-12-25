@@ -30,6 +30,10 @@ export function migratePilotDays(db){
       attempts INTEGER NOT NULL, checked INTEGER NOT NULL, retry INTEGER,
       reason TEXT NOT NULL, gps REAL, can REAL, km REAL, source TEXT,
       PRIMARY KEY(vehicle_id,day));
+    CREATE TABLE IF NOT EXISTS mileage_recovery(
+      vehicle_id TEXT NOT NULL, day TEXT NOT NULL, binding_id INTEGER NOT NULL,
+      checked INTEGER NOT NULL, attempts INTEGER NOT NULL, reason TEXT NOT NULL,
+      km REAL, source TEXT, gps REAL, can REAL, PRIMARY KEY(vehicle_id,day));
     CREATE INDEX IF NOT EXISTS pilot_days_date ON pilot_day_checks(day);
   `);
 }
@@ -77,6 +81,8 @@ export function ownerQuery(db){
     AND (v.in_since IS NULL OR v.in_since<=:day)
     AND (NULLIF(v.out_since,'') IS NULL OR v.out_since>:day)
     AND (v.status<>'out' OR v.out_since>:day)
+    AND NOT EXISTS(SELECT 1 FROM pilot_bindings x WHERE x.vehicle_id=b.vehicle_id AND x.id<>b.id
+      AND x.since<:stop AND (x.until IS NULL OR x.until>:start))
     AND NOT EXISTS(SELECT 1 FROM pilot_bindings x WHERE x.imei=b.imei AND x.id<>b.id
       AND x.since<:stop AND (x.until IS NULL OR x.until>:start))
     AND NOT EXISTS(SELECT 1 FROM period_snapshots WHERE period_start<=:day AND period_end>:day)`);
@@ -126,7 +132,9 @@ export async function collectPilotDays(db,api,{now=Math.floor(Date.now()/1000),d
       const trips=await fetch('/api/v3/vehicles/trips'+path+'&ts='+Math.max(binding.since,start-DAY)+'&te='+(stop-1));
       await pause();
       const odo=await fetch('/api/v3/vehicles/odo-fuel'+path+'&ts='+start+'&te='+(stop-1));
-      data=readDay(start,trips?.data,odo?.points);
+      const segments=trips?.data?.trips??trips?.data?.tracks??trips?.data;
+      const points=Array.isArray(odo?.points)?(odo.points.length===1?odo.points[0]:null):odo?.points;
+      data=readDay(start,Array.isArray(segments)?segments.map(s=>({...s,gps:s.gps??s.length})):null,points);
     }catch{data={reason:'Ошибка опроса'};}
     await pause();
     if(check.get(params)?.id!==binding.id)continue;
