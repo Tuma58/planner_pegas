@@ -172,6 +172,7 @@ export function agentScopeFor(method,path) {
   if(method==='POST' && ['/api/agent/v1/suggest/assign','/api/agent/v1/suggest/explain'].includes(path))
     return 'agent:suggest';
   if(method!=='GET') return null;
+  if(path==='/api/vehicle-economics') return 'agent:read';
   if(path==='/api/revenue-forecast'||path==='/api/revenue-forecast.xlsx') return 'agent:read';
   if(path.startsWith('/api/agent/v1/') ||
       ['/api/auth/me','/api/assistant/hint','/api/assistant/library','/ops-report',
