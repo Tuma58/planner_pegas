@@ -1,3 +1,4 @@
+import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
 import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
@@ -16463,6 +16464,23 @@ async function api(request, response, url) {
     // подсветки ₽/км — живая переменная себестоимость, не константа.
     return json(response, 200,
       { ...clientFleetData(db, from, addDayIso(to)), varCostKm: variableCostPerKm() });
+  }
+  if (request.method === 'GET' && pathname === '/api/vehicle-economics') {
+    const user = requireReports(request,response);
+    if (!user) return;
+    const access = accessOf(db,user);
+    if (Number(user.guest) || !expensesAccess(user,settingsObject(db)) || access.money!=='full'
+        || !access.scope.all || (!access.legacy && !access.views.includes('boss')))
+      return errorJson(response,403,'Нужен доступ к отчётам руководителя, суммам и затратам всего парка');
+    const period = economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
+    if (!period) return errorJson(response,422,'Выберите от 1 до 92 завершённых суток по Москве');
+    const report = vehicleEconomics(db,period);
+    response.setHeader('Cache-Control','private, no-store');
+    if (!url.searchParams.has('excel')) return json(response,200,report);
+    const file = await economicsExcel(report);
+    response.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition':`attachment; filename="vehicles-${period.from}-${period.to}.xlsx"`});
+    return response.end(file);
   }
   if (request.method === 'GET' && pathname === '/api/reports') {
     const user = requireReports(request, response);
