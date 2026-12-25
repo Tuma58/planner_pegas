@@ -943,6 +943,8 @@ GPS/CAN (Пилот), экономика рейсов и самонастраи�
   См. docs/notifications-sms-smtp.md.
 - API AI-агента (PAT, вариант A): Bearer `pln_…` от имени сотрудника
   (`user_api_tokens`, кнопка «🤖»), scopes `agent:read`/`agent:suggest`;
+  выпуск только с `agent:read` разрешён администратору и набору `log_head`.
+  Обычный выпуск с обоими правами доступен как прежде.
   `/api/agent/v1/*` — whoami, search/orders/trips/guides, suggest
   assign/explain без записи; rate limit + `agent_api_log`; IP как у UI
   (`networkAccess`). docs/agent-api.md. Act/confirm — не в v1.

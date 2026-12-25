@@ -2829,12 +2829,15 @@ function setupAgentTokensButton() {
   if (chatSound) chatSound.prepend(toggle);
   else host.prepend(toggle);
   const renderList = async () => {
-    const { items } = await api('/api/me/agent-tokens');
+    const { items, canCreateReadOnly } = await api('/api/me/agent-tokens');
+    const scopeLabel = item => item.scopes?.includes('agent:suggest')
+      ? 'Чтение и рекомендации' : 'Только чтение';
     const rows = items.length
       ? `<div class="table-wrap"><table><thead><tr>
           <th>Имя</th><th>Prefix</th><th>Срок</th><th>Использован</th><th></th></tr></thead>
           <tbody>${items.map(item => `<tr>
-            <td>${escapeHtml(item.name)}${item.active ? '' : ' <small class="muted">отозван</small>'}</td>
+            <td>${escapeHtml(item.name)}${item.active ? '' : ' <small class="muted">отозван</small>'}
+              <br><small class="muted">${scopeLabel(item)}</small></td>
             <td><code>${escapeHtml(item.prefix)}</code></td>
             <td>${item.expiresAt ? escapeHtml(formatDateTime(item.expiresAt)) : '—'}</td>
             <td>${item.lastUsedAt ? escapeHtml(formatDateTime(item.lastUsedAt)) : 'ещё нет'}</td>
@@ -2845,12 +2848,15 @@ function setupAgentTokensButton() {
       : '<p class="muted">Активных токенов нет — создайте для Cursor или другого агента.</p>';
     showModal(`<h2>🤖 AI-агент / API</h2>
       <p class="muted">Токен действует <b>от вашего имени</b>: те же роли и область.
-        Агент читает и предлагает; писать в рейсы через PAT в v1 нельзя.
+        Обычный токен разрешает чтение и рекомендации. Изменять рейсы нельзя.
         Секрет показывается <b>один раз</b> — сохраните сразу.</p>
       ${rows}
       <form id="agentTokForm" class="fields" style="margin-top:12px">
         <label class="field">Имя токена<input name="name" placeholder="например: Cursor ноут" maxlength="80"></label>
         <label class="field">Срок, дней<input name="ttlDays" type="number" min="1" max="365" value="90"></label>
+        ${canCreateReadOnly ? `<label class="checkline">
+          <input type="checkbox" name="readOnly"> Только чтение (без рекомендаций)
+        </label>` : ''}
         <div class="modal-actions">
           <button type="button" class="button ghost" data-close>Закрыть</button>
           <button class="button">Создать токен</button>
@@ -2859,15 +2865,20 @@ function setupAgentTokensButton() {
     byId('agentTokForm').onsubmit = async event => {
       event.preventDefault();
       const form = event.currentTarget;
+      const submit = form.querySelector('button[type="submit"], button:not([type])');
+      if (submit.disabled) return;
+      submit.disabled = true;
       try {
         const result = await api('/api/me/agent-tokens', {
           method: 'POST',
           body: JSON.stringify({
             name: form.elements.name.value.trim() || 'AI-агент',
-            ttlDays: Number(form.elements.ttlDays.value) || 90
+            ttlDays: Number(form.elements.ttlDays.value) || 90,
+            scopes: form.elements.readOnly?.checked ? ['agent:read'] : ['agent:read', 'agent:suggest']
           })
         });
         showModal(`<h2>🤖 Токен создан</h2>
+          <p><b>${scopeLabel(result.item)}</b></p>
           <p class="muted">Скопируйте сейчас — повторно секрет не показать.</p>
           <p><code style="user-select:all;word-break:break-all;display:block;padding:8px;background:var(--surface-2,#f4f4f4);border-radius:6px">${escapeHtml(result.token)}</code></p>
           <p class="muted">Пример: <code>curl -H "Authorization: Bearer …" …/api/agent/v1/whoami</code></p>
@@ -2876,7 +2887,7 @@ function setupAgentTokensButton() {
             <button type="button" class="button" data-close>Готово</button>
           </div>`);
         byId('agentTokBack').onclick = () => { renderList().catch(error => toast(error.message, 'error')); };
-      } catch (error) { toast(error.message, 'error'); }
+      } catch (error) { submit.disabled = false; toast(error.message, 'error'); }
     };
     document.querySelectorAll('[data-revoke]').forEach(button => {
       button.onclick = async () => {

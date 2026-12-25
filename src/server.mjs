@@ -82,7 +82,7 @@ import { canLogin, createStaffUser, fireStaffUser, restoreStaffUser, setStaffShi
   staffList, staffShifts, staffUserCard, updateStaffUser } from './staff.mjs';
 import {
   createToken as createAgentToken, listAllTokens as listAllAgentTokens, listTokens as listAgentTokens,
-  agentScopeFor, resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
+  agentScopeFor, normalizeScopes, resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
 } from './agent-tokens.mjs';
 import {
   agentContext, agentGetOrder, agentGetTrip, agentGuides, agentListOrders, agentListTrips,
@@ -288,6 +288,11 @@ async function readRaw(request, limit) {
 function canAnnulVehicle(user) {
   return !Number(user.guest) && hasPermission(user,'fleet:write') &&
     (rolesOf(user).includes('admin') || accessOf(db,user).sets.includes('drv_head'));
+}
+
+function canCreateReadOnlyToken(user) {
+  return !Number(user.guest) &&
+    (rolesOf(user).includes('admin') || accessOf(db, user).sets.includes('log_head'));
 }
 
 function publicUser(user) {
@@ -8741,7 +8746,9 @@ async function api(request, response, url) {
     if (request.plannerAuth?.kind === 'pat') {
       return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
     }
-    return json(response, 200, { items: listAgentTokens(db, user.id) });
+    return json(response, 200, {
+      items: listAgentTokens(db, user.id), canCreateReadOnly: canCreateReadOnlyToken(user)
+    });
   }
   if (request.method === 'POST' && pathname === '/api/me/agent-tokens') {
     const user = requireUser(request, response);
@@ -8751,8 +8758,13 @@ async function api(request, response, url) {
     }
     if (Number(user.guest)) return errorJson(response, 403, 'Гостю токены агента недоступны');
     const body = await readJson(request);
+    // Проверяем итоговые права: пустой список и отброшенные права тоже дают только чтение.
+    const scopes = normalizeScopes(body.scopes);
+    if (!scopes.includes('agent:suggest') && !canCreateReadOnlyToken(user)) {
+      return errorJson(response, 403, 'Токен «Только чтение» доступен администратору и руководителю отдела логистики');
+    }
     const created = createAgentToken(db, user.id, {
-      name: body.name, scopes: body.scopes, ttlDays: body.ttlDays,
+      name: body.name, scopes, ttlDays: body.ttlDays,
       createdBy: user.id, createdIp: requestIp(request)
     });
     if (!created.ok) return errorJson(response, 422, created.error);

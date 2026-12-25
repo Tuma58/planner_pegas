@@ -92,7 +92,13 @@ test('До чтения тела запроса: запрет, журнал бе
     assert.equal((await get('/api/auth/me',secondClient)).status,401);
     assert.equal((await get('/api/auth/me',admin)).status,200);
     assert.equal((await request('/api/auth/login','Firefox',body,{cookie:other[1]})).status,200);
-    const token=JSON.parse((await post('/api/me/agent-tokens',{scopes:['agent:read']},admin)).data).token;
+    const tokens='/api/me/agent-tokens';
+    const readOnly={scopes:['agent:read'],ttlDays:90};
+    const canCreate=async()=>JSON.parse((await get(tokens,admin)).data).canCreateReadOnly;
+    assert.equal(await canCreate(),true);
+    const issued=JSON.parse((await post(tokens,readOnly,admin)).data);
+    assert.deepEqual(issued.item.scopes,['agent:read']);
+    const token=issued.token;
     assert.ok(token);
     const pat={authorization:'Bearer '+token};
     assert.equal((await get('/api/agent/v1/whoami',pat)).status,200);
@@ -116,6 +122,37 @@ test('До чтения тела запроса: запрет, журнал бе
     assert.equal(last.devices.length,2);
     assert.ok(!JSON.stringify(last).includes(token));
     assert.ok(!JSON.stringify(last).includes('cookie_hash'));
+    // Меняем наборы одной тестовой учётной записи в действующей сессии.
+    const fixture=new DatabaseSync(process.env.DATABASE_PATH);
+    const setRoles=fixture.prepare("UPDATE users SET role='logist',roles=?,role_sets=?,guest=? WHERE username=?");
+    const asLogist=(sets,guest=0)=>setRoles.run(JSON.stringify(['logist']),JSON.stringify(sets),guest,process.env.ADMIN_USERNAME);
+    asLogist(['log_assign','log_head']);
+    assert.equal(await canCreate(),true);
+    for(let i=0;i<2;i++){
+      const response=await post(tokens,readOnly,admin);
+      assert.equal(response.status,201);
+      const {token:secret,item}=JSON.parse(response.data);
+      assert.deepEqual(item.scopes,['agent:read']);
+      assert.ok(Math.abs(Date.parse(item.expiresAt)-Date.now()-90*86400000)<10000);
+      const h={authorization:'Bearer '+secret};
+      const me=await get('/api/agent/v1/whoami',h);
+      assert.equal(me.status,200);
+      assert.deepEqual(JSON.parse(me.data).meta.scopes,['agent:read']);
+      assert.equal((await post('/api/agent/v1/suggest/explain',{},h)).status,403);
+    }
+    asLogist(['log_assign']);
+    assert.equal(await canCreate(),false);
+    for(const scopes of [['agent:read'],[],['agent:act'],['unknown']]){
+      assert.equal((await post(tokens,{scopes},admin)).status,403);
+    }
+    const ordinary=await post(tokens,{},admin);
+    assert.equal(ordinary.status,201);
+    assert.deepEqual(JSON.parse(ordinary.data).item.scopes,['agent:read','agent:suggest']);
+    assert.equal((await get('/api/agent/v1/whoami',pat)).status,200);
+    asLogist(['log_head'],1);
+    assert.equal((await post(tokens,readOnly,admin)).status,403);
+    assert.equal(fixture.prepare('SELECT count(*) n FROM user_api_tokens').get().n,4);
+    fixture.close();
     db.close();
     await closeServer();
     process.exit(0);
