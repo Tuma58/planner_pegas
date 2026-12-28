@@ -124,8 +124,22 @@ test('До чтения тела запроса: запрет, журнал бе
     assert.ok(!JSON.stringify(last).includes('cookie_hash'));
     // Меняем наборы одной тестовой учётной записи в действующей сессии.
     const fixture=new DatabaseSync(process.env.DATABASE_PATH);
+    const history='/api/agent/v1/trips/history-test/history';
+    fixture.exec("INSERT INTO trips(id,vehicle_id,from_zone_id,to_zone_id,starts_at,ends_at,distance_km,revenue_vat) SELECT 'history-test',v.id,z.id,z.id,'2026-11-01','2026-11-02',1,0 FROM vehicles v CROSS JOIN zones z LIMIT 1");
+    assert.equal((await get(history,admin)).status,401);
+    assert.equal((await get(history,pat)).status,200);
+    assert.equal((await get(history.replace('history-test','absent'),pat)).status,404);
+    assert.equal((await post(history,{},pat)).status,403);
     const setRoles=fixture.prepare("UPDATE users SET role='logist',roles=?,role_sets=?,guest=? WHERE username=?");
     const asLogist=(sets,guest=0)=>setRoles.run(JSON.stringify(['logist']),JSON.stringify(sets),guest,process.env.ADMIN_USERNAME);
+    // После смены набора тот же действующий PAT должен сразу потерять доступ.
+    asLogist(['log_assign','log_head']);
+    assert.equal((await get(history,pat)).status,200);
+    asLogist(['log_assign']);
+    assert.equal((await get(history,pat)).status,403);
+    assert.equal((await get(history.replace('history-test','absent'),pat)).status,403);
+    asLogist(['log_head'],1);
+    assert.equal((await get(history,pat)).status,403);
     asLogist(['log_assign','log_head']);
     assert.equal(await canCreate(),true);
     for(let i=0;i<2;i++){

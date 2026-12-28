@@ -87,7 +87,7 @@ import {
   agentScopeFor, normalizeScopes, resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
 } from './agent-tokens.mjs';
 import {
-  agentContext, agentGetOrder, agentGetTrip, agentGuides, agentListOrders, agentListTrips,
+  agentContext, agentGetOrder, agentGetTrip, agentTripHistory, agentGuides, agentListOrders, agentListTrips,
   agentNormsSummary, agentSearch, agentSuggestAssign, agentSuggestExplain,
   checkAgentRateLimit, logAgentApi
 } from './agent-api.mjs';
@@ -8888,11 +8888,13 @@ async function api(request, response, url) {
     return json(response, 200, { ok: true, data: result.data, meta: result.meta });
   }
   {
-    const tripMatch = pathname.match(/^\/api\/agent\/v1\/trips\/([^/]+)$/);
+    const tripMatch = pathname.match(/^\/api\/agent\/v1\/trips\/([^/]+)(\/history)?$/);
     if (request.method === 'GET' && tripMatch) {
       const user = requireAgentApi(request, response, 'agent:read');
       if (!user) return;
-      const result = agentGetTrip(db, user, tripMatch[1]);
+      const result = tripMatch[2]
+        ? agentTripHistory(db, user, tripMatch[1], { offset: url.searchParams.get('offset') })
+        : agentGetTrip(db, user, tripMatch[1]);
       finishAgentApi(request, response, result.ok ? 200 : result.status);
       if (!result.ok) return errorJson(response, result.status, result.error);
       return json(response, 200, { ok: true, data: result.data, meta: result.meta });

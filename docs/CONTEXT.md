@@ -952,6 +952,9 @@ GPS/CAN (Пилот), экономика рейсов и самонастраи�
   `/api/agent/v1/*` — whoami, search/orders/trips/guides, suggest
   assign/explain без записи; rate limit + `agent_api_log`; IP как у UI
   (`networkAccess`). docs/agent-api.md. Act/confirm — не в v1.
+  История рейса `GET /api/agent/v1/trips/:id/history` доступна только
+  администратору или набору `log_head` с правом чтения планера. Источник
+  и автор определяются по журналу, а не по последнему редактору рейса.
 - Мониторинг: Pilot-GPS (blade.pilot-gps.com), позиции/датчики/одометры;
   лимит 8 rps, X-Node обязателен.
 
