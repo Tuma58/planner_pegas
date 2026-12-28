@@ -60,6 +60,7 @@ test('Экономика ТС: НДС, МСК, общий км, расшифро
   const fleet=await zip.file('xl/worksheets/sheet4.xml').async('string');
   assert.match(fleet,/Операционная прибыль/);
   assert.match(fleet,/-5100/);
+  assert.ok(fleet.includes('autoFilter ref="A1:B18"'));
   assert.match(fleet,/2026-11-01/);
   const sheets=await Promise.all([1,2,3].map(n=>zip.file('xl/worksheets/sheet'+n+'.xml').async('string')));
   assert.ok(sheets[0].includes('autoFilter ref="A3:AB'));
