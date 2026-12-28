@@ -21,15 +21,18 @@ function detail(r,metrics){
     <td>${esc(d.source)} · ${esc(d.basis)}<br>${esc(d.trip||'')}</td></tr>`).join('');
   const days=r.days.map(d=>`<tr><td>${date(d.day)}</td>${cells([d.km,d.loaded])}<td>${esc(d.source)} · ${esc(d.reason||'')}</td>
     <td>${esc(d.trips.join(', '))}</td></tr>`).join('');
+  const changes=(r.days||[]).filter(d=>d.preview).map(d=>`<tr><td>${date(d.day)}</td>${cells([d.km,d.preview.km])}<td>${esc(d.preview.reason)}</td></tr>`).join('');
   return `<h3>${esc(r.plate)} · Расшифровка</h3>
+    ${changes?'<h4>Расчётные изменения и пропуски</h4>'+table(['Дата','Км до','Км после','Основание'],changes):''}
     ${table(['Показатель','₽ без НДС','₽/км'],costs)}
     <h4>Рейсы и первичные документы · ${r.docs.length}</h4>
     ${table(['Дата','Статья','Документ / ID','Контрагент','Сумма, ₽','Без НДС, ₽','Источник / рейс'],docs)}
     ${r.id?'<h4>Пробег по дням</h4>'+table(['Дата','Всего, км','Гружёный, км','Источник','Рейсы'],days):''}`;
 }
 
-export async function economicsDialog(context,from,to){
+export async function economicsDialog(context,from,to,preview=false){
   const query=new URLSearchParams({from,to});
+  if(preview) query.set('preview','1');
   context.showModal('<h2>Экономика каждого ТС</h2><p id="economicsWait">Считаем пробег и сверяем документы…</p><button class="button ghost" data-close>Закрыть</button>','wide');
   const wait=document.getElementById('economicsWait');
   let data;
@@ -37,7 +40,7 @@ export async function economicsDialog(context,from,to){
   catch(e){if(wait.isConnected) wait.textContent=e.message; return;}
   if(!wait.isConnected) return;
   const {rows,total,unknown,metrics}=data;
-  const url='/api/vehicle-economics?'+new URLSearchParams({from:data.from,to:data.to,excel:'1'});
+  const url='/api/vehicle-economics?'+new URLSearchParams({from:data.from,to:data.to,excel:'1',...(preview?{preview:'1'}:{})});
   context.showModal(`<div class="modal-actions"><a class="button" href="${esc(url)}" download>Скачать Excel</a>
     <button class="button ghost" data-close>Закрыть</button></div>
     <h2>Экономика каждого ТС · ${date(data.from)} – ${date(data.to)}</h2>
@@ -45,12 +48,14 @@ export async function economicsDialog(context,from,to){
     <p class="muted">Все статьи журнала показаны для сверки и повторно из прибыли не вычитаются. При пропусках результат предварительный.
     Все ₽/км на общий пробег. * Дней без данных о пробеге — ${total.missing}, оценочных — ${total.estimated}.</p>
     ${unknown.docs.length?`<button class="button ghost" id="econUnknown">Без привязки · ${unknown.docs.length} документов · расходы ${fmt(unknown.actual)} ₽ вне итога</button>`:''}
-    <div class="modal-actions"><input type="search" id="econSearch" placeholder="Поиск по госномеру" aria-label="Госномер">
+    ${preview?'<p>Сравнение носит расчётный характер. Километры между точками распределены по времени. Рейтинг и основные показатели сохранены.</p>':''}
+    <div class="modal-actions"><button class="button ghost" id="econPreview">${preview?'Исходный отчёт':'Сравнить пробег'}</button><input type="search" id="econSearch" placeholder="Поиск по госномеру" aria-label="Госномер">
     <select id="econMode" aria-label="Показатели"><option value="summary">Рейтинг</option><option value="cost">Суммы, ₽</option>
-    <option value="rate">На общий км</option><option value="km">Пробег</option></select></div>
+    <option value="rate">На общий км</option><option value="km">Пробег</option>${preview?'<option value="preview" selected>Сравнение</option>':''}</select></div>
     <div id="econGrid"></div><p class="muted">Выберите госномер для сверки документов и пробега. Итог по всему парку.</p>
     <div id="econDetail"></div>`,'wide');
   const grid=document.getElementById('econGrid'),search=document.getElementById('econSearch'),mode=document.getElementById('econMode');
+  document.getElementById('econPreview').onclick=()=>economicsDialog(context,from,to,!preview);
   const open=r=>{
     const target=document.getElementById('econDetail');
     target.innerHTML=detail(r,metrics);
@@ -61,6 +66,7 @@ export async function economicsDialog(context,from,to){
   function render(){
     const keys=Object.keys(metrics);
     const [labels,values]=({
+      preview:[data.comparisonLabels,r=>[r.km,r.preview.km,r.preview.delta,r.preview.geo,r.missing,r.preview.filled,r.preview.missing,r.profit,r.preview.withoutGeo,r.preview.profit]],
       summary:[['Общий, км','Выручка, ₽','Норматив, ₽','Опер. прибыль, ₽','Рентаб., %','Прибыль ₽/км'],
         r=>[r.km,r.revenue,r.cost,r.profit,r.margin,r.perKm.profit]],
       cost:[Object.values(metrics),r=>keys.map(k=>r[k])],

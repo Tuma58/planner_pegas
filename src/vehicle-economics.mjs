@@ -1,3 +1,4 @@
+import {previewForPeriod,attachPreview,comparisonLabels,comparisonValues} from './mileage-preview.mjs';
 import {tripNet,calcSettings} from './money.mjs';
 import {mileageReport} from './mileage-report.mjs';
 import {exportSheet} from './assistant-reports.mjs';
@@ -31,7 +32,7 @@ function finish(row,rate){
   return row;
 }
 
-export function vehicleEconomics(db,{from,to,until}){
+export function vehicleEconomics(db,{from,to,until},{preview=false}={}){
   const calc=calcSettings(db);
   const rate=calc.vehicleEconomicsRate??61;
   const vehicles=new Map(db.prepare('SELECT id,plate FROM vehicles').all().map(v=>[v.id,blank(v.plate,v.id)]));
@@ -71,12 +72,15 @@ export function vehicleEconomics(db,{from,to,until}){
   total.aggregate=true;
   for(const r of rows){
     for(const k of ['km','loaded','missing','estimated',...Object.keys(metrics)]) total[k]+=r[k];
+  }
+  if(preview) attachPreview(rows,total,previewForPeriod(db,from,until,mileageReport),rate);
+  for(const r of rows){
     finish(r,rate);
   }
   rows.sort((a,b)=>Number(b.profit!=null)-Number(a.profit!=null)||b.profit-a.profit||a.plate.localeCompare(b.plate,'ru'));
   let rank=0;
   for(const r of rows) if(r.profit!=null && (r.docs.length||r.km>0)) r.rank=++rank;
-  return {from,to,rate,metrics,rows,total:finish(total,rate),unknown:finish(unknown,null),version:mileage.version};
+  return {from,to,rate,metrics,rows,total:finish(total,rate),unknown:finish(unknown,null),version:mileage.version,...(preview?{comparisonLabels}:{})};
 }
 
 export function economicsExcel(report){
@@ -96,10 +100,17 @@ export function economicsExcel(report){
     documents.push([r.plate,d.day,d.category,d.kind,d.ref,d.party,d.gross,d.net,d.source,d.id,d.trip,d.basis]);
   const days=[['ТС','Дата МСК','Общий, км','Гружёный, км','Источник','Причина','Рейсы']];
   for(const r of rows) for(const d of r.days) days.push([r.plate,d.day,d.km,d.loaded,d.source,d.reason,d.trips.join(', ')]);
+  const comparison=total.preview?[
+    {title:'Сравнение',values:[['ТС',...comparisonLabels],...[total,...rows].map(r=>[r.plate,...comparisonValues(r)])],
+      widths:[20,...comparisonLabels.map(x=>Math.max(18,x.length+4))],filterRow:1,rowStyles:{0:1,1:5}},
+    {title:'Сверка дней',values:[['ТС','Дата МСК','Км до','Км после','Расчётное основание'],
+      ...rows.flatMap(r=>r.days.filter(d=>d.preview).map(d=>[r.plate,d.day,d.km,d.preview.km,d.preview.reason]))],
+      widths:[20,16,16,16,85],filterRow:1,rowStyles:{0:1}}
+  ]:[];
   return exportSheet('Экономика ТС',values,{rowStyles,filterRow:3,
     widths:values[2].map(label=>Math.max(18,label.length+5)),
     additionalSheets:[
       {title:'Документы',values:documents,widths:[20,16,30,20,25,36,18,18,20,42,42,36],filterRow:1,rowStyles:{0:1}},
-      {title:'Пробег',values:days,widths:[20,16,16,18,24,46,54],filterRow:1,rowStyles:{0:1}}
+      {title:'Пробег',values:days,widths:[20,16,16,18,24,46,54],filterRow:1,rowStyles:{0:1}},...comparison
     ]});
 }
