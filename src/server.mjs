@@ -1,3 +1,4 @@
+import {parkingReview} from './parking-review.mjs';
 import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
@@ -16517,7 +16518,17 @@ async function api(request, response, url) {
       return errorJson(response,403,'Нужен доступ к отчётам руководителя, суммам и затратам всего парка');
     const period = economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
     if (!period) return errorJson(response,422,'Выберите от 1 до 92 завершённых суток по Москве');
-    const report = vehicleEconomics(db,period);
+    if(url.searchParams.has('parkingVehicle')){
+      if(!rolesOf(user).includes('admin')) return errorJson(response,403,'Сверка стоянок доступна администратору');
+      const vehicle=url.searchParams.get('parkingVehicle');
+      if(!vehicle||!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(vehicle))
+        return errorJson(response,404,'ТС не найдено');
+      if(Date.parse(period.until)-Date.parse(period.from)>31*86400000)
+        return errorJson(response,422,'Для сверки стоянок выберите до 31 суток');
+      response.setHeader('Cache-Control','private, no-store');
+      return json(response,200,await parkingReview(db,pilotApi,vehicle,period));
+    }
+    const report = vehicleEconomics(db,period,{preview:url.searchParams.get('preview')==='1'});
     response.setHeader('Cache-Control','private, no-store');
     if (!url.searchParams.has('excel')) return json(response,200,report);
     const file = await economicsExcel(report);
