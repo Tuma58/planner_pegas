@@ -184,6 +184,7 @@ export function attachPreview(rows,total,daysById,rate){
     sum+=delta;count+=filled;coords+=geo;
   }
   apply(total,sum,count,coords);
+  return total.km+sum; // Для сводки до округления километров.
 }
 
 export const comparisonLabels=['Км до','Км после','Δ км','Из них по точкам, км','Пропуски до','Заполнено оценкой','Осталось','Прибыль до, ₽','Без оценки по точкам, ₽','Прибыль после, ₽'];
