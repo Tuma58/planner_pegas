@@ -1,12 +1,12 @@
 # Разработчик dev-3 · подключение к Планеру через Codex на Windows
 
-Рабочая ветка — [dev-3](https://github.com/Tuma58/planner_pegas/tree/dev-3). Используйте личную учётную запись GitHub, которой предоставили доступ на запись. Целевая ветка для проверки изменений — `main`.
+Рабочая ветка — [dev-3](https://github.com/Tuma58/planner_pegas/tree/dev-3). Ответственный — `tarasovea1986-ops`. Для подключения агентом используйте [файл для Codex](Codex-Windows-dev-3.md). Целевая ветка для проверки изменений — `main`.
 
 Разработка ведётся в отдельной папке `planner_pegas-dev-3`. Существующую папку `Planner-Agent` с подключением к API оставьте на месте. Для клонирования, тестов и первого знакомства токен Планера и доступ к VPS не нужны.
 
 ## 1. Подготовьте компьютер
 
-Установите [Git для Windows](https://git-scm.com/download/win), [GitHub CLI](https://cli.github.com/), [Node.js LTS](https://nodejs.org/en/download) версии 22.13 или новее и [Codex для Windows](https://developers.openai.com/codex/windows/). Откройте новое обычное окно PowerShell. Выполняйте блоки по порядку. При ошибке остановитесь и передайте текст ошибки без секретов.
+Установите [Git для Windows](https://git-scm.com/download/win), [GitHub CLI](https://cli.github.com/), [Node.js LTS](https://nodejs.org/en/download) версии 22.13 или новее и [Codex для Windows](https://developers.openai.com/codex/app/windows/). Откройте новое обычное окно PowerShell. Выполняйте блоки по порядку. При ошибке остановитесь и передайте текст ошибки без секретов.
 
 ```powershell
 git --version
@@ -25,11 +25,15 @@ gh auth login --hostname github.com --git-protocol https --web
 Проверьте активную учётную запись и права.
 
 ```powershell
-gh api user --jq .login
-gh api repos/Tuma58/planner_pegas --jq .permissions.push
+$login = gh api user --jq .login
+if ($LASTEXITCODE -ne 0 -or $login -ine 'tarasovea1986-ops') { throw 'Проверьте аккаунт GitHub. Ожидается tarasovea1986-ops' }
+$push = gh api repos/Tuma58/planner_pegas --jq .permissions.push
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать права репозитория' }
+Write-Host "GitHub $login | push = $push"
+if ($push -ne 'true') { Write-Warning 'Доступно чтение. До подтверждения Write не отправляйте изменения.' }
 ```
 
-Сверьте личный логин с назначением владельца репозитория и убедитесь, что право записи равно `true`. Если уже подключено несколько аккаунтов, выберите нужный командой `gh auth switch --hostname github.com` и повторите проверку. Не передавайте коды входа агенту.
+При `push = false` можно клонировать доступный репозиторий и запускать локальные тесты. Проверьте [запрос на Write №34](https://github.com/Tuma58/planner_pegas/issues/34), примите приглашение GitHub под `tarasovea1986-ops` и повторите проверку. Перед push нужен результат `true`. Если уже подключено несколько аккаунтов, выберите нужный командой `gh auth switch --hostname github.com --user tarasovea1986-ops` и повторите проверку. Не передавайте коды входа агенту.
 
 ## 2. Получите рабочую ветку
 
@@ -107,6 +111,6 @@ gh pr list --repo Tuma58/planner_pegas --head dev-3 --state open
 
 Левое число показывает собственные коммиты, правое — отсутствующие локально. При чистой dev-3 сначала выполните `git merge --ff-only origin/dev-3`. Если после этого main опережает dev-3, согласуйте с агентом перенос изменений через `git merge origin/main` в dev-3. При конфликте запросите разбор. Не применяйте принудительную отправку.
 
-До правок согласуйте план. После проверки diff и тестов поручите агенту сделать коммит только файлов задачи и отправить его командой `git push origin dev-3`. Если PR уже открыт, он обновится. Иначе создайте [Pull Request из dev-3 в main](https://github.com/Tuma58/planner_pegas/compare/main...dev-3). Проверьте вкладку Files changed. Передайте руководителю ссылку и результаты тестирования. Оставьте ветку dev-3 после слияния.
+Перед отправкой повторите проверку логина и прав из раздела 1. До правок согласуйте план. После проверки diff и тестов поручите агенту сделать коммит только файлов задачи и отправить его командой `git push origin dev-3`. Если PR уже открыт, он обновится. Иначе создайте [Pull Request из dev-3 в main](https://github.com/Tuma58/planner_pegas/compare/main...dev-3). Проверьте вкладку Files changed. Передайте руководителю ссылку и результаты тестирования. Оставьте ветку dev-3 после слияния.
 
 [Правила Codex](../../AGENTS.md) · [Карта процессов](knowledge.md) · [Документация GitHub CLI](https://cli.github.com/manual/gh_auth_login) · [Как Codex читает AGENTS.md](https://developers.openai.com/codex/guides/agents-md/)
