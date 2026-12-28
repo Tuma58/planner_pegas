@@ -18,11 +18,13 @@ import {
 
 function freshDb(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-agent-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = openDatabase(path.join(directory, 'planner.db'), {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   return db;
 }
 
