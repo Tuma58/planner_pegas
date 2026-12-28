@@ -946,9 +946,11 @@ GPS/CAN (Пилот), экономика рейсов и самонастраи�
   `.secrets/smtp_password`); сценарии — notifyRules + notifyChannels.
   См. docs/notifications-sms-smtp.md.
 - API AI-агента (PAT, вариант A): Bearer `pln_…` от имени сотрудника
-  (`user_api_tokens`, кнопка «🤖»), scopes `agent:read`/`agent:suggest`;
-  выпуск только с `agent:read` разрешён администратору и набору `log_head`.
-  Обычный выпуск с обоими правами доступен как прежде.
+  (`user_api_tokens`). Администратор выпускает токен в «Настройки → AI-агенты»
+  за выбранного сотрудника; сотрудник может сделать это сам кнопкой «🤖».
+  Режим по умолчанию в админке — `agent:read`. Любой сотрудник без гостевого
+  режима может выпустить себе токен только на чтение. PAT не ждёт смены
+  временного пароля.
   `/api/agent/v1/*` — whoami, search/orders/trips/guides, suggest
   assign/explain без записи; rate limit + `agent_api_log`; IP как у UI
   (`networkAccess`). docs/agent-api.md. Act/confirm — не в v1.

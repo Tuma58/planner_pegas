@@ -141,17 +141,17 @@ test('До чтения тела запроса: запрет, журнал бе
       assert.equal((await post('/api/agent/v1/suggest/explain',{},h)).status,403);
     }
     asLogist(['log_assign']);
-    assert.equal(await canCreate(),false);
-    for(const scopes of [['agent:read'],[],['agent:act'],['unknown']]){
-      assert.equal((await post(tokens,{scopes},admin)).status,403);
-    }
+    assert.equal(await canCreate(),true);
+    const selfRead=await post(tokens,{scopes:['agent:read']},admin);
+    assert.equal(selfRead.status,201);
+    assert.deepEqual(JSON.parse(selfRead.data).item.scopes,['agent:read']);
     const ordinary=await post(tokens,{},admin);
     assert.equal(ordinary.status,201);
     assert.deepEqual(JSON.parse(ordinary.data).item.scopes,['agent:read','agent:suggest']);
     assert.equal((await get('/api/agent/v1/whoami',pat)).status,200);
     asLogist(['log_head'],1);
     assert.equal((await post(tokens,readOnly,admin)).status,403);
-    assert.equal(fixture.prepare('SELECT count(*) n FROM user_api_tokens').get().n,4);
+    assert.equal(fixture.prepare('SELECT count(*) n FROM user_api_tokens').get().n,5);
     fixture.close();
     db.close();
     await closeServer();

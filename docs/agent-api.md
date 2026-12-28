@@ -1,8 +1,12 @@
 # API AI-агента (PAT) — v1
 
-Сотрудник создаёт персональный токен в планере (кнопка «🤖») и передаёт
+Сотрудник или администратор выпускает персональный токен и передаёт
 его агенту. Агент вызывает API **от имени сотрудника** — те же роли,
 область отдела и уровень денег.
+
+Администратор выпускает токен в «⚙ Настройки → AI-агенты»: выбирает
+сотрудника, режим и срок. Сотруднику не нужно входить в планер.
+Сотрудник по-прежнему может выпустить свой токен кнопкой «🤖».
 
 ## 4.4. Отдельный порт и сеть
 
@@ -29,6 +33,7 @@ Authorization: Bearer pln_<…>
 админом все PAT сотрудника гаснут.
 
 Scopes v1: `agent:read`, `agent:suggest` (запись `agent:act` не выдаётся).
+Для отчётов выпускайте только `agent:read`.
 
 Глобальный выключатель: `settings.agent.enabled` (по умолчанию включён;
 `false` → `/api/agent/*` отвечает 503).
@@ -37,6 +42,9 @@ Scopes v1: `agent:read`, `agent:suggest` (запись `agent:act` не выда
 
 Журнал вызовов: таблица `agent_api_log` (без секрета токена).
 
+Временный пароль сотрудника не блокирует уже выпущенный PAT: агент
+не входит в браузер.
+
 ## Управление токенами (браузер, cookie-сессия)
 
 | Метод | Путь |
@@ -44,17 +52,19 @@ Scopes v1: `agent:read`, `agent:suggest` (запись `agent:act` не выда
 | GET | `/api/me/agent-tokens` |
 | POST | `/api/me/agent-tokens` `{ name, ttlDays?, scopes? }` → `{ token, item }` |
 | DELETE | `/api/me/agent-tokens/:id` |
-| GET | `/api/admin/agent-tokens` (право `users:write`) |
+| GET | `/api/admin/agent-tokens` (право `users:write`) → `{ items, candidates }` |
+| POST | `/api/admin/agent-tokens` `{ userId, name, ttlDays?, scopes? }` → `{ token, item }` |
 | DELETE | `/api/admin/agent-tokens/:id` |
 
 Гостю токены недоступны. Не больше 5 активных; TTL по умолчанию 90 дней (макс. 365).
 
-GET списка своих токенов возвращает `canCreateReadOnly`. Только администратор
-или сотрудник с набором `log_head` может выпустить для себя токен с
-`scopes: ["agent:read"]`. При отсутствии права POST возвращает 403.
-Без параметра `scopes` сохраняется обычный выпуск с чтением и рекомендациями
-для всех сотрудников с прежним доступом. Проверить режим можно в `item.scopes`
-и через `GET /api/agent/v1/whoami` в `meta.scopes`.
+Любой сотрудник без гостевого режима может выпустить для себя токен
+`scopes: ["agent:read"]`. Администратор выпускает такой токен за любого
+сотрудника с ролью. GET `/api/me/agent-tokens` возвращает `canCreateReadOnly`.
+Без параметра `scopes` у сотрудника сохраняется обычный выпуск с чтением
+и рекомендациями. У администратора без `scopes` по умолчанию только чтение.
+Проверить режим можно в `item.scopes` и через `GET /api/agent/v1/whoami`
+в `meta.scopes`. Управление токенами по самому PAT запрещено.
 
 ## Agent API — чтение (`agent:read`)
 
@@ -113,4 +123,3 @@ curl -sS -H "Authorization: Bearer pln_…" \
   -d '{"question":"как назначить машину"}' \
   "https://planner.example/api/agent/v1/suggest/explain"
 ```
-

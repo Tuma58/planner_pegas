@@ -294,8 +294,17 @@ function canAnnulVehicle(user) {
 }
 
 function canCreateReadOnlyToken(user) {
-  return !Number(user.guest) &&
-    (rolesOf(user).includes('admin') || accessOf(db, user).sets.includes('log_head'));
+  // Любой сотрудник без гостевого режима может выпустить токен «только чтение»:
+  // это безопаснее рекомендаций, права всё равно берутся у владельца.
+  return Boolean(user?.active && !user.deleted_at && !Number(user.guest));
+}
+
+function agentTokenOwnerProblem(target) {
+  if (!target || target.deleted_at) return { status: 404, error: 'Сотрудник не найден' };
+  if (!target.active) return { status: 422, error: 'Сотрудник отключён — токен выпустить нельзя' };
+  if (Number(target.guest)) return { status: 422, error: 'Гостю токены агента недоступны' };
+  if (!rolesOf(target).filter(Boolean).length) return { status: 422, error: 'Сначала назначьте роль — без роли агент ничего не увидит' };
+  return null;
 }
 
 function publicUser(user) {
@@ -8572,7 +8581,9 @@ async function api(request, response, url) {
         request.plannerAuth.deviceId=observed.id;
       }
       const own = ['/api/auth/me', '/api/auth/logout', '/api/me/password'].includes(pathname);
-      if (Number(sessionUser.must_change_password) && !own) {
+      // PAT выдаёт администратор: агент не должен ждать, пока сотрудник
+      // сменит временный пароль в браузере.
+      if (request.plannerAuth?.kind !== 'pat' && Number(sessionUser.must_change_password) && !own) {
         return json(response, 403, { error: 'Смените временный пароль', code: 'password_change' });
       }
       // Счётчики использования и маячки скорости — служебная запись,
@@ -8782,7 +8793,7 @@ async function api(request, response, url) {
     // Проверяем итоговые права: пустой список и отброшенные права тоже дают только чтение.
     const scopes = normalizeScopes(body.scopes);
     if (!scopes.includes('agent:suggest') && !canCreateReadOnlyToken(user)) {
-      return errorJson(response, 403, 'Токен «Только чтение» доступен администратору и руководителю отдела логистики');
+      return errorJson(response, 403, 'Токен «Только чтение» недоступен');
     }
     const created = createAgentToken(db, user.id, {
       name: body.name, scopes, ttlDays: body.ttlDays,
@@ -8808,11 +8819,49 @@ async function api(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/admin/agent-tokens') {
     const user = requirePermission(request, response, 'users:write');
     if (!user) return;
-    return json(response, 200, { items: listAllAgentTokens(db) });
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    const candidates = db.prepare(`SELECT id, username, full_name, roles, role, active, guest
+      FROM users WHERE deleted_at IS NULL AND active=1 AND COALESCE(guest,0)=0
+      ORDER BY full_name`).all()
+      .filter(item => rolesOf(item).filter(Boolean).length)
+      .map(item => ({
+        id: item.id, username: item.username, fullName: item.full_name,
+        roles: rolesOf(item), roleLabel: roleLabelsFor(rolesOf(item))
+      }));
+    return json(response, 200, { items: listAllAgentTokens(db), candidates });
+  }
+  if (request.method === 'POST' && pathname === '/api/admin/agent-tokens') {
+    const user = requirePermission(request, response, 'users:write');
+    if (!user) return;
+    if (request.plannerAuth?.kind !== 'session') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    const body = await readJson(request);
+    const target = db.prepare(`SELECT * FROM users WHERE id=?`).get(String(body.userId || ''));
+    const problem = agentTokenOwnerProblem(target);
+    if (problem) return errorJson(response, problem.status, problem.error);
+    const scopes = normalizeScopes(body.scopes ?? ['agent:read']);
+    const created = createAgentToken(db, target.id, {
+      name: body.name, scopes, ttlDays: body.ttlDays,
+      createdBy: user.id, createdIp: requestIp(request)
+    });
+    if (!created.ok) return errorJson(response, 422, created.error);
+    audit(db, user, 'agent-pat-create-admin', 'user_api_token', created.item.id,
+      { name: created.item.name, scopes: created.item.scopes, userId: target.id, username: target.username },
+      requestIp(request));
+    return json(response, 201, {
+      token: created.token,
+      item: { ...created.item, userId: target.id, fullName: target.full_name, username: target.username }
+    });
   }
   if (request.method === 'DELETE' && pathname.startsWith('/api/admin/agent-tokens/')) {
     const user = requirePermission(request, response, 'users:write');
     if (!user) return;
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
     const id = pathname.slice('/api/admin/agent-tokens/'.length);
     const result = revokeAgentToken(db, id);
     if (!result.ok) return errorJson(response, 404, result.error);
