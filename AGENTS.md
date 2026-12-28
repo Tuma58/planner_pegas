@@ -6,6 +6,9 @@
 |---|---|---|---|
 | `dev-1` | @daryanikulina | `origin/dev-1` | [Процессы](docs/dev-1/knowledge.md) · [Windows](docs/dev-1/windows.md) |
 | `dev-2` | @Levbazuev | `origin/dev-2` | [Процессы](docs/dev-2/knowledge.md) · [Windows](docs/dev-2/windows.md) |
+| `dev-3` | Логин пока не назначен | `origin/dev-3` | [Процессы](docs/dev-3/knowledge.md) · [Windows](docs/dev-3/windows.md) · [Подключение Codex](docs/dev-3/Codex-Windows-dev-3.md) |
+
+Для dev-3 сверь личный логин разработчика с результатом `gh api user --jq .login` и проверь право записи через `gh api repos/Tuma58/planner_pegas --jq .permissions.push`. Не используй аккаунт другого разработчика. Рабочая ветка — `dev-3`, отдельная локальная ветка `agent/dev-3` для неё не используется.
 
 Назначения организационные. Для dev-2 проверь, что `gh api user --jq .login` возвращает `Levbazuev` без учёта регистра. Проверь право записи через `gh api repos/Tuma58/planner_pegas --jq .permissions.push`. Чужую учётную запись не используй. Не путай dev-2 с локальной agent/dev-2. Если ветка или upstream отличаются от поручения, сообщи расхождение до любых изменений.
 
