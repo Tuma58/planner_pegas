@@ -88,12 +88,22 @@ const hasSets = user => {
   try { const sets = JSON.parse(user?.role_sets || '[]'); return Array.isArray(sets) && sets.length > 0; } catch { return false; }
 };
 
+// Персональное исключение только для логистического Ганта. Логин можно
+// переиспользовать, поэтому проверяем неизменяемые идентификаторы учёток.
+const logisticsGanttEditors = new Set([
+  'ca9847d9-2330-405b-9115-4c7f313bc6e8',
+  '803e8556-b71d-431e-9950-e36b19be8e6a'
+]);
+
 export function effectivePermissions(user) {
   const roles = rolesOf(user);
   let all = permissionsForRoles(roles);
   if (!hasSets(user)) {
     all = all.filter(permission => !SET_ONLY[permission]
       || roles.some(role => permissionsFor(role).includes(permission) && !SET_ONLY[permission].includes(role)));
+  }
+  if (user?.active && !user.deleted_at && roles.includes('logist') && logisticsGanttEditors.has(user.id)) {
+    all.push('resource-gantt:write');
   }
   return Number(user?.guest) ? all.filter(permission => permission.endsWith(':read')) : all;
 }
@@ -109,7 +119,7 @@ export function logisticsFleetViewer(user) {
 }
 
 export function canCreateDisposition(user, body) {
-  return hasPermission(user, 'fleet:write') ||
+  return hasPermission(user, 'fleet:write') || hasPermission(user, 'resource-gantt:write') ||
     (hasPermission(user, 'trip-status:write') &&
       (!logisticsFleetViewer(user) || (body?.kind === 'repair' && body.purpose === 'поломка на линии')));
 }

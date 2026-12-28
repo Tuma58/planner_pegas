@@ -1,5 +1,5 @@
 import { editFleetVehicle } from './fleet-editor.js';
-import { api, escapeHtml, formatDate, logout, setupTheme, toast } from './api.js';
+import { api, escapeHtml, formatDate, formatDateTime, logout, setupTheme, toast } from './api.js';
 import { directionGoals } from './goals-core.js';
 setupTheme();
 
@@ -1546,6 +1546,7 @@ async function render() {
     else if (state.section === 'fleet') renderFleet();
     else if (state.section === 'customers') renderCustomers();
     else if (state.section === 'users') await renderUsers();
+    else if (state.section === 'agents') await renderAgents();
     else if (state.section === 'devices') await renderDevices();
     else if (state.section === 'network') renderNetwork();
     else if (state.section === 'notifications') await renderNotifications();
@@ -1604,6 +1605,132 @@ try {
   if (!error.message.includes('Требуется вход')) toast(error.message, 'error');
 }
 
+const agentScopeLabel = item => item.scopes?.includes('agent:suggest')
+  ? 'Чтение и рекомендации' : 'Только чтение';
+
+function showIssuedAgentToken(result) {
+  const origin = location.origin;
+  const instruction = [
+    'Подключение агента к Планеру',
+    `База: ${origin}`,
+    `Сотрудник: ${result.item.fullName} (${result.item.username})`,
+    `Режим: ${agentScopeLabel(result.item)}`,
+    'Авторизация: заголовок Authorization: Bearer ' + result.token,
+    'Проверка: GET ' + origin + '/api/agent/v1/whoami',
+    'Разрешены только методы чтения. Пароль сотруднику и cookie-вход агенту не передавать.'
+  ].join('\n');
+  showModal(`<h2>Токен агента создан</h2>
+    <p>Агент работает от имени <b>${escapeHtml(result.item.fullName)}</b>
+      · ${escapeHtml(agentScopeLabel(result.item))}.</p>
+    <p class="muted">Скопируйте секрет сейчас — повторно его не показать.</p>
+    <p><code id="issuedAgentToken" style="user-select:all;word-break:break-all;display:block;padding:8px;background:var(--surface-2,#f4f4f4);border-radius:6px">${escapeHtml(result.token)}</code></p>
+    <label class="field">Инструкция для агента
+      <textarea id="issuedAgentHint" readonly rows="7" style="width:100%;font:inherit">${escapeHtml(instruction)}</textarea></label>
+    <div class="modal-actions">
+      <button type="button" class="button ghost" id="copyAgentToken">Скопировать токен</button>
+      <button type="button" class="button ghost" id="copyAgentHint">Скопировать инструкцию</button>
+      <button type="button" class="button" data-close>Готово</button>
+    </div>`);
+  const copy = async (text, ok) => {
+    try { await navigator.clipboard.writeText(text); toast(ok); }
+    catch { toast('Скопируйте текст вручную', 'error'); }
+  };
+  byId('copyAgentToken').onclick = () => copy(result.token, 'Токен скопирован');
+  byId('copyAgentHint').onclick = () => copy(instruction, 'Инструкция скопирована');
+}
+
+async function renderAgents() {
+  const { items, candidates } = await api('/api/admin/agent-tokens');
+  if (state.section !== 'agents') return;
+  const people = candidates || [];
+  const rows = items.length
+    ? `<div class="table-wrap bi-scroll"><table class="bi-table">
+        <thead><tr><th>Агент</th><th>От имени</th><th>Режим</th><th>Срок</th><th>Последний запрос</th><th></th></tr></thead>
+        <tbody>${items.map(item => `<tr>
+          <td><strong>${escapeHtml(item.name)}</strong><br><code>${escapeHtml(item.prefix)}</code>
+            ${item.active ? '' : ' <span class="badge bad">отозван</span>'}</td>
+          <td>${escapeHtml(item.fullName)}<br><small class="muted">${escapeHtml(item.username)}</small></td>
+          <td>${escapeHtml(agentScopeLabel(item))}</td>
+          <td>${item.expiresAt ? escapeHtml(formatDateTime(item.expiresAt)) : '—'}</td>
+          <td>${item.lastUsedAt ? escapeHtml(formatDateTime(item.lastUsedAt)) : 'ещё нет'}</td>
+          <td>${item.active
+            ? `<button class="button ghost small danger" data-revoke-agent="${escapeHtml(item.id)}">Отозвать</button>`
+            : ''}</td>
+        </tr>`).join('')}</tbody></table></div>`
+    : '<p class="muted">Пока нет подключений. Выпустите токен — агент получит доступ на чтение от имени выбранного сотрудника.</p>';
+  content.innerHTML = biPage(biHead('AI-агенты',
+    'Подключение GPT, Cursor и других агентов. Токен выпускает администратор: сотруднику не нужно входить и искать кнопку «🤖».',
+    '<button class="button" id="newAgentToken">Подключить агента</button>'), [
+    biSec('Как это работает', `<ol style="margin:0;padding-left:18px">
+      <li>Выберите сотрудника — агент увидит только его данные и уровень денег.</li>
+      <li>Оставьте режим <b>«Только чтение»</b> для отчётов. Рекомендации нужны редко.</li>
+      <li>Скопируйте токен и инструкцию и передайте их агенту. Пароль не передавайте.</li>
+      <li>Лишний токен отзовите здесь же — доступ пропадёт сразу.</li>
+    </ol>
+    <p class="muted" style="margin:10px 0 0">Гостю токен выпустить нельзя. Для финансовых отчётов у сотрудника должны быть деньги «все» и нужные экраны руководителя.</p>`),
+    biSec('Выпущенные токены', rows, { flush: true, hint: `${items.filter(item => item.active).length} активных` })
+  ]);
+  const openForm = () => {
+    if (!people.length) { toast('Нет сотрудников с ролью — сначала назначьте доступ', 'error'); return; }
+    showModal(`<form id="agentAdminForm"><h2>Подключить агента</h2>
+      <div class="fields">
+        <label class="field">От имени сотрудника
+          <select name="userId" required>${people.map(person =>
+            `<option value="${escapeHtml(person.id)}">${escapeHtml(person.fullName)} · ${escapeHtml(person.username)} · ${escapeHtml(person.roleLabel)}</option>`
+          ).join('')}</select></label>
+        <label class="field">Имя агента
+          <input name="name" maxlength="80" placeholder="например: GPT финансовые отчёты" required></label>
+        <label class="field">Срок, дней
+          <input name="ttlDays" type="number" min="1" max="365" value="90"></label>
+      </div>
+      <fieldset class="roles-set"><legend>Что разрешено агенту</legend>
+        <label class="check"><input type="radio" name="mode" value="read" checked>
+          Только чтение — данные и отчёты, без рекомендаций и без записи</label>
+        <label class="check"><input type="radio" name="mode" value="suggest">
+          Чтение и рекомендации — дополнительно подбор ТС и пояснения</label>
+      </fieldset>
+      <p class="muted">Изменять рейсы, заявки и настройки токен не может ни в одном режиме.</p>
+      <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+        <button class="button">Выпустить токен</button></div>
+    </form>`);
+    byId('agentAdminForm').onsubmit = async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const submit = form.querySelector('button:not([type]), button[type="submit"]');
+      if (submit) submit.disabled = true;
+      try {
+        const result = await api('/api/admin/agent-tokens', {
+          method: 'POST',
+          body: JSON.stringify({
+            userId: form.elements.userId.value,
+            name: form.elements.name.value.trim() || 'AI-агент',
+            ttlDays: Number(form.elements.ttlDays.value) || 90,
+            scopes: form.elements.mode.value === 'suggest' ? ['agent:read', 'agent:suggest'] : ['agent:read']
+          })
+        });
+        showIssuedAgentToken(result);
+        document.querySelectorAll('[data-close]').forEach(button => {
+          button.onclick = async () => { closeModal(); await renderAgents(); };
+        });
+      } catch (error) {
+        if (submit) submit.disabled = false;
+        toast(error.message, 'error');
+      }
+    };
+  };
+  byId('newAgentToken').onclick = openForm;
+  document.querySelectorAll('[data-revoke-agent]').forEach(button => {
+    button.onclick = async () => {
+      if (!confirm('Отозвать токен? Агент сразу потеряет доступ.')) return;
+      try {
+        await api(`/api/admin/agent-tokens/${button.dataset.revokeAgent}`, { method: 'DELETE' });
+        toast('Токен отозван');
+        await renderAgents();
+      } catch (error) { toast(error.message, 'error'); }
+    };
+  });
+}
+
 async function renderDevices() {
   const {devices,sessions,tokens,events}=await api('/api/admin/devices');
   if (state.section!=='devices') return;
@@ -1614,7 +1741,8 @@ async function renderDevices() {
   const actions={device_seen:'Подключение профиля',device_confirm:'Подтверждение',device_logout:'Завершение сессий',
     device_revoke:'Отзыв доверия',agent_login_blocked:'Запрет входа ИИ',agent_access_denied:'Отказ по токену',
     login:'Вход',login_failed:'Неудачный вход',logout:'Выход','agent-pat-create':'Выпуск токена',
-    'agent-pat-revoke':'Отзыв токена','agent-pat-revoke-admin':'Отзыв токена администратором'};
+    'agent-pat-revoke':'Отзыв токена','agent-pat-revoke-admin':'Отзыв токена администратором',
+    'agent-pat-create-admin':'Выпуск токена администратором'};
   const names=new Map(devices.map(d=>[d.id,d.label||d.id.slice(0,8)]));
   const table=(headers,rows)=>`<div class="table-wrap bi-scroll"><table class="bi-table"><thead><tr>
     ${headers.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${rows}</tbody></table></div>`;

@@ -1227,7 +1227,8 @@ function renderViewTabs() {
   }
   const current = byIdView.get(state.view);
   byId('pageTitle').textContent = current ? viewTitle(current) : '';
-  byId('pageHint').textContent = VIEW_META[state.view]?.[1] || '';
+  byId('pageHint').textContent = state.view === 'log-resource' && can('resource-gantt:write')
+    ? 'Гант ресурса · редактирование' : VIEW_META[state.view]?.[1] || '';
   byId('viewTabs').onclick = event => {
     const button = event.target.closest('[data-view]');
     if (!button) return;
@@ -1366,7 +1367,9 @@ function renderMain() {
       openAssign: order => assignDialog(order, state.data, showModal, closeModal, reload)
     });
   } else if (state.view === 'log-resource') {
-    renderResource(byId('timeline'), { state, readOnly: true });
+    renderResource(byId('timeline'), can('resource-gantt:write')
+      ? { state, ganttOnly: true, openDisposition, showModal, closeModal, onReload: reload }
+      : { state, readOnly: true });
   } else if (state.view === 'resource') {
     renderResource(byId('timeline'), {
       state, can, openDisposition, openFleet: openFleetDirectory,
@@ -2545,7 +2548,7 @@ function openDisposition(item = null, prefill = null) {
     <label class="field">Комментарий<input name="note" value="${escapeHtml(item?.note || '')}"></label>
     <p class="muted" id="dispShiftHint" style="display:none;margin:4px 0 0"></p>
     <div class="modal-actions">
-      ${item ? '<button type="button" class="button danger" id="deleteDisposition">Удалить</button>' : ''}
+      ${item && can('fleet:write') ? '<button type="button" class="button danger" id="deleteDisposition">Удалить</button>' : ''}
       <button type="button" class="button ghost" data-close>Отмена</button>
       <button class="button">Сохранить</button>
     </div></form>`);
@@ -2603,7 +2606,7 @@ function openDisposition(item = null, prefill = null) {
       closeModal(); toast('Интервал сохранен'); await reload();
     } catch (error) { toast(error.message, 'error'); }
   };
-  if (item) byId('deleteDisposition').onclick = async () => {
+  if (item && can('fleet:write')) byId('deleteDisposition').onclick = async () => {
     try {
       await api(`/api/dispositions/${item.id}`, { method: 'DELETE' });
       closeModal(); toast('Интервал удален'); await reload();
@@ -2846,20 +2849,23 @@ function setupAgentTokensButton() {
               : ''}</td>
           </tr>`).join('')}</tbody></table></div>`
       : '<p class="muted">Активных токенов нет — создайте для Cursor или другого агента.</p>';
-    showModal(`<h2>🤖 AI-агент / API</h2>
-      <p class="muted">Токен действует <b>от вашего имени</b>: те же роли и область.
-        Обычный токен разрешает чтение и рекомендации. Изменять рейсы нельзя.
-        Секрет показывается <b>один раз</b> — сохраните сразу.</p>
+    showModal(`<h2>🤖 Подключить агента</h2>
+      <p class="muted">Токен действует <b>от вашего имени</b>: агент видит те же данные.
+        Для отчётов оставьте <b>«Только чтение»</b>. Изменять рейсы нельзя.
+        Секрет показывается <b>один раз</b>.</p>
       ${rows}
       <form id="agentTokForm" class="fields" style="margin-top:12px">
-        <label class="field">Имя токена<input name="name" placeholder="например: Cursor ноут" maxlength="80"></label>
+        <label class="field">Имя агента<input name="name" placeholder="например: GPT отчёты" maxlength="80"></label>
         <label class="field">Срок, дней<input name="ttlDays" type="number" min="1" max="365" value="90"></label>
-        ${canCreateReadOnly ? `<label class="checkline">
-          <input type="checkbox" name="readOnly"> Только чтение (без рекомендаций)
-        </label>` : ''}
+        ${canCreateReadOnly ? `<fieldset class="roles-set"><legend>Что разрешено агенту</legend>
+          <label class="check"><input type="radio" name="mode" value="read" checked>
+            Только чтение — данные без рекомендаций</label>
+          <label class="check"><input type="radio" name="mode" value="suggest">
+            Чтение и рекомендации</label>
+        </fieldset>` : `<p class="muted">Будет выпущен токен с чтением и рекомендациями.</p>`}
         <div class="modal-actions">
           <button type="button" class="button ghost" data-close>Закрыть</button>
-          <button class="button">Создать токен</button>
+          <button class="button">Выпустить токен</button>
         </div>
       </form>`);
     byId('agentTokForm').onsubmit = async event => {
@@ -2869,19 +2875,20 @@ function setupAgentTokensButton() {
       if (submit.disabled) return;
       submit.disabled = true;
       try {
+        const readOnly = canCreateReadOnly && form.elements.mode?.value !== 'suggest';
         const result = await api('/api/me/agent-tokens', {
           method: 'POST',
           body: JSON.stringify({
             name: form.elements.name.value.trim() || 'AI-агент',
             ttlDays: Number(form.elements.ttlDays.value) || 90,
-            scopes: form.elements.readOnly?.checked ? ['agent:read'] : ['agent:read', 'agent:suggest']
+            scopes: readOnly ? ['agent:read'] : ['agent:read', 'agent:suggest']
           })
         });
         showModal(`<h2>🤖 Токен создан</h2>
           <p><b>${scopeLabel(result.item)}</b></p>
-          <p class="muted">Скопируйте сейчас — повторно секрет не показать.</p>
+          <p class="muted">Скопируйте сейчас — повторно секрет не показать. Агенту передайте токен, не пароль.</p>
           <p><code style="user-select:all;word-break:break-all;display:block;padding:8px;background:var(--surface-2,#f4f4f4);border-radius:6px">${escapeHtml(result.token)}</code></p>
-          <p class="muted">Пример: <code>curl -H "Authorization: Bearer …" …/api/agent/v1/whoami</code></p>
+          <p class="muted">Проверка: <code>GET /api/agent/v1/whoami</code> с заголовком <code>Authorization: Bearer …</code></p>
           <div class="modal-actions">
             <button type="button" class="button ghost" id="agentTokBack">К списку</button>
             <button type="button" class="button" data-close>Готово</button>

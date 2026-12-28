@@ -1,3 +1,4 @@
+import {parkingReview} from './parking-review.mjs';
 import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
@@ -293,8 +294,17 @@ function canAnnulVehicle(user) {
 }
 
 function canCreateReadOnlyToken(user) {
-  return !Number(user.guest) &&
-    (rolesOf(user).includes('admin') || accessOf(db, user).sets.includes('log_head'));
+  // Любой сотрудник без гостевого режима может выпустить токен «только чтение»:
+  // это безопаснее рекомендаций, права всё равно берутся у владельца.
+  return Boolean(user?.active && !user.deleted_at && !Number(user.guest));
+}
+
+function agentTokenOwnerProblem(target) {
+  if (!target || target.deleted_at) return { status: 404, error: 'Сотрудник не найден' };
+  if (!target.active) return { status: 422, error: 'Сотрудник отключён — токен выпустить нельзя' };
+  if (Number(target.guest)) return { status: 422, error: 'Гостю токены агента недоступны' };
+  if (!rolesOf(target).filter(Boolean).length) return { status: 422, error: 'Сначала назначьте роль — без роли агент ничего не увидит' };
+  return null;
 }
 
 function publicUser(user) {
@@ -451,6 +461,12 @@ function requirePermission(request, response, permission) {
     return null;
   }
   return user;
+}
+
+function requireGanttEditor(request, response) {
+  const permission = hasPermission(currentUser(request), 'resource-gantt:write')
+    ? 'resource-gantt:write' : 'fleet:write';
+  return requirePermission(request, response, permission);
 }
 
 function mutationOriginAllowed(request) {
@@ -8565,7 +8581,9 @@ async function api(request, response, url) {
         request.plannerAuth.deviceId=observed.id;
       }
       const own = ['/api/auth/me', '/api/auth/logout', '/api/me/password'].includes(pathname);
-      if (Number(sessionUser.must_change_password) && !own) {
+      // PAT выдаёт администратор: агент не должен ждать, пока сотрудник
+      // сменит временный пароль в браузере.
+      if (request.plannerAuth?.kind !== 'pat' && Number(sessionUser.must_change_password) && !own) {
         return json(response, 403, { error: 'Смените временный пароль', code: 'password_change' });
       }
       // Счётчики использования и маячки скорости — служебная запись,
@@ -8775,7 +8793,7 @@ async function api(request, response, url) {
     // Проверяем итоговые права: пустой список и отброшенные права тоже дают только чтение.
     const scopes = normalizeScopes(body.scopes);
     if (!scopes.includes('agent:suggest') && !canCreateReadOnlyToken(user)) {
-      return errorJson(response, 403, 'Токен «Только чтение» доступен администратору и руководителю отдела логистики');
+      return errorJson(response, 403, 'Токен «Только чтение» недоступен');
     }
     const created = createAgentToken(db, user.id, {
       name: body.name, scopes, ttlDays: body.ttlDays,
@@ -8801,11 +8819,49 @@ async function api(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/admin/agent-tokens') {
     const user = requirePermission(request, response, 'users:write');
     if (!user) return;
-    return json(response, 200, { items: listAllAgentTokens(db) });
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    const candidates = db.prepare(`SELECT id, username, full_name, roles, role, active, guest
+      FROM users WHERE deleted_at IS NULL AND active=1 AND COALESCE(guest,0)=0
+      ORDER BY full_name`).all()
+      .filter(item => rolesOf(item).filter(Boolean).length)
+      .map(item => ({
+        id: item.id, username: item.username, fullName: item.full_name,
+        roles: rolesOf(item), roleLabel: roleLabelsFor(rolesOf(item))
+      }));
+    return json(response, 200, { items: listAllAgentTokens(db), candidates });
+  }
+  if (request.method === 'POST' && pathname === '/api/admin/agent-tokens') {
+    const user = requirePermission(request, response, 'users:write');
+    if (!user) return;
+    if (request.plannerAuth?.kind !== 'session') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
+    const body = await readJson(request);
+    const target = db.prepare(`SELECT * FROM users WHERE id=?`).get(String(body.userId || ''));
+    const problem = agentTokenOwnerProblem(target);
+    if (problem) return errorJson(response, problem.status, problem.error);
+    const scopes = normalizeScopes(body.scopes ?? ['agent:read']);
+    const created = createAgentToken(db, target.id, {
+      name: body.name, scopes, ttlDays: body.ttlDays,
+      createdBy: user.id, createdIp: requestIp(request)
+    });
+    if (!created.ok) return errorJson(response, 422, created.error);
+    audit(db, user, 'agent-pat-create-admin', 'user_api_token', created.item.id,
+      { name: created.item.name, scopes: created.item.scopes, userId: target.id, username: target.username },
+      requestIp(request));
+    return json(response, 201, {
+      token: created.token,
+      item: { ...created.item, userId: target.id, fullName: target.full_name, username: target.username }
+    });
   }
   if (request.method === 'DELETE' && pathname.startsWith('/api/admin/agent-tokens/')) {
     const user = requirePermission(request, response, 'users:write');
     if (!user) return;
+    if (request.plannerAuth?.kind === 'pat') {
+      return errorJson(response, 403, 'Управление токенами — только из планера (браузер)');
+    }
     const id = pathname.slice('/api/admin/agent-tokens/'.length);
     const result = revokeAgentToken(db, id);
     if (!result.ok) return errorJson(response, 404, result.error);
@@ -13806,7 +13862,7 @@ async function api(request, response, url) {
   }
 
   if (request.method === 'POST' && pathname === '/api/trailer-move') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const result=moveTrailer(db,body,user.id);
@@ -14434,9 +14490,9 @@ async function api(request, response, url) {
     // Диспозиции ведёт ресурсник (fleet:write); диспетчеру право нужно
     // для внештатной «поломки» — ремонт оформляется прямо из контроля.
     const dispositionActor = currentUser(request);
-    const dispositionPermission = hasPermission(dispositionActor, 'fleet:write')
-      ? 'fleet:write' : 'trip-status:write';
-    const user = requirePermission(request, response, dispositionPermission);
+    const user = hasPermission(dispositionActor, 'trip-status:write')
+      ? requirePermission(request, response, 'trip-status:write')
+      : requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     if (!canCreateDisposition(user, body)) return errorJson(response, 403, 'Изменение ресурса недоступно');
@@ -14488,7 +14544,7 @@ async function api(request, response, url) {
   }
   match = route(/^\/api\/dispositions\/([^/]+)$/, pathname);
   if (match && request.method === 'PATCH') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const current = db.prepare('SELECT * FROM vehicle_dispositions WHERE id=?').get(match[0]);
@@ -16513,7 +16569,17 @@ async function api(request, response, url) {
       return errorJson(response,403,'Нужен доступ к отчётам руководителя, суммам и затратам всего парка');
     const period = economicsPeriod(url.searchParams.get('from'),url.searchParams.get('to'));
     if (!period) return errorJson(response,422,'Выберите от 1 до 92 завершённых суток по Москве');
-    const report = vehicleEconomics(db,period);
+    if(url.searchParams.has('parkingVehicle')){
+      if(!rolesOf(user).includes('admin')) return errorJson(response,403,'Сверка стоянок доступна администратору');
+      const vehicle=url.searchParams.get('parkingVehicle');
+      if(!vehicle||!db.prepare('SELECT 1 FROM vehicles WHERE id=?').get(vehicle))
+        return errorJson(response,404,'ТС не найдено');
+      if(Date.parse(period.until)-Date.parse(period.from)>31*86400000)
+        return errorJson(response,422,'Для сверки стоянок выберите до 31 суток');
+      response.setHeader('Cache-Control','private, no-store');
+      return json(response,200,await parkingReview(db,pilotApi,vehicle,period));
+    }
+    const report = vehicleEconomics(db,period,{preview:url.searchParams.get('preview')==='1'});
     response.setHeader('Cache-Control','private, no-store');
     if (!url.searchParams.has('excel')) return json(response,200,report);
     const file = await economicsExcel(report);
@@ -16605,7 +16671,7 @@ async function api(request, response, url) {
 
   // Периодные закрепления водителя за ТС: подмена на межвахту, командировка.
   if (request.method === 'POST' && pathname === '/api/driver-assignments') {
-    const user = requirePermission(request, response, 'fleet:write');
+    const user = requireGanttEditor(request, response);
     if (!user) return;
     const body = await readJson(request);
     const row = createDriverAssignment(db, {
@@ -17327,6 +17393,7 @@ async function api(request, response, url) {
     const extra = new Map(db.prepare(`SELECT id, must_change_password, guest_until, guest_note,
         password_changed_at FROM users WHERE deleted_at IS NULL`).all().map(row => [row.id, row]));
     for (const item of list.users) {
+      item.logisticsGanttEditor = hasPermission(item, 'resource-gantt:write');
       item.roleSets = setsOf.get(item.id) || [];
       item.roleSetTitles = item.roleSets.map(id => titleOf.get(id) || id);
       const row = extra.get(item.id) || {};

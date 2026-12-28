@@ -21,36 +21,94 @@ function detail(r,metrics){
     <td>${esc(d.source)} · ${esc(d.basis)}<br>${esc(d.trip||'')}</td></tr>`).join('');
   const days=r.days.map(d=>`<tr><td>${date(d.day)}</td>${cells([d.km,d.loaded])}<td>${esc(d.source)} · ${esc(d.reason||'')}</td>
     <td>${esc(d.trips.join(', '))}</td></tr>`).join('');
+  const changes=(r.days||[]).filter(d=>d.preview).map(d=>`<tr><td>${date(d.day)}</td>${cells([d.km,d.preview.km])}<td>${esc(d.preview.reason)}</td></tr>`).join('');
   return `<h3>${esc(r.plate)} · Расшифровка</h3>
+    ${changes?'<h4>Расчётные изменения и пропуски</h4>'+table(['Дата','Км до','Км после','Основание'],changes):''}
     ${table(['Показатель','₽ без НДС','₽/км'],costs)}
     <h4>Рейсы и первичные документы · ${r.docs.length}</h4>
     ${table(['Дата','Статья','Документ / ID','Контрагент','Сумма, ₽','Без НДС, ₽','Источник / рейс'],docs)}
     ${r.id?'<h4>Пробег по дням</h4>'+table(['Дата','Всего, км','Гружёный, км','Источник','Рейсы'],days):''}`;
 }
 
-export async function economicsDialog(context,from,to){
-  const query=new URLSearchParams({from,to});
-  context.showModal('<h2>Экономика каждого ТС</h2><p id="economicsWait">Считаем пробег и сверяем документы…</p><button class="button ghost" data-close>Закрыть</button>','wide');
-  const wait=document.getElementById('economicsWait');
-  let data;
-  try {data=await api('/api/vehicle-economics?'+query);}
-  catch(e){if(wait.isConnected) wait.textContent=e.message; return;}
-  if(!wait.isConnected) return;
+function fleetSummary(f,preview){
+  const cards=[['Операционная прибыль',f.profit,'₽'],['Выручка без НДС',f.revenue,'₽'],
+    ['Затраты по нормативу',f.cost,'₽'],['Общий пробег',f.km,'км'],
+    ['Прибыль на км',f.perKm,'₽/км'],['Рентабельность',f.margin,'%'],
+    ['Подтверждённый пробег',f.confirmed,'%']];
+  return `<h3>Весь парк · ${f.vehicles} ТС${preview?' · после оценки пробега':''}</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">
+    ${cards.map(([name,value,unit],i)=>`<div style="padding:12px;border:1px solid var(--line,#8885);border-radius:12px;${i?'':'background:#8095dc24'}">
+      <small>${name}</small><br><strong style="font-size:1.15em">${value==null?'—':fmt(value)+' '+unit}</strong></div>`).join('')}</div>
+    <p>Прибыльные <b>${f.positive}</b> · Убыточные <b>${f.negative}</b> · Нулевой результат ${f.zero} · Без расчёта ${f.unavailable}</p>
+    <small>Подтверждение по одометру и телематике, без кэша и оценок. Машино-дней без данных — ${f.missing}.</small>`;
+}
+
+export async function economicsDialog(context,from,to,preview=false){
+  const max=new Date(Date.now()+10800000-86400000).toISOString().slice(0,10);
+  context.showModal(`<h2>Экономика каждого ТС</h2>
+    <div class="modal-actions">
+      <label class="field">С<input type="date" id="econFrom" max="${max}" required></label>
+      <label class="field">По включительно<input type="date" id="econTo" max="${max}" required></label>
+      <button class="button" id="econRefresh">Обновить</button>
+      <button class="button ghost" data-close>Закрыть</button>
+    </div><small>До 92 завершённых суток МСК</small>
+    <p role="status" id="economicsWait"></p><div id="econResults"></div>`,'wide');
+  const start=document.getElementById('econFrom'),end=document.getElementById('econTo');
+  const wait=document.getElementById('economicsWait'),results=document.getElementById('econResults');
+  start.value=from;
+  end.value=to>max?max:to;
+  let timer,request;
+  async function load(){
+    clearTimeout(timer);
+    request?.abort();
+    results.replaceChildren();
+    if(!start.value||!end.value||end.value<start.value||end.value>max||
+        end.valueAsNumber-start.valueAsNumber>91*86400000){
+      wait.textContent='Выберите от 1 до 92 завершённых суток МСК. Проверьте порядок дат.';
+      return;
+    }
+    const current=request=new AbortController();
+    const query=new URLSearchParams({from:start.value,to:end.value});
+    if(preview) query.set('preview','1');
+    wait.textContent='Считаем пробег и сверяем документы…';
+    try {
+      const data=await api('/api/vehicle-economics?'+query,{signal:current.signal});
+      if(!wait.isConnected||current.signal.aborted) return;
+      wait.textContent='';
+      renderReport(results,data,preview,()=>{preview=!preview;return load();});
+    } catch(e){
+      if(wait.isConnected&&!current.signal.aborted) wait.textContent=e.message;
+    }
+  }
+  start.oninput=end.oninput=()=>{
+    request?.abort();
+    clearTimeout(timer);
+    results.replaceChildren();
+    wait.textContent='';
+    timer=setTimeout(()=>{if(wait.isConnected) load();},400);
+  };
+  document.getElementById('econRefresh').onclick=load;
+  return load();
+}
+
+function renderReport(results,data,preview,toggle){
   const {rows,total,unknown,metrics}=data;
-  const url='/api/vehicle-economics?'+new URLSearchParams({from:data.from,to:data.to,excel:'1'});
-  context.showModal(`<div class="modal-actions"><a class="button" href="${esc(url)}" download>Скачать Excel</a>
-    <button class="button ghost" data-close>Закрыть</button></div>
-    <h2>Экономика каждого ТС · ${date(data.from)} – ${date(data.to)}</h2>
+  const url='/api/vehicle-economics?'+new URLSearchParams({from:data.from,to:data.to,excel:'1',...(preview?{preview:'1'}:{})});
+  results.innerHTML=`<div class="modal-actions"><b>${date(data.from)} – ${date(data.to)}</b>
+    <a class="button" href="${esc(url)}" download>Скачать Excel</a></div>
+    ${fleetSummary(data.fleet,preview)}
     <p>Норматив <b>${fmt(data.rate)} ₽/км</b> включает переменные и постоянные затраты. Прибыль = выручка без НДС по выгрузке − норматив × общий пробег. Сутки МСК.</p>
     <p class="muted">Все статьи журнала показаны для сверки и повторно из прибыли не вычитаются. При пропусках результат предварительный.
-    Все ₽/км на общий пробег. * Дней без данных о пробеге — ${total.missing}, оценочных — ${total.estimated}.</p>
+    Все ₽/км на общий пробег. * В исходном расчёте дней без данных о пробеге — ${total.missing}, оценочных — ${total.estimated}.</p>
     ${unknown.docs.length?`<button class="button ghost" id="econUnknown">Без привязки · ${unknown.docs.length} документов · расходы ${fmt(unknown.actual)} ₽ вне итога</button>`:''}
-    <div class="modal-actions"><input type="search" id="econSearch" placeholder="Поиск по госномеру" aria-label="Госномер">
+    ${preview?'<p>Сравнение носит расчётный характер. Километры между точками распределены по времени. Рейтинг и основные показатели сохранены.</p>':''}
+    <div class="modal-actions"><button class="button ghost" id="econPreview">${preview?'Исходный отчёт':'Сравнить пробег'}</button><input type="search" id="econSearch" placeholder="Поиск по госномеру" aria-label="Госномер">
     <select id="econMode" aria-label="Показатели"><option value="summary">Рейтинг</option><option value="cost">Суммы, ₽</option>
-    <option value="rate">На общий км</option><option value="km">Пробег</option></select></div>
+    <option value="rate">На общий км</option><option value="km">Пробег</option>${preview?'<option value="preview" selected>Сравнение</option>':''}</select></div>
     <div id="econGrid"></div><p class="muted">Выберите госномер для сверки документов и пробега. Итог по всему парку.</p>
-    <div id="econDetail"></div>`,'wide');
+    <div id="econDetail"></div>`;
   const grid=document.getElementById('econGrid'),search=document.getElementById('econSearch'),mode=document.getElementById('econMode');
+  document.getElementById('econPreview').onclick=toggle;
   const open=r=>{
     const target=document.getElementById('econDetail');
     target.innerHTML=detail(r,metrics);
@@ -61,6 +119,7 @@ export async function economicsDialog(context,from,to){
   function render(){
     const keys=Object.keys(metrics);
     const [labels,values]=({
+      preview:[data.comparisonLabels,r=>[r.km,r.preview.km,r.preview.delta,r.preview.geo,r.missing,r.preview.filled,r.preview.missing,r.profit,r.preview.withoutGeo,r.preview.profit]],
       summary:[['Общий, км','Выручка, ₽','Норматив, ₽','Опер. прибыль, ₽','Рентаб., %','Прибыль ₽/км'],
         r=>[r.km,r.revenue,r.cost,r.profit,r.margin,r.perKm.profit]],
       cost:[Object.values(metrics),r=>keys.map(k=>r[k])],
