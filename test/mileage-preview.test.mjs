@@ -51,6 +51,10 @@ test('Предпросмотр из SQLite доступен отдельно, с
   const before=writes(),original=vehicleEconomics(db,period),report=vehicleEconomics(db,period,{preview:true});
   assert.equal(writes(),before);
   assert.equal(original.total.preview,undefined);
+  assert.equal(report.fleet.profit,report.total.preview.profit);
+  assert.equal(report.fleet.confirmed,null);
+  assert.equal(report.fleet.margin,null);
+  assert.equal(report.fleet.perKm,null);
   assert.equal(original.total.profit,report.total.profit);
   assert.equal(report.rows.find(x=>x.id==='unit').preview.profit,null);
   assert.equal(report.total.preview.missing,original.total.missing);
@@ -61,18 +65,24 @@ test('Предпросмотр из SQLite доступен отдельно, с
 
 test('Режим сравнения открывается отдельно, поиск и Excel сохраняют режим',async t=>{
   const {economicsDialog}=await import('../public/assets/vehicle-economics.js');
+  t.mock.method(Date,'now',()=>Date.parse('2026-12-28T12:00Z'));
   const controls={},paths=[];
   const data={plate:'А001АА',km:10,missing:1,perKm:{},preview:{km:15,delta:5,missing:0,profit:85}};
   const dialog={showModal(html){
     dialog.html=html;
     for(const id of html.matchAll(/id="(\w+)"/g)) controls[id[1]]={isConnected:true,value:''};
+    if(html.includes('id="econResults"')) controls.econResults={
+      replaceChildren(){dialog.html='';},
+      set innerHTML(content){dialog.showModal(content);}
+    };
     if(html.includes('id="econMode"')) controls.econMode.value=html.includes('value="preview" selected')?'preview':'summary';
   }};
   globalThis.document={createElement:()=>({get innerHTML(){return this.textContent;}}),getElementById:id=>controls[id]};
   t.after(()=>delete globalThis.document);
   t.mock.method(globalThis,'fetch',async path=>{
     paths.push(path);
-    return Response.json({from:'2026-11-01',to:'2026-11-30',rate:61,rows:[data],total:data,
+    const q=new URL(path,'https://example.test').searchParams;
+    return Response.json({from:q.get('from'),to:q.get('to'),rate:61,rows:[data],total:data,fleet:{vehicles:1},
       unknown:{docs:[]},metrics:{},comparisonLabels:['Км до','Км после']});
   });
   await economicsDialog(dialog,'2026-11-01','2026-11-30');
@@ -85,6 +95,28 @@ test('Режим сравнения открывается отдельно, п�
   assert.match(controls.econGrid.innerHTML,/Нет совпадений/);
   await controls.econPreview.onclick();
   assert.doesNotMatch(paths[2],/preview/);
+  assert.match(dialog.html,/Весь парк · 1 ТС/);
+  assert.match(dialog.html,/Операционная прибыль/);
+  controls.econTo.value='2026-11-01';
+  controls.econTo.oninput();
+  assert.equal(dialog.html,'');
+  await controls.econRefresh.onclick();
+  assert.match(dialog.html,/from=2026-11-01.*to=2026-11-01.*excel=1/);
+  controls.econTo.value='2026-10-31';
+  await controls.econRefresh.onclick();
+  assert.equal(paths.length,4);
+  assert.match(controls.economicsWait.textContent,/порядок дат/);
+  controls.econTo.value='2026-11-07';
+  let release;
+  t.mock.method(globalThis,'fetch',()=>new Promise(resolve=>{release=resolve;}));
+  const pending=controls.econRefresh.onclick();
+  controls.econTo.value='';
+  controls.econTo.oninput();
+  release(Response.json({}));
+  await pending;
+  assert.equal(controls.economicsWait.textContent,'');
+  await controls.econRefresh.onclick();
+  assert.equal(dialog.html,'');
 });
 
 test('Стоянка: один полный интервал МСК, без подмены пропусков нулём',async()=>{
