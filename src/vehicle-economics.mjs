@@ -126,7 +126,7 @@ export function economicsExcel(report){
     additionalSheets:[
       {title:'Документы',values:documents,widths:[20,16,30,20,25,36,18,18,20,42,42,36],filterRow:1,rowStyles:{0:1}},
       {title:'Пробег',values:days,widths:[20,16,16,18,24,46,54],filterRow:1,rowStyles:{0:1}},...comparison,
-      {title:'Свод по парку',widths:[46,32],rowStyles:{0:1,4:5},values:[
+      {title:'Свод по парку',filterRow:1,widths:[46,32],rowStyles:{0:1,4:5},values:[
         ['Весь парк',total.preview?'Сравнение пробега':'Основной расчёт'],
         ['С, МСК',from],['По включительно, МСК',to],['Норматив, ₽/км',report.rate],
         ['Операционная прибыль, ₽',report.fleet.profit],['Выручка без НДС, ₽',report.fleet.revenue],
