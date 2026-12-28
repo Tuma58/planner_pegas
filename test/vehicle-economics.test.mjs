@@ -50,11 +50,18 @@ test('Экономика ТС: НДС, МСК, общий км, расшифро
   assert.equal(b.profit,null);
   assert.equal(report.total.actual,340);
   assert.equal(report.total.cost,6100);
+  assert.deepEqual(report.fleet,{vehicles:report.rows.length,positive:0,negative:1,zero:0,unavailable:report.rows.length-1,
+    missing:report.rows.length-1,profit:-5100,revenue:1000,km:100,cost:6100,margin:-510,perKm:-51,confirmed:0});
   db.prepare("UPDATE settings SET value_json=json_set(value_json,'$.vehicleEconomicsRate',60.25) WHERE key='calculation'").run();
   const custom=vehicleEconomics(db,economicsPeriod(day,day,'2026-12-01'));
   assert.equal(custom.total.cost,6025);
   assert.equal(custom.total.profit,-5025);
   const zip=await Zip.loadAsync(await economicsExcel(report));
+  const fleet=await zip.file('xl/worksheets/sheet4.xml').async('string');
+  assert.match(fleet,/Операционная прибыль/);
+  assert.match(fleet,/-5100/);
+  assert.ok(fleet.includes('autoFilter ref="A1:B18"'));
+  assert.match(fleet,/2026-11-01/);
   const sheets=await Promise.all([1,2,3].map(n=>zip.file('xl/worksheets/sheet'+n+'.xml').async('string')));
   assert.ok(sheets[0].includes('autoFilter ref="A3:AB'));
   assert.ok(sheets[1].includes('ГСМ-1'));
