@@ -462,3 +462,84 @@ test('Ремонт до запуска и изменение уже закрыт
   assert.equal(d.reviewState,'archive');
   assert.throws(()=>plReview(db,d.id,'Тест',actor,'confirmed',d.version,now),/до даты запуска/);
 });
+
+import {duplicatePlans,resolveDuplicate} from '../src/pl.mjs';
+
+function duplicateFixture(t){
+  const ctx=setup(t),{db,v,w,actor,apply,view}=ctx;
+  const set=db.prepare('UPDATE vehicles SET plate=?,trailer_plate=? WHERE id=?');
+  // Remove conflicting demo records only from this isolated in-memory fixture.
+  db.exec(`UPDATE vehicles SET plate='test-'||id WHERE plate IN ('р170мт58','р550ту58');
+    UPDATE vehicles SET trailer_plate='' WHERE trailer_plate IN ('ам4120 58','ан9145 39');
+    DELETE FROM trailers WHERE plate IN ('ам4120 58','ан9145 39')`);
+  set.run('Р550ТУ58','АМ4120 58',v.id);
+  set.run('Р170МТ58','ам412058',w.id);
+  db.exec("INSERT INTO trailers(plate) VALUES ('АМ4120 58'),('АН9145 39')");
+  apply([{...open,number:'8787',truck:'Р550ТУ58',trailer:'ам4120 58'},
+    {...open,number:'8853',truck:'Р170МТ58',trailer:'ан9145 39',driver:'Вымышленный Второй Тестович'}]);
+  const choice=(keep=v.id)=>duplicatePlans(registry(db),view().rows).find(p=>p.keep===keep);
+  const request=(keep=v.id)=>({keep,token:choice(keep).token,vehicleId:w.id,note:'Сверено по ПЛ'});
+  const run=(body,review=true)=>resolveDuplicate(db,body,actor,{review});
+  return {...ctx,choice,request,run};
+}
+
+test('Сверка 550 и 170: оставить 4120, закрепить 9145 по ПЛ одной операцией',t=>{
+  const {db,v,w,actor,choice,request,run}=duplicateFixture(t);
+  const original=db.prepare('SELECT * FROM pl_docs').all();
+  assert.equal(registry(db).groups.get('АМ412058').holders.length,2);
+  assert.deepEqual(choice().blockers,[]);
+  assert.ok(choice(w.id).blockers.length);
+  assert.throws(()=>run(request(w.id)),/ПЛ|занят/);
+  const body=request();
+  assert.throws(()=>run(body,false),/права/);
+  assert.throws(()=>run({...body,note:' '}),/причину/);
+  run(body);
+  const f=registry(db);
+  for(const [k,id] of [['АМ412058',v.id],['АН914539',w.id]]){
+    assert.equal(f.groups.get(k).problem,null);
+    assert.deepEqual(f.groups.get(k).holders.map(v=>v.id),[id]);
+  }
+  assert.deepEqual(db.prepare('SELECT * FROM pl_docs').all(),original);
+  assert.throws(()=>run(body),/изменились/);
+  const log=db.prepare("SELECT * FROM trailer_moves WHERE origin='Сверка прицепов' ORDER BY rowid").all();
+  assert.equal(log.length,2);
+  assert.equal(log[0].from_vehicle_id,w.id);
+  assert.equal(log[1].to_vehicle_id,w.id);
+  assert.ok(log.every(x=>x.moved_by===actor&&x.note.includes(body.note)));
+  assert.equal(db.prepare('SELECT count(*) n FROM pl_vehicle_notes').get().n,2);
+});
+test('Сверка: устаревший выбор и занятый прицеп не меняют сцепки',t=>{
+  const {db,v,w,request,choice,run}=duplicateFixture(t);
+  const body=request();
+  db.prepare("UPDATE vehicles SET trailer_plate='АН9145 39' WHERE id=(SELECT id FROM vehicles WHERE id NOT IN (?,?) LIMIT 1)").run(v.id,w.id);
+  assert.throws(()=>run(body),/изменились/);
+  assert.ok(choice().blockers.length);
+  assert.throws(()=>run(request()),/занят/);
+  assert.equal(registry(db).groups.get('АМ412058').holders.length,2);
+});
+test('Сверка: сбой записи истории откатывает обе операции',t=>{
+  const {db,request,run}=duplicateFixture(t);
+  const before=registry(db).revision;
+  db.exec("CREATE TRIGGER fail_log BEFORE INSERT ON pl_vehicle_notes BEGIN SELECT RAISE(ABORT,'test rollback'); END");
+  assert.throws(()=>run(request()),/test rollback/);
+  assert.equal(registry(db).revision,before);
+  assert.equal(db.prepare("SELECT count(*) n FROM trailer_moves WHERE origin='Сверка прицепов'").get().n,0);
+});
+test('Сверка: изменение ПЛ требует повтора, без ПЛ лишняя связь снимается',t=>{
+  const {db,v,w,request,run}=duplicateFixture(t);
+  const body=request();
+  db.exec("DELETE FROM pl_docs WHERE key LIKE '%8853'");
+  assert.throws(()=>run(body),/изменились/);
+  run({...request(),vehicleId:v.id});
+  assert.equal(registry(db).trucks.find(x=>x.id===w.id).trailer_plate,'');
+});
+test('Сверка: закрытый период и плановая перецепка блокируют изменение',t=>{
+  const {db,v,request,run}=duplicateFixture(t);
+  const body=request();
+  db.exec("INSERT INTO period_snapshots(id,period_start,period_end,label,metrics_json) VALUES('lock','2020-01-01','2099-01-01','test','{}')");
+  assert.throws(()=>run(body),/Период закрыт/);
+  db.exec("DELETE FROM period_snapshots WHERE id='lock'");
+  db.prepare("INSERT INTO trailer_moves(id,trailer_plate,to_vehicle_id,moved_at,applied_at) VALUES('plan','АМ4120 58',?,datetime('now','+1 day'),NULL)").run(v.id);
+  assert.throws(()=>run(body),/запланированную/);
+  assert.equal(registry(db).groups.get('АМ412058').holders.length,2);
+});

@@ -125,7 +125,8 @@ export function renderHub(container,ctx,tools){
         v.onLine=['work','transfer'].includes(v.kind);
         v.has=k=>v.events.some(d=>d.kind===k);
         v.out=v.status==='out'||v.in_since>dayNow;
-        v.reason=reasons(v);
+        v.duplicate=pl?.duplicates?.some(p=>p.keep===v.id);
+        v.reason=reasons(v)+(v.duplicate?' · Прицеп закреплён за несколькими тягачами':'');
       }
       const live=fleet.filter(v=>!v.out);
       const ready=!!pl?.batches.some(b=>!b.undo&&b.files.some(f=>f.fresh&&!f.closed))||open.length>0;
@@ -134,7 +135,7 @@ export function renderHub(container,ctx,tools){
         ...['reserve','repair','shift','no_driver'].map((k,i)=>[names[k],live.filter(v=>v.has(k)),['#99baff','#ffbc67','#baa2fa','#fa9999'][i]]),
         ['Без открытого ПЛ',ready?live.filter(v=>!v.docs.length):null,'#93e4ce'],
         ['Вне действующего парка',fleet.filter(v=>v.out)],
-        ['Сверка прицепов',fleet.filter(v=>v.docs.some(d=>!d.trailer||key(d.trailer)!==key(v.trailer_plate)||d.issues.some(x=>/прицеп/i.test(x)))),'Сравнить сцепки и закрепить прицеп'],
+        ['Сверка прицепов',fleet.filter(v=>v.duplicate||v.docs.some(d=>!d.trailer||key(d.trailer)!==key(v.trailer_plate)||d.issues.some(x=>/прицеп/i.test(x)))),'Сравнить сцепки и закрепить прицеп'],
         ['Назначения водителей',fleet.filter(v=>v.docs.some(d=>d.assignmentIssue)),'Сверить ПЛ с графиком и закреплением'],
         ['Ремонт с открытым ПЛ',fleet.filter(v=>v.has('repair')&&v.docs.length),'Для информации, закрытие ПЛ не обязательно'],
         ['Тягач вне справочника',open.filter(d=>!d.vehicleId),'Уточнить госномер в 1С']
@@ -328,6 +329,35 @@ export function renderHub(container,ctx,tools){
           return ['dispositions',{kind,purpose,startsAt:r.startsAt+'T00:00:00+03:00',endsAt:r.endsAt+'T00:00:00+03:00'}];
         });
       }else{
+        const plans=pl.duplicates?.filter(p=>p.steps.some(s=>s.id===v.id))||[];
+        if(plans.length){
+          const first=plans[0];
+          edit.innerHTML='<section class="tile"><h3>'+e(first.plate)+' · несколько тягачей</h3>'+
+            first.steps.map(s=>'<p>'+e(s.truck)+' · '+(s.docs.map(([n,t])=>'ПЛ '+e(n)+' · '+e(t||'без прицепа')).join(', ')||'нет открытого ПЛ')+'</p>').join('')+
+            '</section><div class="keeper"></div><div class="preview"></div>'+
+            '<label>Причина исправления<textarea name="note" maxlength="200" required></textarea></label><div class="apply"></div>';
+          const preview=edit.querySelector('.preview'),apply=edit.querySelector('.apply');
+          picker(edit.querySelector('.keeper'),'Оставить '+e(first.plate)+' за тягачом',
+            plans.map(p=>[p.keep,p.truck]),'',id=>{
+              const plan=plans.find(p=>p.keep===id);
+              apply.replaceChildren();
+              preview.replaceChildren();
+              if(!plan)return;
+              if(plan.blockers.length){
+                preview.innerHTML='<p class="warn">'+plan.blockers.map(e).join('<br>')+'</p>';
+                return;
+              }
+              const summary=plan.steps.map(s=>s.truck+' → '+(s.next||'без прицепа'));
+              preview.innerHTML='<h3>После исправления</h3>'+summary.map(s=>'<p>'+e(s)+'</p>').join('');
+              apply.innerHTML=btn('resolveDuplicate','Исправить закрепление','primary');
+              save('resolveDuplicate',()=>{
+                if(!value('note'))throw Error('Укажите причину исправления');
+                if(!confirm('Сохранить сцепки?\n'+summary.join('\n')))return;
+                return ['pl-1c',{action:'resolveDuplicate',token:plan.token,keep:plan.keep}];
+              });
+            });
+          return;
+        }
         edit.innerHTML='<div></div><div class="preview"></div>'+note;
         const preview=edit.children[1];
         // У держателя прицепа может не быть собственного ПЛ или доступной

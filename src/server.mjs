@@ -2,7 +2,7 @@ import {parkingReview} from './parking-review.mjs';
 import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
-import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
+import {duplicatePlans,resolveDuplicate,initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
 import {hourTotals, cascadePercent} from './report-hours.mjs';
 import {saleDay,salesArchive,sellFleetUnit} from './fleet-sales.mjs';
@@ -16324,6 +16324,7 @@ async function api(request, response, url) {
         view.comments=db.prepare('SELECT vehicle_id,at,note FROM pl_vehicle_notes ORDER BY at DESC').all();
         const fleet=registry(db);
         view.revision=fleet.revision;
+        view.duplicates=duplicatePlans(fleet,view.rows);
         view.trailers=fleet.trailers.map(t=>{
           const g=fleet.groups.get(trailerKey(t.plate));
           return {plate:t.plate,out:t.out_since,problem:g.problem,holder:g.holders[0]?.id};
@@ -16337,7 +16338,7 @@ async function api(request, response, url) {
     request.setEncoding('utf8');
     const body = await readJson(request,5000000);
     const action = body?.action;
-    const allowed = action==='undo'?rights.undo:['chain','review','pair','comment','bind','repairEnd'].includes(action)?rights.review:rights.upload;
+    const allowed = action==='undo'?rights.undo:['chain','review','pair','comment','bind','repairEnd','resolveDuplicate'].includes(action)?rights.review:rights.upload;
     if (!allowed) return errorJson(response,403,'Нет права на операцию с ПЛ');
     try {
       if(action==='repairEnd'){
@@ -16347,7 +16348,10 @@ async function api(request, response, url) {
         });
         return json(response,200,result);
       }
-      if(action==='bind')plBind(db,body,user.id);
+      if(action==='resolveDuplicate'){
+        resolveDuplicate(db,body,user.id,rights,invalidateDraftsForVehicle);
+      }
+      else if(action==='bind')plBind(db,body,user.id);
       else if (['pair','comment'].includes(action)) vehicleReview(db,body,user.id);
       else if (action==='undo') plUndo(db,body.id,user.id);
       else if (action==='chain') plConfirmChain(db,body.id,user.id,rights);

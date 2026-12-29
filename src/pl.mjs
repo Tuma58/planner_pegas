@@ -1,6 +1,6 @@
 import {chainPlans} from './pl-chains.mjs';
 import {createHash,randomUUID} from 'node:crypto';
-import {registry,moveTrailer,changePair,fleetTransaction,trailerKey} from './fleet.mjs';
+import {registry,correctDuplicate,moveTrailer,changePair,fleetTransaction,trailerKey} from './fleet.mjs';
 import {plateKey} from './fleet-registration.mjs';
 import {scheduleAttendanceFor} from './schedule.mjs';
 
@@ -433,6 +433,69 @@ export function plView(db,rights,now=new Date().toISOString(),arm=false){
   return {rights,launch:launchDay(db),batches,rows,chains,count,freshness,reminder:rights.upload&&freshness.onDuty&&freshness.missing.length?
     'Загрузите '+freshness.missing.join(' и ')+' ПЛ из 1С · '+freshness.date+' '+freshness.start+'–'+freshness.end:''};
 }
+// The browser selects a keeper, never supplies replacement plates.
+export function duplicatePlans(fleet,rows){
+  const open=rows.filter(d=>!d.end).sort((a,b)=>a.key.localeCompare(b.key));
+  const plans=[];
+  for(const [key,g] of fleet.groups){
+    if(!key||g.cards.length!==1||g.holders.length<2)continue;
+    const plate=g.cards[0].plate;
+    for(const keep of g.holders){
+      const blockers=new Set();
+      if(g.cards[0].out_since||keep.status==='out')blockers.add('Проверьте статус тягача и прицепа');
+      const used=new Set([key]);
+      const steps=g.holders.map(v=>{
+        const docs=open.filter(d=>d.vehicleId===v.id||(!d.vehicleId&&plateKey(d.truck)===plateKey(v.plate)));
+        const claims=new Set(docs.map(d=>trailerKey(d.trailer)).filter(Boolean));
+        if(claims.size>1||docs.some(d=>!d.vehicleId||!trailerKey(d.trailer)))
+          blockers.add('Уточните открытые ПЛ на '+v.plate);
+        const [claim]=claims;
+        let next='';
+        if(v.id===keep.id){
+          next=plate;
+          if(claim&&claim!==key)blockers.add('По ПЛ у '+v.plate+' другой прицеп');
+        }else if(claim){
+          const alt=fleet.groups.get(claim);
+          if(used.has(claim)||!alt||alt.problem||alt.holders.length||alt.cards[0].out_since||v.status==='out')
+            blockers.add('Прицеп по ПЛ '+v.plate+' занят или недоступен');
+          else next=alt.cards[0].plate;
+          used.add(claim);
+        }
+        if(next&&open.some(d=>trailerKey(d.trailer)===trailerKey(next)&&d.vehicleId!==v.id))
+          blockers.add('Открытый ПЛ другого тягача на '+next);
+        return {id:v.id,truck:v.plate,next,docs:docs.map(d=>[d.number,d.trailer])};
+      });
+      const plan={plate,keep:keep.id,truck:keep.plate,steps,blockers:[...blockers]};
+      plans.push({...plan,token:hash([fleet.revision,plan])});
+    }
+  }
+  return plans;
+}
+
+export function resolveDuplicate(db,body,actor,rights,invalidate=()=>{}){
+  check(rights?.review&&actor,'Нет права на сверку');
+  return fleetTransaction(db,()=>{
+    const note=clean(body.note);
+    check(note&&note.length<=200,'Укажите причину исправления до 200 символов');
+    const fleet=registry(db);
+    const plan=duplicatePlans(fleet,docs(db)).find(p=>p.token===body.token&&p.keep===body.keep);
+    check(plan&&plan.steps.some(s=>s.id===body.vehicleId),'Данные изменились. Обновите сверку прицепов');
+    check(!plan.blockers.length,plan.blockers.join('. '));
+    const text=plan.plate+' оставлен на '+plan.truck+'. '+plan.steps.filter(s=>s.id!==plan.keep)
+      .map(s=>s.truck+' → '+(s.next||'без прицепа')).join(', ')+'. '+note;
+    correctDuplicate(db,fleet,plan,actor,text);
+    const ids=plan.steps.map(s=>s.id);
+    logPlChange(db,ids,actor,text);
+    const add=db.prepare('INSERT INTO pl_vehicle_notes VALUES(?,?,?,?)');
+    const now=new Date().toISOString();
+    for(const id of ids){
+      add.run(id,now,actor,text);
+      invalidate(id);
+    }
+    return ids;
+  });
+}
+
 export function vehicleReview(db,body,actor){
   return fleetTransaction(db,()=>applyReview(db,body,actor));
 }

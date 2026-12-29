@@ -168,6 +168,28 @@ export function changePair(db, {vehicleId,plate,actor,origin,expected,typeId}) {
   refreshOwners(db,[vehicleId]);
 }
 
+// Called under the PL review transaction. Never detach the retained tractor.
+export function correctDuplicate(db, fleet, plan, actor, note) {
+  const at=db.prepare('SELECT CURRENT_TIMESTAMP at').get().at;
+  ensureOpen(db,at);
+  const ids=new Set(plan.steps.map(s=>s.id));
+  const keys=new Set(plan.steps.map(s=>trailerKey(s.next)).filter(Boolean));
+  const pending=db.prepare('SELECT * FROM trailer_moves WHERE applied_at IS NULL').all();
+  if(pending.some(m=>ids.has(m.from_vehicle_id)||ids.has(m.to_vehicle_id)||keys.has(trailerKey(m.trailer_plate))))
+    conflict('Проверьте запланированную перецепку перед исправлением');
+  const info={at,actor,origin:'Сверка прицепов',note};
+  for(const s of plan.steps){
+    if(s.id===plan.keep)continue;
+    const next=fleet.groups.get(trailerKey(s.next));
+    if(s.next&&(!next||next.problem||next.holders.length||next.cards[0].out_since))
+      conflict('Прицеп для замены недоступен');
+    record(db,plan.plate,s.id,null,info);
+    link(db,s.id,s.next);
+    if(s.next)record(db,s.next,null,s.id,info);
+  }
+  refreshOwners(db,[...ids]);
+}
+
 export function moveTrailer(db, body, actor, plan=null) {
   return fleetTransaction(db,()=>{
     const fleet=registry(db);
