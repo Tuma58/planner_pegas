@@ -6,7 +6,7 @@ import {duplicatePlans,resolveDuplicate,initPlLaunch,plRepairEnd,plBind,logPlCha
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
 import {hourTotals, cascadePercent} from './report-hours.mjs';
 import {saleDay,salesArchive,sellFleetUnit} from './fleet-sales.mjs';
-import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
+import { previewTrailerMerge, applyTrailerMerge, changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
 import {mileageReport} from './mileage-report.mjs';
@@ -178,7 +178,7 @@ try {
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
 import { observeBrowser, manageDevice, deviceReport } from './device-registry.mjs';
 import { agentClient, loginWarning } from './login-policy.mjs';
-import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
+import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
 });
@@ -13009,7 +13009,10 @@ async function api(request, response, url) {
       const body = await readJson(request);
       if (annul) archiveVehicle(db,annul[0],body.reason,user,requestIp(request),audit,
         snapshot => snapshot.fingerprint === body.fingerprint);
-      else mergeTrailers(db,body,user,requestIp(request),audit);
+      else {
+        if(body.preview===true)return json(response,200,previewTrailerMerge(db,body.plate));
+        applyTrailerMerge(db,body,user,requestIp(request),audit,invalidateDraftsForVehicle);
+      }
       bootstrapCache.at = heavyCache.at = 0;
       return json(response,200,{ok:true});
     } catch (error) { return errorJson(response,409,error.message); }

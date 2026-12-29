@@ -18,7 +18,7 @@ function entry(row) {
 function vehicle(row,index) {
   const related = row.id ? 'Рейсов' : 'Перецепок';
   const actions = row.id ? '<button class="button ghost small" data-review="'+index+'">Проверить связи</button>' :
-    !row.linked && row.active && row.warnings.some(w=>w.startsWith('Дубль: госномер')) ?
+    row.active && row.warnings.includes('Дубль карточки') ?
       '<button class="button ghost small" data-merge="'+index+'">Объединить</button>' : '';
   return `<td>${esc(row.plate)}<small>${esc(row.model)}</small></td>
     <td>${row.kind}<small>${row.active?'В парке':'Выведен'} ${esc(row.since)}</small></td>
@@ -67,6 +67,65 @@ async function load(mode) {
   }
 }
 
+async function chooseMerge(row) {
+  const post=body=>api('/api/trailers/merge',{method:'POST',body:JSON.stringify(body)});
+  const data=await post({preview:true,plate:row.plate});
+  const modal=document.createElement('dialog');
+  modal.className='merge-trailers';
+  const options=(list,blank)=> (blank?'<option value="">Выберите…</option>':'')+
+    list.map(([value,label])=>'<option value="'+esc(value)+'">'+esc(label)+'</option>').join('');
+  const field=(title,key,list)=>list.length?'<label>'+title+'<select name="'+key+'" required>'+
+    options(list,list.length>1)+'</select></label>':'';
+  const models=[...new Set(data.cards.map(c=>c.model).filter(Boolean))].map(m=>[m,m]);
+  const types=[...new Map(data.cards.filter(c=>c.typeId).map(c=>[c.typeId,c.type]))];
+  const trucks=data.holders.filter(v=>v.allowed).map(v=>[v.id,v.truck]);
+  modal.innerHTML='<form><h2>Объединить карточки прицепа</h2>'+
+    data.cards.map(c=>'<p><b>'+esc(c.plate)+'</b> · '+esc(c.model||'модель не указана')+' · '+esc(c.type||'тип не указан')+'</p>').join('')+
+    data.holders.map(v=>'<p>'+esc(v.truck)+' · '+esc(v.plate)+' · '+esc(v.documents.length?'ПЛ '+v.documents.join(', '):'без открытого ПЛ')+'</p>').join('')+
+    field('Основная карточка','target',data.cards.map(c=>[c.plate,c.plate]))+
+    field('Оставить прицеп за тягачом','keep',trucks)+
+    field('Модель по документам','model',models)+field('Тип кузова по документам','typeId',types)+
+    '<label>Основание после сверки документов<textarea name="reason" maxlength="500" required></textarea></label>'+
+    '<div class="merge-result" aria-live="polite"></div><p role="alert"></p>'+
+    '<div class="modal-actions"><button type="button" class="button ghost">Отмена</button>'+
+    '<button type="submit" class="button">Объединить</button></div></form>';
+  document.body.append(modal);
+  const form=modal.querySelector('form'),result=form.querySelector('.merge-result');
+  const get=k=>form.elements.namedItem(k)?.value.trim()||'';
+  const source=()=>data.cards.find(c=>c.plate!==get('target')).plate;
+  function show(){
+    const keep=data.holders.find(v=>v.id===get('keep'));
+    const lines=['Сохранятся все перецепки ('+data.moves+') и постановления ('+data.fines+').'];
+    if(get('target'))lines.push('Карточка «'+source()+'» будет удалена. Останется «'+get('target')+'».');
+    if(keep){
+      lines.push('Прицеп останется на '+keep.truck+'.');
+      for(const v of data.holders)if(v!==keep)lines.push(v.truck+' останется без прицепа.');
+    }
+    result.textContent=lines.join('\n');
+  }
+  form.onchange=show;
+  show();
+  const cancel=form.querySelector('[type=button]'),submit=form.querySelector('[type=submit]');
+  cancel.onclick=()=>modal.close();
+  modal.onclose=()=>modal.remove();
+  modal.oncancel=ev=>{if(submit.disabled)ev.preventDefault()};
+  form.onsubmit=async ev=>{
+    ev.preventDefault();
+    if(submit.disabled)return;
+    show();
+    if(!confirm(result.textContent+'\nПодтвердить объединение?'))return;
+    submit.disabled=cancel.disabled=true;
+    try{
+      await post({token:data.token,target:get('target'),source:source(),keep:get('keep'),
+        model:get('model'),typeId:get('typeId'),reason:get('reason')});
+      modal.close();
+      await load(false);
+    }catch(error){form.querySelector('[role=alert]').textContent=error.message}
+    finally{submit.disabled=cancel.disabled=false}
+  };
+  modal.showModal();
+}
+
 el('inventory').onclick=()=>load(false);
 el('journal').onclick=()=>load(true);
 el('refresh').onclick=()=>load(journal);
@@ -81,13 +140,7 @@ el('list').onclick=async event=>{
       if (await annulVehicle(rows[button.dataset.review].id)) await load(false);
       return;
     }
-    const source=rows[button.dataset.merge].plate;
-    const target=prompt('Введите номер основной карточки точно как в реестре. Удаляемая копия — «'+source+'».');
-    if (!target) return;
-    const reason=prompt('Укажите основание после сверки документов и истории');
-    if (!reason?.trim() || !confirm('Объединить «'+source+'» с «'+target+'»?')) return;
-    await api('/api/trailers/merge',{method:'POST',body:JSON.stringify({source,target,reason})});
-    await load(false);
+    await chooseMerge(rows[button.dataset.merge]);
   } catch(error) { el('message').textContent=error.message; }
   finally {button.disabled=false;}
 };
