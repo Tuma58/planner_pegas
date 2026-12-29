@@ -1,3 +1,4 @@
+import {trailerMileage} from './trailer-mileage.mjs';
 import {parkingReview} from './parking-review.mjs';
 import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
@@ -13775,32 +13776,7 @@ async function api(request, response, url) {
     if (![from,to].every(day=>/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))
       && new Date(day).toISOString().slice(0,10)===day) || to<=from || Date.parse(to)-Date.parse(from)>366*86400000)
       return errorJson(response,422,'Проверьте даты пробега прицепа (до 366 дней)');
-    const timeline=fleetTimeline(db);
-    const start=Date.parse(from+'T00:00:00+03:00'), end=Math.min(Date.now(),Date.parse(to+'T00:00:00+03:00'));
-    const parts=[], uncertainDays=new Set();
-    let rawKm=0, estimatedKm=0;
-    for(const [truck,lane] of Object.entries(timeline.lanes)) {
-      const links=lane.filter(l=>!l.planned && trailerKey(l.trailer)===trailerKey(plate)
-        && (!l.from || Date.parse(l.from)<end) && (!l.to || Date.parse(l.to)>start));
-      if(!links.length) continue;
-      const car=mileageReport(db,from,to,timeline.current[truck].id).perVehicle[0];
-      for(const d of car?.details || []) {
-        const a=Date.parse(d.day+'T00:00:00+03:00'), b=a+86400000;
-        const segment=links.find(l=>(!l.from || Date.parse(l.from)<b) && (!l.to || Date.parse(l.to)>a));
-        if(!segment) continue;
-        if(segment.uncertain || (segment.from && Date.parse(segment.from)>a) ||
-            (segment.to && Date.parse(segment.to)<b) || b>end || d.km==null) {
-          uncertainDays.add(d.day);
-          continue;
-        }
-        parts.push({vehicle:truck,from:d.day,to:new Date(b+10800000).toISOString().slice(0,10),
-          km:d.km,source:d.source,quality:d.quality});
-        rawKm+=d.km;
-        if(d.quality==='estimated') estimatedKm+=d.km;
-      }
-    }
-    return json(response,200,{plate,from,to,totalKm:parts.length?Math.round(rawKm):null,estimatedKm,
-      parts,uncertainDays:[...uncertainDays].sort(),historyNote:'Только полные сутки МСК с подтверждённой сцепкой. Дни без истории и неполные интервалы исключены.'});
+    return json(response,200,trailerMileage(db,plate,from,to));
   }
   if (request.method === 'GET' && pathname === '/api/trailers') {
     const user = requirePermission(request, response, 'planner:read');

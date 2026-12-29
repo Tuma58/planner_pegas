@@ -102,3 +102,51 @@ test('Разные СТС или ещё одна карточка в архив�
   db.exec("UPDATE trailers SET sts_number=NULL;INSERT INTO trailers(plate,sold_on) VALUES('АН 0152 58','2026-01-01')");
   assert.throws(preview,/архив/);
 });
+
+import {trailerMileage} from '../src/trailer-mileage.mjs';
+
+test('После объединения сутки с двумя тягачами исключены, расходы, ПЛ и суммы штрафов сохранены',t=>{
+  const {db,a,b,source,target,apply,preview}=example(t);
+  db.exec("DELETE FROM trailer_moves; UPDATE vehicles SET in_since='2026-01-01',status='work',out_since=NULL");
+  for(const [id,p,km,status] of [[a.id,target,100,'payed'],[b.id,source,200,'nopayed']]){
+    db.prepare(`INSERT INTO trailer_moves(id,trailer_plate,to_vehicle_id,moved_at,applied_at)
+      VALUES(?,?,?,?,'2026-11-12 00:00:00')`).run(id,p,id,id===a.id?'2026-11-10 21:00:00':'2026-11-11 21:00:00');
+    for(let i=0;i<3;i++) db.prepare('INSERT INTO vehicle_odometers(vehicle_id,day,odo_km) VALUES(?,?,?)')
+      .run(id,'2026-11-'+(11+i),10000+i*km);
+    db.prepare('INSERT INTO gibdd_fines(bill_id,trailer_plate,amount,status) VALUES(?,?,?,?)').run(id,p,km*10,status);
+    db.prepare("INSERT INTO expenses(id,vehicle_id,spent_on,category_id,amount) VALUES(?,?,'2026-11-12','fuel',?)").run(id,id,km*5);
+  }
+  const read=()=>['expenses','pl_docs','gibdd_fines','trailer_moves'].map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all().map(r=>({...r})));
+  const before=read(),token=preview().token;
+  assert.throws(()=>apply({token},()=>{throw Error('rollback')}),/rollback/);
+  assert.deepEqual(read(),before);
+  apply({token});
+  const after=read();
+  assert.deepEqual(after.slice(0,2),before.slice(0,2));
+  for(const i of [2,3])assert.deepEqual(after[i].slice(0,2),before[i].map(r=>({...r,trailer_plate:target})));
+  const result=trailerMileage(db,source,'2026-11-11','2026-11-13');
+  assert.equal(result.totalKm,100);
+  assert.deepEqual(result.parts.map(p=>p.from),['2026-11-11']);
+  assert.deepEqual(result.uncertainDays,['2026-11-12']);
+  assert.deepEqual(result.multipleTruckDays,result.uncertainDays);
+  db.prepare('DELETE FROM vehicle_odometers WHERE vehicle_id=?').run(b.id);
+  assert.equal(trailerMileage(db,target,'2026-11-12','2026-11-13').totalKm,null);
+});
+
+test('Передача ровно в полночь МСК разделяет пробег, архивный тягач сохраняет историю',t=>{
+  const {db,a,b,source,target,apply,preview}=example(t);
+  db.exec("DELETE FROM trailer_moves; UPDATE vehicles SET in_since='2026-01-01',status='work',out_since=NULL");
+  const add=db.prepare('INSERT INTO trailer_moves(id,trailer_plate,from_vehicle_id,to_vehicle_id,moved_at,applied_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)');
+  add.run('first',source,null,b.id,'2026-11-10 21:00:00');
+  add.run('second',target,b.id,a.id,'2026-11-11 21:00:00');
+  db.prepare("UPDATE vehicles SET trailer_plate='' WHERE id=?").run(b.id);
+  apply({token:preview().token});
+  db.prepare("UPDATE vehicles SET sold_on='2026-11-14' WHERE id=?").run(b.id);
+  const km=db.prepare('INSERT INTO vehicle_daily_runs(vehicle_id,day,km) VALUES(?,?,?)');
+  km.run(b.id,'2026-11-11',200);
+  km.run(a.id,'2026-11-12',100);
+  const result=trailerMileage(db,target,'2026-11-11','2026-11-13');
+  assert.deepEqual(result.multipleTruckDays,[]);
+  assert.deepEqual(result.parts.map(x=>x.km),[200,100]);
+  assert.equal(result.totalKm,300);
+});

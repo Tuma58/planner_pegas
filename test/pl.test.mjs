@@ -543,3 +543,19 @@ test('Сверка: закрытый период и плановая перец
   assert.throws(()=>run(body),/запланированную/);
   assert.equal(registry(db).groups.get('АМ412058').holders.length,2);
 });
+
+import {trailerMileage} from '../src/trailer-mileage.mjs';
+test('После сверки ПЛ пересечение на часть суток исключает и полный пробег другого тягача',t=>{
+  const {db,v,w,run,request}=duplicateFixture(t);
+  db.exec("DELETE FROM trailer_moves; UPDATE vehicles SET in_since='2026-01-01',out_since=NULL");
+  const add=db.prepare('INSERT INTO trailer_moves(id,trailer_plate,to_vehicle_id,moved_at,applied_at) VALUES(?,?,?,?,CURRENT_TIMESTAMP)');
+  add.run('one','АМ4120 58',v.id,'2026-11-10 21:00:00');
+  add.run('two','ам412058',w.id,'2026-11-12 15:00:00');
+  db.prepare("INSERT INTO vehicle_daily_runs(vehicle_id,day,km) VALUES(?,'2026-11-12',100)").run(v.id);
+  run(request());
+  const result=trailerMileage(db,'АМ4120 58','2026-11-12','2026-11-13');
+  assert.equal(result.totalKm,null);
+  assert.deepEqual(result.parts,[]);
+  assert.deepEqual(result.multipleTruckDays,['2026-11-12']);
+  assert.deepEqual(result.uncertainDays,result.multipleTruckDays);
+});
