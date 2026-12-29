@@ -12,6 +12,7 @@ import { ROUND_TEMPLATES, roundRevenue } from '../public/assets/rounds.js';
 import { CATEGORY_CFO_SEED, EXPENSE_CATEGORY_SEED } from './expenses.mjs';
 import { migrateOrgStructure, migratePositionRoles } from './structure.mjs';
 import { migrateCredentials } from './credentials.mjs';
+import { migrateDesktop } from './desktop-trust.mjs';
 import { migrateDevices } from './device-registry.mjs';
 import { migrateAgentTokens } from './agent-tokens.mjs';
 import { migrateAgentApiLog } from './agent-api.mjs';
@@ -1535,6 +1536,8 @@ function migrateColumns(db) {
   migrateCredentials(db);
   migrateAgentTokens(db);
   migrateDevices(db);
+  ensure('sessions','desktop_key','TEXT');
+  migrateDesktop(db);
   migrateAgentApiLog(db);
   migrateMerger(db);
   migrateProcessControl(db);

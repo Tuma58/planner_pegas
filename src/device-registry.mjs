@@ -72,14 +72,14 @@ export function deviceReport(db,current) {
   for(const u of db.prepare(`SELECT b.device_id,u.full_name name,p.dept_key dept,b.last_seen FROM browser_users b
       LEFT JOIN users u ON u.id=b.user_id LEFT JOIN org_positions p ON p.id=u.position_id
       ORDER BY b.last_seen DESC`).all()) byId.get(u.device_id)?.users.push(u);
-  const sessions=db.prepare(`SELECT count(*) total,count(b.device_id) linked FROM sessions s
+  const sessions=db.prepare(`SELECT count(*) total,count(b.device_id) linked,count(s.desktop_key) desktop FROM sessions s
     LEFT JOIN browser_sessions b ON b.session_hash=s.token_hash WHERE datetime(s.expires_at)>CURRENT_TIMESTAMP`).get();
   const tokens=db.prepare(`SELECT count(*) total,count(last_used_at) used FROM user_api_tokens
     WHERE revoked_at IS NULL AND (expires_at IS NULL OR datetime(expires_at)>CURRENT_TIMESTAMP)`).get();
   const events=db.prepare(`SELECT a.created_at,a.action,a.ip,u.full_name name,
-      CASE WHEN a.entity='browser_device' THEN a.entity_id END device
+      CASE WHEN a.entity IN ('browser_device','desktop_key') THEN a.entity_id END device
     FROM audit_log a LEFT JOIN users u ON u.id=a.user_id
-    WHERE a.action IN ('device_seen','device_confirm','device_revoke','device_logout','agent_login_blocked',
+    WHERE a.action IN ('key_pending','key_approve','key_revoke','device_seen','device_confirm','device_revoke','device_logout','agent_login_blocked',
       'agent_access_denied','agent-pat-create','agent-pat-revoke','agent-pat-revoke-admin','login','login_failed','logout')
     ORDER BY a.created_at DESC,a.rowid DESC LIMIT 200`).all();
   return {mode:'observe',devices:[...byId.values()],sessions,tokens,events};

@@ -1,0 +1,14 @@
+yes https://desktop.planner.pegasavto.ru/
+yes https://desktop.planner.pegasavto.ru:443/planner
+yes https://desktop.planner.pegasavto.ru/settings?day=1#test
+no https://desktop.planner.pegasavto.ru.example.org/
+no https://desktop.planner.pegasavto.ru:8443/
+no http://desktop.planner.pegasavto.ru/
+no https://user@desktop.planner.pegasavto.ru/
+no https://desktop.planner.pegasavto.ru@invalid.example/
+no file:///tmp/page.html
+no data:text/html,hi
+no javascript:void(0)
+no about:blank
+no https://example.com/
+no https://planner.pegasavto.ru/

@@ -1,0 +1,21 @@
+# Optional overlay. Use only a separate local IP with TCP 443 free on it.
+services:
+  planner:
+    ports:
+      - "${DESKTOP_BIND_IP:?dedicated IP required}:443:3443"
+    volumes:
+      - type: bind
+        source: "${DESKTOP_CREDENTIALS_DIR:?read-only certificate directory required}"
+        target: /run/planner-desktop
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      DESKTOP_TLS_HOST: "0.0.0.0"
+      DESKTOP_TLS_PORT: "3443"
+      DESKTOP_TLS_KEY_FILE: /run/planner-desktop/tls.key
+      DESKTOP_TLS_CERT_FILE: /run/planner-desktop/fullchain.pem
+      DESKTOP_CLIENT_CA_FILE: /run/planner-desktop/client-ca.pem
+      DESKTOP_REGISTRY_FILE: /run/planner-desktop/registry.json
+      DESKTOP_REGISTRY_SIGNATURE: /run/planner-desktop/registry.sig
+      DESKTOP_REGISTRY_PUBLIC_KEY: /run/planner-desktop/issuer.pub
