@@ -1,12 +1,13 @@
+import {trailerMileage} from './trailer-mileage.mjs';
 import {parkingReview} from './parking-review.mjs';
 import {recoverMileage,mileageJournal} from './mileage-recovery.mjs';
 import {vehicleEconomics,economicsPeriod,economicsExcel} from './vehicle-economics.mjs';
 import {workingFleetForPeriod} from './fleet-period.mjs';
-import {initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
+import {duplicatePlans,resolveDuplicate,initPlLaunch,plRepairEnd,plBind,logPlChange,vehicleReview,plConfirmChain,plRights,plImport,plUndo,plView,plReview} from './pl.mjs';
 import {exportSheet as forecastSheet} from './assistant-reports.mjs';
 import {hourTotals, cascadePercent} from './report-hours.mjs';
 import {saleDay,salesArchive,sellFleetUnit} from './fleet-sales.mjs';
-import { changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
+import { previewTrailerMerge, applyTrailerMerge, changePair, moveTrailer, fleetTransaction, fleetTimeline, projectCrews, registry, trailerKey, projectTripFleet, trailerSensors } from './fleet.mjs';
 import { collectPilotDays, ownerQuery } from './pilot-days.mjs';
 import { fleetInventory, fleetJournal } from './fleet-inventory.mjs';
 import {mileageReport} from './mileage-report.mjs';
@@ -178,7 +179,7 @@ try {
 const bitrixDecrypt = value => { try { return decryptSecret(value, config.appSecret); } catch { return null; } };
 import { observeBrowser, manageDevice, deviceReport } from './device-registry.mjs';
 import { agentClient, loginWarning } from './login-policy.mjs';
-import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle, mergeTrailers } from './fleet-registration.mjs';
+import { reconcileTrailers, correct6248, checkTruck, resolveTrailer, plateKey, archiveVehicle, inspectVehicle } from './fleet-registration.mjs';
 const db = openDatabase(config.databasePath, config.admin, {
   initialAllowedSubnets: config.initialAllowedSubnets
 });
@@ -13009,7 +13010,10 @@ async function api(request, response, url) {
       const body = await readJson(request);
       if (annul) archiveVehicle(db,annul[0],body.reason,user,requestIp(request),audit,
         snapshot => snapshot.fingerprint === body.fingerprint);
-      else mergeTrailers(db,body,user,requestIp(request),audit);
+      else {
+        if(body.preview===true)return json(response,200,previewTrailerMerge(db,body.plate));
+        applyTrailerMerge(db,body,user,requestIp(request),audit,invalidateDraftsForVehicle);
+      }
       bootstrapCache.at = heavyCache.at = 0;
       return json(response,200,{ok:true});
     } catch (error) { return errorJson(response,409,error.message); }
@@ -13772,32 +13776,7 @@ async function api(request, response, url) {
     if (![from,to].every(day=>/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))
       && new Date(day).toISOString().slice(0,10)===day) || to<=from || Date.parse(to)-Date.parse(from)>366*86400000)
       return errorJson(response,422,'Проверьте даты пробега прицепа (до 366 дней)');
-    const timeline=fleetTimeline(db);
-    const start=Date.parse(from+'T00:00:00+03:00'), end=Math.min(Date.now(),Date.parse(to+'T00:00:00+03:00'));
-    const parts=[], uncertainDays=new Set();
-    let rawKm=0, estimatedKm=0;
-    for(const [truck,lane] of Object.entries(timeline.lanes)) {
-      const links=lane.filter(l=>!l.planned && trailerKey(l.trailer)===trailerKey(plate)
-        && (!l.from || Date.parse(l.from)<end) && (!l.to || Date.parse(l.to)>start));
-      if(!links.length) continue;
-      const car=mileageReport(db,from,to,timeline.current[truck].id).perVehicle[0];
-      for(const d of car?.details || []) {
-        const a=Date.parse(d.day+'T00:00:00+03:00'), b=a+86400000;
-        const segment=links.find(l=>(!l.from || Date.parse(l.from)<b) && (!l.to || Date.parse(l.to)>a));
-        if(!segment) continue;
-        if(segment.uncertain || (segment.from && Date.parse(segment.from)>a) ||
-            (segment.to && Date.parse(segment.to)<b) || b>end || d.km==null) {
-          uncertainDays.add(d.day);
-          continue;
-        }
-        parts.push({vehicle:truck,from:d.day,to:new Date(b+10800000).toISOString().slice(0,10),
-          km:d.km,source:d.source,quality:d.quality});
-        rawKm+=d.km;
-        if(d.quality==='estimated') estimatedKm+=d.km;
-      }
-    }
-    return json(response,200,{plate,from,to,totalKm:parts.length?Math.round(rawKm):null,estimatedKm,
-      parts,uncertainDays:[...uncertainDays].sort(),historyNote:'Только полные сутки МСК с подтверждённой сцепкой. Дни без истории и неполные интервалы исключены.'});
+    return json(response,200,trailerMileage(db,plate,from,to));
   }
   if (request.method === 'GET' && pathname === '/api/trailers') {
     const user = requirePermission(request, response, 'planner:read');
@@ -16324,6 +16303,7 @@ async function api(request, response, url) {
         view.comments=db.prepare('SELECT vehicle_id,at,note FROM pl_vehicle_notes ORDER BY at DESC').all();
         const fleet=registry(db);
         view.revision=fleet.revision;
+        view.duplicates=duplicatePlans(fleet,view.rows);
         view.trailers=fleet.trailers.map(t=>{
           const g=fleet.groups.get(trailerKey(t.plate));
           return {plate:t.plate,out:t.out_since,problem:g.problem,holder:g.holders[0]?.id};
@@ -16337,7 +16317,7 @@ async function api(request, response, url) {
     request.setEncoding('utf8');
     const body = await readJson(request,5000000);
     const action = body?.action;
-    const allowed = action==='undo'?rights.undo:['chain','review','pair','comment','bind','repairEnd'].includes(action)?rights.review:rights.upload;
+    const allowed = action==='undo'?rights.undo:['chain','review','pair','comment','bind','repairEnd','resolveDuplicate'].includes(action)?rights.review:rights.upload;
     if (!allowed) return errorJson(response,403,'Нет права на операцию с ПЛ');
     try {
       if(action==='repairEnd'){
@@ -16347,7 +16327,10 @@ async function api(request, response, url) {
         });
         return json(response,200,result);
       }
-      if(action==='bind')plBind(db,body,user.id);
+      if(action==='resolveDuplicate'){
+        resolveDuplicate(db,body,user.id,rights,invalidateDraftsForVehicle);
+      }
+      else if(action==='bind')plBind(db,body,user.id);
       else if (['pair','comment'].includes(action)) vehicleReview(db,body,user.id);
       else if (action==='undo') plUndo(db,body.id,user.id);
       else if (action==='chain') plConfirmChain(db,body.id,user.id,rights);

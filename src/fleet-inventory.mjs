@@ -53,7 +53,8 @@ export function fleetInventory(db, money) {
     const key=row.id || row.plate;
     const active=row.id ? row.status!=='out' : !row.out_since;
     const group=groups.get(trailerKey(row.id ? row.trailer_plate : row.plate));
-    const holder=group?.holders[0];
+    const holder=group?.cards.length>1
+      ? group.holders.find(v=>v.trailer_plate===row.plate) : group?.holders[0];
     if(group?.problem) warnings.push(group.problem);
     if(row.id && scheduled.has(plateKey(row.plate)) &&
       trailerKey(scheduled.get(plateKey(row.plate)))!==trailerKey(row.trailer_plate))
@@ -103,6 +104,8 @@ export function fleetJournal(db) {
     return {at:event.created_at,plate:plate||'Нет сведений',kind:trailer?'Прицеп':'Тягач',
       action:actions[event.action],author:event.full_name || system,
       date:info.inSince || info.outSince || (event.action==='create'?event.in_since:null),
-      detail:info.reason || info.copy?.plate || ''};
+      detail:event.action==='merge'&&info.copy?.plate
+        ? [info.copy.plate+' → '+plate,info.keep,info.reason].filter(Boolean).join(' · ')
+        : info.reason || info.copy?.plate || ''};
   });
 }

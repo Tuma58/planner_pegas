@@ -168,6 +168,114 @@ export function changePair(db, {vehicleId,plate,actor,origin,expected,typeId}) {
   refreshOwners(db,[vehicleId]);
 }
 
+// Called under the PL review transaction. Never detach the retained tractor.
+export function correctDuplicate(db, fleet, plan, actor, note) {
+  const at=db.prepare('SELECT CURRENT_TIMESTAMP at').get().at;
+  ensureOpen(db,at);
+  const ids=new Set(plan.steps.map(s=>s.id));
+  const keys=new Set(plan.steps.map(s=>trailerKey(s.next)).filter(Boolean));
+  const pending=db.prepare('SELECT * FROM trailer_moves WHERE applied_at IS NULL').all();
+  if(pending.some(m=>ids.has(m.from_vehicle_id)||ids.has(m.to_vehicle_id)||keys.has(trailerKey(m.trailer_plate))))
+    conflict('Проверьте запланированную перецепку перед исправлением');
+  const info={at,actor,origin:'Сверка прицепов',note};
+  for(const s of plan.steps){
+    if(s.id===plan.keep)continue;
+    const next=fleet.groups.get(trailerKey(s.next));
+    if(s.next&&(!next||next.problem||next.holders.length||next.cards[0].out_since))
+      conflict('Прицеп для замены недоступен');
+    record(db,plan.plate,s.id,null,info);
+    link(db,s.id,s.next);
+    if(s.next)record(db,s.next,null,s.id,info);
+  }
+  refreshOwners(db,[...ids]);
+}
+
+
+// Интерактивная сверка. Автоматические миграции по-прежнему используют
+// строгий mergeTrailers без переноса связей.
+function mergeSnapshot(db,plate) {
+  const key=trailerKey(plate);
+  const fleet=registry(db), group=fleet.groups.get(key);
+  if(!key||!group||group.cards.length!==2)conflict('Нужны ровно две карточки одного номера. Обновите список');
+  if(db.prepare('SELECT plate FROM trailers WHERE sold_on IS NOT NULL').all().some(c=>trailerKey(c.plate)===key))
+    conflict('В архиве есть проданный прицеп с тем же номером. Сверьте историю');
+  const cards=group.cards.map(c=>db.prepare('SELECT * FROM trailers WHERE plate=?').get(c.plate));
+  const {holders}=group;
+  if(cards.some(c=>c.out_since||c.sold_on)||holders.some(v=>v.status==='out'))
+    conflict('Проверьте статус прицепа и тягачей');
+  for(const [field,label] of [['vin','VIN'],['sts_number','СТС']]){
+    const values=cards.map(c=>plateKey(c[field])).filter(Boolean);
+    if(new Set(values).size>1)conflict('Разные '+label+'. Сверьте документы до объединения');
+  }
+  const ids=new Set(holders.map(v=>v.id));
+  const all=db.prepare('SELECT * FROM trailer_moves').all();
+  if(all.some(m=>!m.applied_at&&(trailerKey(m.trailer_plate)===key||ids.has(m.from_vehicle_id)||ids.has(m.to_vehicle_id))))
+    conflict('Проверьте запланированную перецепку');
+  const moves=all.filter(m=>trailerKey(m.trailer_plate)===key);
+  const fines=db.prepare('SELECT bill_id,trailer_plate FROM gibdd_fines WHERE trailer_plate IS NOT NULL').all()
+    .filter(x=>trailerKey(x.trailer_plate)===key);
+  const open=db.prepare("SELECT doc FROM pl_docs WHERE json_extract(doc,'$.end') IS NULL").all()
+    .map(r=>JSON.parse(r.doc)).filter(d=>trailerKey(d.trailer)===key||ids.has(d.vehicleId));
+  const owners=new Set(open.filter(d=>trailerKey(d.trailer)===key).map(d=>d.vehicleId));
+  if(owners.size>1||[...owners].some(id=>!ids.has(id)))
+    conflict('Открытые ПЛ указывают на разные тягачи или другую сцепку. Сначала сверьте ПЛ');
+  const choices=holders.filter(v=>(!owners.size||owners.has(v.id))&&
+    !open.some(d=>d.vehicleId===v.id&&d.trailer&&trailerKey(d.trailer)!==key));
+  if(holders.length&&!choices.length)conflict('Текущая сцепка противоречит открытому ПЛ');
+  const preview={
+    cards:group.cards.map(c=>({plate:c.plate,model:c.model,type:c.type_name,typeId:c.type_id})),
+    holders:holders.map(v=>({id:v.id,truck:v.plate,plate:v.trailer_plate,allowed:choices.includes(v),
+      documents:open.filter(d=>d.vehicleId===v.id).map(d=>d.number)})),
+    moves:moves.length,fines:fines.length,
+    token:createHash('sha256').update(JSON.stringify([cards,holders,open,moves,fines])).digest('hex')
+  };
+  return {cards,holders,choices,preview,moves,fines};
+}
+
+export function previewTrailerMerge(db,plate) {
+  return mergeSnapshot(db,plate).preview;
+}
+
+export function applyTrailerMerge(db,body,user,ip,audit,invalidate=()=>{}) {
+  return fleetTransaction(db,()=>{
+    const {cards,holders,choices,preview,moves,fines}=mergeSnapshot(db,body.target);
+    if(!body.token||body.token!==preview.token)conflict('Данные изменились. Повторите сверку');
+    const main=cards.find(c=>c.plate===body.target),copy=cards.find(c=>c.plate===body.source);
+    if(!main||!copy||main===copy)conflict('Проверьте выбор карточек');
+    const reason=typeof body.reason==='string'?body.reason.trim():'';
+    if(!reason||reason.length>500)conflict('Укажите основание до 500 символов');
+    const keep=choices.find(v=>v.id===body.keep);
+    if(holders.length?!keep:body.keep)conflict('Выберите тягач по открытым ПЛ');
+    const choose=(field,value,label)=>{
+      const values=new Set(cards.map(c=>c[field]).filter(Boolean));
+      if(!values.size)return null;
+      if(!values.has(value))conflict('Выберите '+label+' из карточек');
+      return value;
+    };
+    const model=choose('model',body.model,'модель'),type=choose('type_id',body.typeId,'тип кузова');
+    const note=[...new Set([main.note,copy.note].filter(Boolean))].join('\n');
+    const at=db.prepare('SELECT CURRENT_TIMESTAMP at').get().at;
+    ensureOpen(db,at);
+    const target=main.plate;
+    const move=db.prepare('UPDATE trailer_moves SET trailer_plate=? WHERE id=?');
+    const fine=db.prepare('UPDATE gibdd_fines SET trailer_plate=? WHERE bill_id=?');
+    for(const m of moves)if(m.trailer_plate!==target)move.run(target,m.id);
+    for(const f of fines)if(f.trailer_plate!==target)fine.run(target,f.bill_id);
+    db.prepare(`UPDATE trailers SET model=?,type_id=?,vin=?,sts_number=?,note=?,updated_at=CURRENT_TIMESTAMP
+      WHERE plate=?`).run(model,type,main.vin||copy.vin||null,main.sts_number||copy.sts_number||null,note,target);
+    for(const v of holders){
+      if(v!==keep)record(db,target,v.id,null,{at,actor:user.id,origin:'Объединение прицепов',note:reason});
+      link(db,v.id,v===keep?target:'');
+      invalidate(v.id);
+    }
+    db.prepare('DELETE FROM trailers WHERE plate=?').run(copy.plate);
+    refreshOwners(db,holders.map(v=>v.id));
+    audit(db,user,'merge','trailer',target,{reason,copy,main,holders,keep:keep?.plate,model,type,
+      moves:moves.map(m=>[m.id,m.trailer_plate]),fines:fines.map(f=>[f.bill_id,f.trailer_plate])},ip);
+    return {plate:target,truck:keep?.plate||null,moves:moves.length,fines:fines.length};
+  });
+}
+
 export function moveTrailer(db, body, actor, plan=null) {
   return fleetTransaction(db,()=>{
     const fleet=registry(db);
