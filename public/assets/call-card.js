@@ -6,6 +6,7 @@
 // До подключения телефонии карточка открывается поиском (номер ТС, фамилия
 // водителя, телефон); после — тем же кодом по событию от АТС.
 import { api, escapeHtml, formatDateTime, money, toast } from './api.js';
+import { returnDialog } from './incidents.js';
 
 const HOUR = 3_600_000;
 
@@ -328,12 +329,15 @@ export async function callCardDialog(context, { vehicleId = '', phone = '', call
       <button type="button" class="button ghost" data-close>Закрыть</button>
       ${trip && (context.state?.data?.vehicles || []).length ? `<button type="button" class="button ghost danger"
         id="callIncident" title="Поломка, отказ клиента, перецеп, акт, возврат, опоздание — то же меню, что у диспетчера">⚠ Внештатная</button>` : ''}
+      ${!trip && context.can?.('trip-status:write') ? '<button type="button" class="button ghost" id="callReturn">↩ Возврат продукции</button>' : ''}
       <button type="button" class="button ghost" id="callNoteResult"
         title="Необязательно: одна строка о разговоре — попадёт в «Прошлые обращения»">📝 Итог звонка</button>
       <button type="button" class="button" id="callQuestion">📞 Поступил вопрос</button>
     </div>`);
   // «⚠ Внештатная» из разговора (заявка Базуева 06.11): то же меню, что в
   // карточке рейса у диспетчера; модуль диспетчера подгружается по клику.
+  document.getElementById('callReturn')?.addEventListener('click', () =>
+    returnDialog(context, { vehicle_id: vehicle.id, vehicle_plate: vehicle.plate }));
   document.getElementById('callIncident')?.addEventListener('click', async () => {
     try {
       const { incidentDialog } = await import('./dispatcher.js');

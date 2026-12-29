@@ -53,6 +53,8 @@ export async function renderIncidents(container, context) {
       ${isReturn ? `<div class="kbr"><span class="badge ${statusTone}">${statusLabel}</span>
         <small class="muted">${item.warehouse ? `📍 ${escapeHtml(item.warehouse)}` : item.closed_at ? '' : '📍 на борту'}</small></div>` : ''}
       ${item.comment ? `<div class="kbr inc-note inc-note-multi">${escapeHtml(item.comment)}</div>` : ''}
+      ${isReturn && !item.closed_at && data.canRelink ? `<button class="button ghost small"
+        data-relink-return="${escapeHtml(item.id)}">Исправить рейс</button>` : ''}
       <div class="kbr"><small class="muted">${escapeHtml(item.created_by_name)} · ${tsf(item.created_at)}</small>
         ${canAct && !item.closed_at ? `<button class="chat-act" data-inc-comment="${item.id}"
           title="Дописать комментарий — текст добавится с вашим именем">💬</button>` : ''}</div>
@@ -130,6 +132,11 @@ export async function renderIncidents(container, context) {
     </section>` : ''}
   </div>`;
   if (!renderInto(container, html)) return;
+  container.querySelectorAll('[data-relink-return]').forEach(button => {
+    button.onclick = () => returnDialog(context, null,
+      manual.find(item => item.id === button.dataset.relinkReturn),
+      () => renderIncidents(container, context));
+  });
 
   container.querySelector('#incFrom').addEventListener('change', event => {
     state.incFrom = event.target.value; renderIncidents(container, context);
@@ -259,16 +266,69 @@ export async function renderIncidents(container, context) {
   }
 }
 
-// Диалог «завести внештатку» — вызывается из меню внештатной ситуации
-// диспетчера; тип предвыбран, для возврата количество обязательно.
+// Рейс выбирается явно даже при единственном доступном варианте.
+export async function returnDialog(context, trip, item, refresh) {
+  const source = item ? 'incidents/' + item.id : trip.id ? 'trips/' + trip.id : 'vehicles/' + trip.vehicle_id;
+  try {
+    const { trips, vehicleId } = await api('/api/' + source + '/return-trips');
+    const available = trips.some(row => row.allowed);
+    const cards = trips.map(row => {
+      const date = row.at.includes('T') ? row.at : row.at.replace(' ', 'T') + 'Z';
+      return `<label class="kb-card" style="display:block;margin:8px 0;overflow-wrap:anywhere">
+        <input type="radio" name="tripId" value="${escapeHtml(row.id)}" required
+          style="width:auto" ${row.allowed ? '' : 'disabled'}>
+        <b>${row.previous ? 'Предыдущий' : 'Текущий'} · № ${escapeHtml(row.orderNo || 'без номера')}</b>
+        · ${escapeHtml(row.customer || 'заказчик не указан')}
+        <div>Выгрузка: ${escapeHtml(row.destination || 'адрес не указан')}</div>
+        <small>${row.previous ? 'Выгружен' : 'Начало по плану'} · ${formatDateTime(date)}</small>
+        ${row.allowed ? '' : '<div>Нет факта окончания погрузки или выезда с неё. Выбор недоступен.</div>'}
+      </label>`;
+    }).join('');
+    context.showModal(`<h2>${item ? 'Исправить рейс возврата' : 'Возврат продукции'} ·
+      ${escapeHtml(trips[0]?.plate || item?.vehicle_plate || trip?.vehicle_plate || '')}</h2>
+      ${item ? `<p>Сейчас № ${escapeHtml(item.order_no || 'без номера')} · ${escapeHtml(item.customer_name)}
+        · ${escapeHtml(item.qty)}. Выберите рейс на момент регистрации возврата.</p>`
+        : '<p>Выберите рейс, с которого вернули груз. Предыдущий рейс доступен 48 часов после выгрузки.</p>'}
+      <form id="returnForm">${cards}
+        ${!available ? '<p>Нет подходящего рейса. Проверьте фактические отметки погрузки и выгрузки.</p>'
+          : item ? '<label class="field">Причина исправления<textarea name="reason" maxlength="300" required></textarea></label>'
+          : `<label class="field">Количество (паллеты / коробки)
+            <input name="qty" maxlength="120" required placeholder="Например, 1 паллета"></label>
+            <label class="field">Комментарий<textarea name="comment" maxlength="500" rows="3"></textarea></label>`}
+        <div class="modal-actions"><button type="button" class="button ghost" data-close>Отмена</button>
+        ${available ? `<button type="submit" class="button">${item ? 'Исправить рейс' : 'Записать возврат'}</button>` : ''}
+        </div>
+      </form>`);
+    const form = document.getElementById('returnForm');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const submit = form.querySelector('[type=submit]');
+      if (!submit || submit.disabled) return;
+      const values = new FormData(form);
+      const tripId = values.get('tripId');
+      if (!trips.some(row => row.allowed && row.id === tripId)) return;
+      submit.disabled = true;
+      try {
+        const path = item ? '/api/incidents/' + item.id + '/relink' : '/api/trips/' + tripId + '/incidents';
+        const body = item ? { fromTripId: item.trip_id, tripId, reason: values.get('reason') }
+          : { kind: 'return', vehicleId, qty: values.get('qty'), comment: values.get('comment') };
+        await api(path, { method: 'POST', body: JSON.stringify(body) });
+        context.closeModal();
+        toast(item ? 'Рейс возврата исправлен' : 'Возврат зарегистрирован');
+        if (refresh) await refresh();
+        else await context.onReload?.();
+      } catch (error) { submit.disabled = false; toast(error.message, 'error'); }
+    };
+  } catch (error) { toast(error.message, 'error'); }
+}
+
 export function tripIncidentDialog(trip, kind, context) {
+  if (kind === 'return') return returnDialog(context, trip);
   const [title] = KIND_META[kind];
   context.showModal(`<h2>${title}</h2>
     <p class="muted">${escapeHtml(trip.vehicle_plate || '')} · ${escapeHtml(trip.customer_name || '')}
       · ${escapeHtml((trip.from_point || '').slice(0, 24))} → ${escapeHtml((trip.to_point || '').slice(0, 24))}</p>
     <form id="incForm">
-      ${kind === 'return' ? `<label class="field">Количество (паллеты / коробки)
-        <input name="qty" maxlength="120" required placeholder="например: 3 паллеты, 12 коробок"></label>` : ''}
       <label class="field">Комментарий — что случилось
         <textarea name="comment" rows="3" maxlength="500" placeholder="суть одним-двумя предложениями"></textarea></label>
       <div class="modal-actions">
@@ -281,7 +341,7 @@ export function tripIncidentDialog(trip, kind, context) {
     const form = event.target;
     try {
       await api(`/api/trips/${trip.id}/incidents`, { method: 'POST', body: JSON.stringify({
-        kind, qty: form.qty?.value.trim() || '', comment: form.comment.value.trim() }) });
+        kind, comment: form.comment.value.trim() }) });
       context.closeModal();
       toast('Записано — планирование и руководитель получили уведомление');
       context.onReload?.();

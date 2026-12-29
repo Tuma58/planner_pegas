@@ -269,6 +269,82 @@ export function agentListTrips(db, user, { status, q, limit, offset } = {}) {
   };
 }
 
+const tripStatuses = new Set(['plan', 'run', 'unloaded', 'done', 'paid', 'rejected']);
+const dispatchSteps = new Set(['logist_confirm', 'entered_1c', 'driver_notified', 'on_line',
+  'defer_1c', '1c_updated', 'docs_checked']);
+
+// UTC в SQLite записан без часового пояса. Не отдаём произвольные строки из тела PATCH.
+function eventTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?$/.test(value)) return null;
+  const ms = Date.parse(value.replace(' ', 'T') + (/(Z|[+-]\d\d:\d\d)$/.test(value) ? '' : 'Z'));
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function historyEvent(row) {
+  let body = {};
+  try { body = JSON.parse(row.details_json) || {}; } catch { /* старый журнал без JSON */ }
+  const gps = row.action === 'gps-autofact';
+  const driver = row.action === 'driver-step';
+  const event = {
+    recordedAt: eventTime(row.created_at), action: row.action, entity: row.entity,
+    source: gps ? 'gps' : driver ? 'driver' : row.user_id ? 'employee' : 'unknown',
+    actorName: gps ? null : driver ? (typeof body.driver === 'string' ? body.driver.slice(0, 160) : null)
+      : row.full_name || null
+  };
+  // Статус в запросе не доказывает переход. PATCH может повторять старое значение.
+  if (row.entity === 'trip' && ['create', 'update'].includes(row.action)) {
+    if (tripStatuses.has(body.status)) event.requestedStatus = body.status;
+    if (body.confirmEarly === true) event.confirmEarly = true;
+    if (eventTime(body.factAt)) event.factAt = eventTime(body.factAt);
+  }
+  if (gps && tripStatuses.has(body.became)) event.resultStatus = body.became;
+  if (row.action === 'arrived') event.factAt = eventTime(body.at);
+  if (row.action === 'dispatch_step' && dispatchSteps.has(body.step)) event.step = body.step;
+  if (row.entity !== 'trip') {
+    event.stopSeq = row.seq;
+    event.stopKind = row.kind;
+    if (driver && ['arr', 'dep'].includes(body.phase)) event.phase = body.phase;
+    if (row.entity === 'trip_stop' && row.action === 'update') {
+      for (const key of ['actualArrival', 'workStartedAt', 'workFinishedAt', 'actualDeparture']) {
+        if (body[key] === null || body[key] === '') event[key] = null;
+        else if (eventTime(body[key])) event[key] = eventTime(body[key]);
+      }
+    }
+  }
+  return event;
+}
+
+export function agentTripHistory(db, user, tripId, { offset = 0 } = {}) {
+  if (!user?.active || user.deleted_at || Number(user.guest) || !canReadPlanner(user) ||
+      !(rolesOf(user).includes('admin') || accessOf(db, user).sets.includes('log_head'))) {
+    return { ok: false, status: 403, error: 'Нет доступа к истории рейса' };
+  }
+  const trip = db.prepare('SELECT id,status,unloaded_at FROM trips WHERE id=?').get(tripId);
+  if (!trip) return { ok: false, status: 404, error: 'Рейс не найден' };
+  const skip = Number(offset);
+  if (!Number.isSafeInteger(skip) || skip < 0 || skip > 2147483647) {
+    return { ok: false, status: 422, error: 'Некорректное смещение' };
+  }
+  const limit = 100;
+  // Связь с точкой только по её сохранённому ID. Не подбираем автора по смене или времени.
+  const select = table => `SELECT id,user_id,action,entity,entity_id,created_at,details_json FROM ${table}
+    WHERE (entity='trip' AND entity_id=$trip AND action IN ('create','update','arrived','dispatch_step','gps-autofact'))
+       OR (entity='trip_stop' AND entity_id IN (SELECT id FROM stops) AND action IN ('create','update'))
+       OR (entity='stop' AND entity_id IN (SELECT id FROM stops) AND action='driver-step')`;
+  const rows = db.prepare(`WITH stops AS (SELECT id,seq,kind FROM trip_stops WHERE trip_id=$trip),
+    events AS (${select('audit_log')} UNION ${select('audit_log_archive')})
+    SELECT e.*,u.full_name,s.seq,s.kind FROM events e
+      LEFT JOIN users u ON u.id=e.user_id
+      LEFT JOIN stops s ON e.entity<>'trip' AND s.id=e.entity_id
+    ORDER BY e.created_at DESC,e.id DESC LIMIT $take OFFSET $skip`)
+    .all({ $trip: tripId, $take: limit + 1, $skip: skip });
+  return { ok: true, data: {
+    tripId, status: trip.status, unloadedAt: eventTime(trip.unloaded_at),
+    items: rows.slice(0, limit).map(historyEvent),
+    nextOffset: rows.length > limit ? skip + limit : null
+  }, meta: buildAgentMeta(db, user) };
+}
+
 export function agentGetTrip(db, user, tripId) {
   if (!canReadPlanner(user)) return { ok: false, status: 403, error: 'Нет права planner:read' };
   const row = db.prepare(`${TRIP_SELECT} WHERE t.id=?`).get(tripId);

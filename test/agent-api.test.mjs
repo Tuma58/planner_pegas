@@ -13,7 +13,7 @@ import { createToken } from '../src/agent-tokens.mjs';
 import {
   AGENT_RATE_PER_TOKEN, agentContext, agentGetOrder, agentGetTrip, agentGuides,
   agentListOrders, agentListTrips, agentNormsSummary, agentSearch,
-  checkAgentRateLimit, logAgentApi
+  agentTripHistory, checkAgentRateLimit, logAgentApi
 } from '../src/agent-api.mjs';
 import { GUIDES } from '../public/assets/guide.js';
 
@@ -56,6 +56,56 @@ function seedTripOrder(db) {
     '2026-11-29T10:00:00', '2026-11-30T10:00:00', 500, 150_000, 'plan', '9999');
   return { orderId, tripId };
 }
+
+test('История рейса разделяет факт, запись и автора, не раскрывает чужие события и сырые данные', t => {
+  const db = freshDb(t);
+  const { tripId } = seedTripOrder(db);
+  const head = hire(db, 'Тест Руководитель', ['log_head']);
+  const editor = hire(db, 'Тест Диспетчер', ['log_ctrl']);
+  const history = options => agentTripHistory(db, head, tripId, options).data;
+  assert.deepEqual(history().items, []);
+  assert.equal(agentTripHistory(db, editor, tripId).status, 403);
+  assert.equal(agentTripHistory(db, { ...head, guest: 1 }, tripId).status, 403);
+  assert.equal(agentTripHistory(db, head, tripId, { offset: -1 }).status, 422);
+  db.prepare("UPDATE trips SET updated_by=?,status='unloaded',unloaded_at='2026-11-29 09:00:00' WHERE id=?")
+    .run(head.id, tripId);
+  db.prepare("INSERT INTO trip_stops(id,trip_id,seq,kind) VALUES('stop-test',?,2,'D')").run(tripId);
+  const add = db.prepare(`INSERT INTO audit_log(id,entity,entity_id,user_id,action,details_json,created_at)
+    VALUES(?,?,?,?,?,?,'2026-11-30 11:00:00')`);
+  add.run('a','trip',tripId,editor.id,'update', JSON.stringify({status:'unloaded',confirmEarly:true,
+    factAt:'2026-11-29T12:00:00+03:00', note:'PRIVATE', rateVat:999, driver:'PRIVATE'}));
+  db.exec("INSERT INTO audit_log_archive SELECT * FROM audit_log WHERE id='a'; DELETE FROM audit_log WHERE id='a'");
+  add.run('b','trip',tripId,null,'gps-autofact','{"became":"unloaded","plate":"PRIVATE"}');
+  add.run('c','trip_stop','stop-test',editor.id,'update','{"actualArrival":null,"actualDeparture":"PRIVATE"}');
+  add.run('d','stop','stop-test',null,'driver-step','{"phase":"dep","driver":"Тест Водитель"}');
+  add.run('e','trip',tripId,null,'update','invalid JSON');
+  add.run('f','trip','other',head.id,'update','{}');
+  add.run('g','trip_stop','elsewhere',head.id,'update','{}');
+  add.run('h','trip',tripId,head.id,'confirm-sum','{}');
+  const result=history();
+  assert.deepEqual(history(),result);
+  assert.equal(result.unloadedAt,'2026-11-29T09:00:00.000Z');
+  assert.equal(result.items.length,5);
+  const [unknown, driver, stop, gps, manual]=result.items;
+  assert.equal(unknown.source,'unknown');
+  assert.equal(unknown.actorName,null);
+  assert.equal(driver.actorName,'Тест Водитель');
+  assert.equal(driver.source,'driver');
+  assert.equal(stop.stopSeq,2);
+  assert.equal(stop.actualArrival,null);
+  assert.equal(gps.source,'gps');
+  assert.equal(gps.resultStatus,'unloaded');
+  assert.equal(manual.source,'employee');
+  assert.equal(manual.actorName,editor.full_name);
+  assert.equal(manual.recordedAt,'2026-11-30T11:00:00.000Z');
+  assert.equal(manual.factAt,result.unloadedAt);
+  assert.equal(manual.requestedStatus,'unloaded');
+  assert.equal(manual.confirmEarly,true);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE|rateVat|details_json|user_id|Тест Руководитель/);
+  for(let i=0;i<100;i++) add.run('z'+i,'trip',tripId,null,'update','{}');
+  assert.equal(history().nextOffset,100);
+  assert.deepEqual(history({offset:100}),result);
+});
 
 test('search находит заявку/рейс/ТС по номеру и клиенту; деньги при money=none — null', t => {
   const db = freshDb(t);

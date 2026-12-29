@@ -32,6 +32,7 @@ import { INLINE_TYPES, MAX_BOARD_MEDIA_BYTES, MAX_CHAT_MEDIA_BYTES, MAX_FILES_PE
 import { HELPDESK_PROMO_DEFAULT_UNTIL, HELPDESK_STATUSES, helpdeskPromoDue, helpdeskStatusMessage, renderHelpdeskPosterSvg, tzAccess, validateTicket } from './helpdesk.mjs';
 import { HINT_RULES, gateHintForCustomer, hintShownRecently, hintStats, recordHint, transitPhysicsHint } from './assistant.mjs';
 import { INCIDENT_KINDS, RETURN_STATUSES, incidentNotifyText, incidentsData, returnStatusChange, returnStuckDays, returnsStuck } from './incidents.mjs';
+import { canRelinkReturn, returnSource, returnTrips, relinkReturn } from './return-trips.mjs';
 import { CFO_KEYS, expenseFingerprint, expensesAccess, expensesSummary, setExpensesAccess, validateExpense, fuelLitersOf } from './expenses.mjs';
 import { createPerfRegistry } from './perf.mjs';
 import { opsPeriodData, resourceDayData } from './resource-day.mjs';
@@ -88,7 +89,7 @@ import {
   agentScopeFor, normalizeScopes, resolveBearerToken, revokeToken as revokeAgentToken, tokenHasScope
 } from './agent-tokens.mjs';
 import {
-  agentContext, agentGetOrder, agentGetTrip, agentGuides, agentListOrders, agentListTrips,
+  agentContext, agentGetOrder, agentGetTrip, agentTripHistory, agentGuides, agentListOrders, agentListTrips,
   agentNormsSummary, agentSearch, agentSuggestAssign, agentSuggestExplain,
   checkAgentRateLimit, logAgentApi
 } from './agent-api.mjs';
@@ -8944,11 +8945,13 @@ async function api(request, response, url) {
     return json(response, 200, { ok: true, data: result.data, meta: result.meta });
   }
   {
-    const tripMatch = pathname.match(/^\/api\/agent\/v1\/trips\/([^/]+)$/);
+    const tripMatch = pathname.match(/^\/api\/agent\/v1\/trips\/([^/]+)(\/history)?$/);
     if (request.method === 'GET' && tripMatch) {
       const user = requireAgentApi(request, response, 'agent:read');
       if (!user) return;
-      const result = agentGetTrip(db, user, tripMatch[1]);
+      const result = tripMatch[2]
+        ? agentTripHistory(db, user, tripMatch[1], { offset: url.searchParams.get('offset') })
+        : agentGetTrip(db, user, tripMatch[1]);
       finishAgentApi(request, response, result.ok ? 200 : result.status);
       if (!result.ok) return errorJson(response, result.status, result.error);
       return json(response, 200, { ok: true, data: result.data, meta: result.meta });
@@ -9629,21 +9632,51 @@ async function api(request, response, url) {
   // ── ⚠ Внештатки и возвраты, Э1 (03.11, план docs/returns-plan.md) ──
   // Ручной инцидент рейса заводит диспетчер из меню внештатной ситуации;
   // вкладка собирает ручные + авто-опоздания из отметок.
+  const returnOptions = route(/^\/api\/(trips|vehicles|incidents)\/([^/]+)\/return-trips$/, pathname);
+  if (returnOptions && request.method === 'GET') {
+    const [type, id] = returnOptions;
+    const user = type === 'incidents' ? requireUser(request, response)
+      : requirePermission(request, response, 'trip-status:write');
+    if (!user) return;
+    if (type === 'incidents' && !canRelinkReturn(db, user, request.plannerAuth)) {
+      return errorJson(response, 403, 'Недостаточно прав');
+    }
+    const source = type === 'incidents' ? returnSource(db, id)
+      : type === 'vehicles' ? { vehicle_id: id }
+      : db.prepare('SELECT vehicle_id FROM trips WHERE id=?').get(id);
+    if (!source) return errorJson(response, 404, 'Рейс или открытый возврат не найден');
+    const trips = returnTrips(db, source.vehicle_id, source.created_at)
+      .filter(row => row.id !== source.trip_id);
+    return json(response, 200, { trips, vehicleId: source.vehicle_id });
+  }
+  const relinkMatch = route(/^\/api\/incidents\/([^/]+)\/relink$/, pathname);
+  if (relinkMatch && request.method === 'POST') {
+    const user = requireUser(request, response);
+    if (!user) return;
+    const result = relinkReturn(db, user, request.plannerAuth, relinkMatch[0],
+      await readJson(request), requestIp(request));
+    if (result.error) return errorJson(response, result.status, result.error);
+    return json(response, 200, result);
+  }
   const incidentTripMatch = route(/^\/api\/trips\/([^/]+)\/incidents$/, pathname);
   if (incidentTripMatch && request.method === 'POST') {
     const user = requirePermission(request, response, 'trip-status:write');
     if (!user) return;
+    const body = await readJson(request);
     const trip = db.prepare(`SELECT t.*, v.plate,
-        (SELECT o.order_no FROM orders o WHERE o.id=t.order_id) order_no
+        COALESCE((SELECT NULLIF(o.order_no,'') FROM orders o WHERE o.id=t.order_id),t.order_no) order_no
       FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=?`).get(incidentTripMatch[0]);
     if (!trip) return errorJson(response, 404, 'Рейс не найден');
-    const body = await readJson(request);
     const kind = String(body.kind || '');
     if (!INCIDENT_KINDS[kind]) return errorJson(response, 422, 'Неизвестный тип внештатки');
     const qty = String(body.qty || '').trim().slice(0, 120);
     const comment = String(body.comment || '').trim().slice(0, 500);
     if (kind === 'return' && !qty) {
       return errorJson(response, 422, 'Для возврата укажите количество (паллеты/коробки)');
+    }
+    if (kind === 'return' && (body.vehicleId !== trip.vehicle_id ||
+        !returnTrips(db, trip.vehicle_id).some(row => row.id === trip.id && row.allowed))) {
+      return errorJson(response, 422, 'Проверьте ТС, факт погрузки и срок 48 часов после выгрузки. Откройте возврат заново');
     }
     const id = randomUUID();
     db.prepare(`INSERT INTO trip_incidents(id,trip_id,kind,qty,comment,created_by,created_by_name)
@@ -9662,7 +9695,8 @@ async function api(request, response, url) {
     if (!user) return;
     const to = url.searchParams.get('to') || new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
     const from = url.searchParams.get('from') || new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
-    return json(response, 200, incidentsData(db, `${from}T00:00:00Z`, `${to}T23:59:59Z`));
+    return json(response, 200, { ...incidentsData(db, `${from}T00:00:00Z`, `${to}T23:59:59Z`),
+      canRelink: canRelinkReturn(db, user, request.plannerAuth) });
   }
   // Э2: цепочка статусов возврата — решение × где лежит; терминальный
   // статус уводит в архив и требует итога.
