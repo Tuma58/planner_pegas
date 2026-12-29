@@ -28,7 +28,7 @@ export function lateCount(db, fromIso, toIso) {
 export function incidentsData(db, fromIso, toIso) {
   const manual = db.prepare(`SELECT i.*, v.plate vehicle_plate, t.customer_name,
       t.from_point, t.to_point,
-      (SELECT o.order_no FROM orders o WHERE o.id=t.order_id) order_no
+      COALESCE((SELECT NULLIF(o.order_no,'') FROM orders o WHERE o.id=t.order_id),t.order_no) order_no
     FROM trip_incidents i
     JOIN trips t ON t.id=i.trip_id
     JOIN vehicles v ON v.id=t.vehicle_id

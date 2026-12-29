@@ -2952,11 +2952,13 @@ test('совместимость кузова: правило подбора с�
 
 test('возврат статуса из «Выгружен» очищает факт выгрузки', t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-unload-back-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = openDatabase(path.join(directory, 'planner.db'), {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   const zone = db.prepare('SELECT id FROM zones LIMIT 1').get().id;
   const type = db.prepare('SELECT id FROM vehicle_types LIMIT 1').get().id;
   db.prepare(`INSERT INTO vehicles(id,plate,type_id,zone_id,status)
@@ -5281,11 +5283,13 @@ test('внештатки Э1: ручные инциденты, авто-опоз
     '3 паллеты', 'бой упаковки'), /↩ Возврат продукции.*№ 77.*т001ат58.*3 паллеты.*бой упаковки/);
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-inc-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = openDatabase(path.join(directory, 'planner.db'), {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   const vehicleId = db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
   const zoneId = db.prepare('SELECT id FROM zones LIMIT 1').get().id;
   const now = Date.now();
@@ -5335,11 +5339,13 @@ test('внештатки Э2: цепочка возврата, норматив 
   assert.ok(returnStatusChange({ kind: 'return', closed_at: '2026-11-01' }, 'wait_decision').error);
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-ret-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = openDatabase(path.join(directory, 'planner.db'), {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   // Склады засеяны из ТЗ; норматив без истории — фолбэк 5 дн.
   assert.equal(db.prepare('SELECT COUNT(*) c FROM ltl_warehouses').get().c, 8);
   assert.equal(returnStuckDays(db), 5);
@@ -5361,11 +5367,13 @@ test('внештатки Э2: цепочка возврата, норматив 
 test('внештатки Э3: сводка периода по типам и открытые возвраты', async t => {
   const { incidentsSummary } = await import('../src/incidents.mjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pegas-incsum-test-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const db = openDatabase(path.join(directory, 'planner.db'), {
     username: 'root-admin', password: 'Temporary-password-2026', fullName: 'Администратор'
   });
-  t.after(() => db.close());
+  t.after(() => {
+    db.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
   const vehicleId = db.prepare('SELECT id FROM vehicles LIMIT 1').get().id;
   const zoneId = db.prepare('SELECT id FROM zones LIMIT 1').get().id;
   db.prepare(`INSERT INTO trips(id,vehicle_id,customer_name,from_zone_id,to_zone_id,
